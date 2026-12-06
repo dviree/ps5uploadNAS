@@ -37,7 +37,7 @@ def main():
     try:
         # Resume once before starting the request agent, as the standalone image does.
         subprocess.run(['ps5lz4', 'start', '--resume'], check=False)
-        for command in (['ps5lz4', 'agent'], ['ps5lz4', 'ui', '--port', '19114'],
+        for command in (['ps5lz4', 'agent'], ['ps5lz4', 'ui', '--port', '19124'],
                         ['/ps5upload-engine', *sys.argv[1:]]):
             children.append(subprocess.Popen(command, start_new_session=True))
         while all(c.poll() is None for c in children):

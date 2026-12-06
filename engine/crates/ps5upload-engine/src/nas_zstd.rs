@@ -9,7 +9,7 @@ pub(crate) async fn proxy(OriginalUri(uri): OriginalUri, method: Method, headers
     };
     let prefix = format!("{base}/api/nas-zstd");
     let path = if rest.is_empty() { "/" } else { rest };
-    let url = format!("http://127.0.0.1:19114{path}{}", uri.query().map(|q| format!("?{q}")).unwrap_or_default());
+    let url = format!("http://127.0.0.1:19124{path}{}", uri.query().map(|q| format!("?{q}")).unwrap_or_default());
     let (head_tx, head_rx) = tokio::sync::oneshot::channel();
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(4);
     tokio::task::spawn_blocking(move || {

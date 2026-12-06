@@ -13,7 +13,7 @@ The current PS5-LZ4-NAS backend is vendored at vendor/ps5-lz4-nas from 6e580691 
 Local patches restrict packing to Zstd, select level 5 by default and bind HTTP to loopback.
 The combined web UI image builds Forge 0.5.5 and ampr-emu-ng 0a5670a (main after v0.3.5),
 including corresponding runtime source and licenses. The engine proxies /api/nas-zstd
-and its subpaths to private port 19114 under its existing access guard. Binary downloads
+and its subpaths to private port 19124 under its existing access guard (19114 is the engine's HTTPS since upstream 13.x). Binary downloads
 stream through a bounded channel; HTML API/store links retain reverse-proxy prefixes.
 A Python supervisor manages the engine, NAS request agent and private UI together.
 
