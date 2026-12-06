@@ -16,7 +16,8 @@
 - Waiting for the owner's OK: Forge v0.6.2 (pinned 0.5.5) and ampr-emu-ng v0.5.2 (pinned 0.4.0).
 - Docker run on 318cb569 failed the web UI smoke test: upstream's engine HTTPS took port
   19114, where the NAS converter UI listened. The converter moved to 127.0.0.1:19124
-  (nas-supervisor.py and nas_zstd.rs). Next: verify the rebuilt image, then run the NAS updater.
+  (nas-supervisor.py and nas_zstd.rs). The rebuild (run 47709341546) is green and published,
+  smoke test included. Next: the user runs the NAS updater.
 
 - 2026-11-27: merged PS5Upload 12.6.42 (c35ad94f; 12.6.25-12.6.42: Go live from the Docker web
   UI with ffmpeg in the images, Play Together full screen on iPhone/iPad and on a TV, two-pane
