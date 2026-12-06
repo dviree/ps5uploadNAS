@@ -542,20 +542,22 @@ pub fn shared_parts(unpacked: &Path, title_id: &str) -> Result<Vec<Part>, String
                 }
                 let src = dir.join(&name);
                 let _ = std::fs::remove_dir_all(src.join(SYS_DIR));
-                let any = std::fs::read_dir(&src)
-                    .map(|mut d| d.next().is_some())
-                    .unwrap_or(false);
-                if !any {
-                    return Err(format!(
-                        "the shared save's {} has no files",
-                        part_label(&name)
-                    ));
-                }
+                // A part the manifest names may hold nothing but its sce_sys (some games keep an
+                // image that is empty until later): it is shared as an empty folder, or none at
+                // all (a zip keeps no empty folder), and goes across as that, an empty image.
+                std::fs::create_dir_all(&src).map_err(|e| format!("{}: {e}", part_label(&name)))?;
                 parts.push(Part {
                     name: Some(name),
                     src,
                     old: false,
                 });
+            }
+            // Every part empty is a save that was not read, not one to empty a save with.
+            let any = parts
+                .iter()
+                .any(|p| std::fs::read_dir(&p.src).is_ok_and(|mut d| d.next().is_some()));
+            if !any {
+                return Err("the shared save has no files".into());
             }
             Ok(parts)
         }
@@ -1101,6 +1103,24 @@ pub fn restore_to_user(
     put_backup(c, &title_id, file, zip, to_user)
 }
 
+/// `restore_to_user` for a backup whose owner is not asked: one from a user this console no
+/// longer has (a factory reset gives every user a new ID and account), one that does not say
+/// whose it is, or one going to a user with no save of the game, which only becomes theirs once
+/// it is made theirs (`restore_owned`). `file` names the backup in what is done.
+pub(crate) fn restore_backup_into(
+    c: &dyn Console,
+    title_id: &str,
+    file: &str,
+    zip: &Path,
+    to_user: u32,
+) -> Result<Done, Failed> {
+    let title_id = title_id.trim().to_ascii_uppercase();
+    if !plain(&title_id) || !plain(file) || !file.ends_with(".zip") {
+        return Err("unexpected backup name".into());
+    }
+    put_backup(c, &title_id, file, zip, to_user)
+}
+
 /// `restore_to_user` once the backup is known to be another user's (`title_id` checked
 /// already); `file` names the backup in what is done.
 fn put_backup(
@@ -1464,6 +1484,10 @@ impl Console for Live<'_> {
                 json!({ "addr": host, "path": format!("{mount}/{name}") }),
             )?;
         }
+        // An empty part (nothing but its sce_sys on the other side): emptied is all it takes.
+        if std::fs::read_dir(src).is_ok_and(|mut d| d.next().is_none()) {
+            return Ok(());
+        }
         local::upload_kept(host, src, mount)
     }
     fn close_once(&self) -> Result<Closed, String> {
@@ -1799,8 +1823,8 @@ pub fn use_shared_file(q: &UseSharedQuery, incoming: &Path) -> Result<Vec<String
     // is still checked, and the save there now is kept first.
     if local::noted_backup(incoming) {
         let title_id = title_of_folder(folder.trim_end_matches('/'))?;
-        let beside =
-            crate::remote::store::data_dir().map(|d| d.join("save-backups").join("before-restore"));
+        let beside = ps5upload_core::state_dir::state_dir()
+            .map(|d| d.join("save-backups").join("before-restore"));
         local::restore_zip_any_user(
             &host,
             &title_id,
@@ -1881,6 +1905,58 @@ pub fn copy_to_console(
         to: dst.path.clone(),
         parts,
     })
+}
+
+/// What a copy to a user with no save of the game yet (save sync's one-time "first copy") would
+/// refuse, read only. The copy itself is [`copy_to_console`]'s, which sends such a save whole and
+/// makes each image theirs (`restore_owned`, the helper's `save.owner`: their account and user
+/// in its param.sfo, its row in their save database; a game shows Continue after it, measured on
+/// FW 13.60, #809). Refused: no place to keep a copy of the save sent, a helper there that can't
+/// change a save's owner, or a user who has never saved any PS5 game there (they have no save
+/// database yet, and making one has never been tried).
+pub fn first_copy_check(to: &dyn Console, to_user: u32) -> Result<(), String> {
+    to.can_back_up()?;
+    if !to.can_make_owner() {
+        return Err(NO_OWNER_HELPER.into());
+    }
+    if !to.user_has_saves(to_user)? {
+        return Err(NO_SAVE_DATABASE.into());
+    }
+    Ok(())
+}
+
+/// [`first_copy_check`]'s words when the helper there is too old.
+pub const NO_OWNER_HELPER: &str =
+    "The PS5Upload helper on that PS5 is too old to make a save another user's. Update it there, then try again.";
+/// [`first_copy_check`]'s words for a user with no saved data at all on that PS5.
+pub const NO_SAVE_DATABASE: &str =
+    "That user has never saved a PS5 game on that PS5, so a save can't be added for them yet. Start any PS5 game once as that user and save, then try again.";
+
+/// What [`copy_to_console`] would refuse before changing anything, for save sync to say up front
+/// (`save_sync_auto`): no place to keep the target's save first, no PS5 save of the game for
+/// `from_user`, none of it for `to_user` yet (that is the one-time first copy, checked by
+/// [`first_copy_check`]), or images the target lacks that this helper can't make theirs (#809).
+/// Reads only.
+pub fn copy_check(
+    from: &dyn Console,
+    to: &dyn Console,
+    title_id: &str,
+    from_user: u32,
+    to_user: u32,
+) -> Result<(), Failed> {
+    let title_id = title_id.trim().to_ascii_uppercase();
+    if !plain(&title_id) {
+        return Err("unexpected title ID".into());
+    }
+    to.can_back_up()?;
+    let source = from.saves()?;
+    let there = to.saves()?;
+    let src = ps5_save_of(&source, &title_id, from_user, "This user")?;
+    let Some(dst) = target_or_none(&there, &title_id, to_user)? else {
+        return Err(no_target_save(&title_id).into());
+    };
+    adds_slots(from, to, &title_id, src, Some(dst))?;
+    Ok(())
 }
 
 /// An emulator's save onto another console: plain files, so they go as they are, through the
@@ -2951,6 +3027,32 @@ mod tests {
         assert!(copy_to_user(&c, &body(A, B)).is_ok());
     }
 
+    /// A part with nothing but its sce_sys next to one with files (Minecraft keeps one): the
+    /// copy goes through, that part going across as an empty image. It used to refuse the whole
+    /// copy ("the shared save's ... has no files").
+    #[test]
+    fn an_empty_part_next_to_one_with_files_goes_across_empty() {
+        let manifest = json!({"kind": SHARE_KIND, "title_id": T, "images": [MAIN, STAR]});
+        let m = manifest.to_string();
+        // With sce_sys only, and with no folder at all (a zip keeps no empty folder).
+        let star_sys = format!("{STAR}/{SYS_DIR}/param.sfo");
+        let main_dat = format!("{MAIN}/GAME.DAT");
+        for zip in [
+            zip_of(&[
+                (&main_dat, b"x"),
+                (&star_sys, b"x"),
+                (SHARE_MANIFEST, m.as_bytes()),
+            ]),
+            zip_of(&[(&main_dat, b"x"), (SHARE_MANIFEST, m.as_bytes())]),
+        ] {
+            let c = Fake::both(&[MAIN, STAR]);
+            let parts = import(&c, &folder(B), B, &zip, None, None).unwrap();
+            assert_eq!(parts, vec![MAIN.to_string(), STAR.to_string()]);
+            assert_eq!(c.replaced.borrow()[MAIN], b"x".to_vec());
+            assert_eq!(c.replaced.borrow()[STAR], Vec::<u8>::new());
+        }
+    }
+
     /// A file shared before 10.6.0 (one image, files at the top) still loads.
     #[test]
     fn an_old_one_image_file_still_loads() {
@@ -3109,6 +3211,42 @@ mod tests {
                 format!("owner {}/{MAIN}", folder(B)),
             ]
         );
+        let _ = cleanup_temp_dir(&tmp.to_string_lossy());
+    }
+
+    /// After a factory reset: the backup is of a user the console no longer has (A), the only user
+    /// now (B) has no save of the game. Its images go into B's folder whole and are made B's.
+    /// The same backup restored to the user it came from, with no save of the game there, is
+    /// made theirs too (Restore to another user refuses that one).
+    #[test]
+    fn a_backup_from_before_a_reset_becomes_the_new_users_save() {
+        let tmp = make_temp_dir("restoretest").unwrap();
+        let zip = backup_zip(&tmp, &[MAIN, STAR]);
+        // A USB backup's name, built from its folder's user.
+        let file = format!("{T}_user{A:08x}_restored.zip");
+        let c = Fake {
+            saves: vec![],
+            owner: true,
+            ..Fake::both(&[MAIN, STAR])
+        };
+        let done = restore_backup_into(&c, T, &file, &zip, B).unwrap();
+        assert_eq!(done.to, folder(B));
+        assert_eq!(
+            c.calls(),
+            vec![
+                format!("put_added {}", folder(B)),
+                format!("owner {}/{STAR}", folder(B)),
+                format!("owner {}/{MAIN}", folder(B)),
+            ]
+        );
+        let c = Fake {
+            saves: vec![],
+            owner: true,
+            ..Fake::both(&[MAIN, STAR])
+        };
+        assert!(restore_to_user(&c, T, &file, &zip, A).is_err());
+        assert!(restore_backup_into(&c, T, &file, &zip, A).is_ok());
+        assert!(c.calls().contains(&format!("owner {}/{MAIN}", folder(A))));
         let _ = cleanup_temp_dir(&tmp.to_string_lossy());
     }
 
@@ -3298,6 +3436,42 @@ mod tests {
         )
         .unwrap_err();
         assert!(e.msg.contains("Start the game once"), "{}", e.msg);
+    }
+
+    /// Save sync asks first what a copy to another console would refuse, changing nothing: a
+    /// target with no save of the game, images the user there lacks with a helper that can't
+    /// make them theirs (#809), no backup place. With the images there, or a helper that can, it
+    /// may go.
+    #[test]
+    fn the_copy_check_says_what_a_copy_would_refuse_and_writes_nothing() {
+        let from = Fake::two_users(&["sdimg_a"], &["sdimg_a"]);
+        let to = Fake::two_users(&["sdimg_a"], &["sdimg_a"]);
+        copy_check(&from, &to, "PPSA01650", A, B).unwrap();
+        assert!(!to.wrote() && to.calls().is_empty());
+        let to = Fake::two_users(&["sdimg_a"], &[]);
+        assert_eq!(
+            copy_check(&from, &to, "PPSA01650", A, B)
+                .unwrap_err()
+                .missing,
+            vec!["sdimg_a".to_string()]
+        );
+        let to = Fake {
+            owner: true,
+            ..Fake::two_users(&["sdimg_a"], &[])
+        };
+        copy_check(&from, &to, "PPSA01650", A, B).unwrap();
+        let mut to = Fake::two_users(&["sdimg_a"], &["sdimg_a"]);
+        to.saves.clear();
+        assert!(copy_check(&from, &to, "PPSA01650", A, B)
+            .unwrap_err()
+            .msg
+            .contains("Start the game once"));
+        let to = Fake {
+            no_backup_dir: true,
+            ..Fake::two_users(&["sdimg_a"], &["sdimg_a"])
+        };
+        assert!(copy_check(&from, &to, "PPSA01650", A, B).is_err());
+        assert!(!to.wrote());
     }
 
     // The Witcher 3 names every save of its own: another user never has a slot of the same name.

@@ -145,6 +145,27 @@ describe("buildReport", () => {
     expect(settings).not.toContain("wake_rp_key");
   });
 
+  // 13.0.6: the account IDs set from Accounts went out whole, with each user's name.
+  it("settings.json leaves out the kept account IDs and their users' names", async () => {
+    const mem = new Map([
+      ["ps5upload.account_ids.v1", '{"192.0.2.100|268435457":{"id":"0x1234abcd5678ef90","name":"SomePlayer"}}'],
+      ["ps5upload.theme", "dark"],
+    ]);
+    vi.stubGlobal("localStorage", {
+      get length() {
+        return mem.size;
+      },
+      key: (i: number) => [...mem.keys()][i] ?? null,
+      getItem: (k: string) => mem.get(k) ?? null,
+    });
+    const r = await buildReport(opts({ sources: new Set<SourceId>(["settings"]) }));
+    const settings = r.entries.find((e) => e.path === "settings.json")?.text ?? "";
+    expect(settings).toContain("ps5upload.theme");
+    expect(settings).not.toContain("account_ids");
+    expect(settings).not.toContain("1234abcd5678ef90");
+    expect(settings).not.toContain("SomePlayer");
+  });
+
   it("settings.json summarizes the mesh state, whose console fields hold the wake keys", async () => {
     // The mesh keeps each console field as "c:<address>:<field>", out of reach of the
     // key-name redaction: copied as is, a console's Remote Play keys went out in settings.json.
@@ -191,6 +212,28 @@ describe("buildReport", () => {
   it("reads the console the report is about, not the selected tab", async () => {
     await buildReport(opts({ consoles: ["192.0.2.99"], sources: new Set<SourceId>(["console_logs"]) }));
     expect(snapshot).toHaveBeenCalledWith(expect.objectContaining({ host: "192.0.2.99" }));
+  });
+
+  // #1014: a free-space mismatch with the PS5's Storage screen must be explainable from the zip.
+  it("drives.txt carries each drive's raw numbers in bytes, GiB and GB", async () => {
+    snapshot.mockResolvedValue({
+      snapshot: {
+        volumes: [
+          { path: "/data", fs_type: "ufs", mount_from: "/dev/ssd0.user", total_bytes: 716_000_000_000, free_bytes: 112_000_000_000, safety_reserve_bytes: 1_073_741_824, allocatable_bytes: 110_926_258_176, likely_fits_bytes: 92_000_000_000, writable: true },
+          { path: "/mnt/sandbox", fs_type: "tmpfs", total_bytes: 1, free_bytes: 1, writable: true, is_placeholder: true },
+        ],
+        hw_storage: { total_bytes: 1, free_bytes: 1, used_bytes: 0, reserved_bytes: 0, user_total_bytes: 716_000_000_000, user_free_bytes: 112_000_000_000, user_reserved_bytes: 27_000_000_000, system_data_total_bytes: 0, system_data_free_bytes: 0, system_ex_total_bytes: 0, system_ex_free_bytes: 0 },
+      },
+      klog: null,
+      syslog: null,
+      payload_logs: [],
+    });
+    const r = await buildReport(opts({ sources: new Set<SourceId>(["helper_log"]) }));
+    const t = r.entries.find((e) => e.path === "drives.txt")?.text ?? "";
+    expect(t).toContain("/data  (ufs, /dev/ssd0.user, rw)");
+    expect(t).toContain("free: 112000000000 bytes = 104 GiB = 112 GB");
+    expect(t).toContain("held back by the PS5 (f_bfree - f_bavail): 27000000000 bytes");
+    expect(t).not.toContain("/mnt/sandbox");
   });
 
   it("an unreachable console's missing kernel and system logs are named in MISSING.txt", async () => {

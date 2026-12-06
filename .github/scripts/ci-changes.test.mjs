@@ -29,8 +29,17 @@ test("CHANGELOG.md with code: the full client lane, and no separate docs job", (
   assert.ok(outputLines(r).includes("docs_only=false"));
 });
 
+test("PS5Upload Play only: its own Docker build", () => {
+  assert.deepEqual(on(["apps/play/src/main.cpp", "apps/play/sce_sys/param.json"]), ["play"]);
+  assert.deepEqual(on(["scripts/check-play-version.mjs"]), ["play", "scripts"]);
+});
+
 test("client only: client, android, and the payload that embeds the console page", () => {
   assert.deepEqual(on(["client/src/screens/Home.tsx", "client/src/i18n/en.ts"]), ["android", "client", "payload"]);
+});
+
+test("the generated API types: the client, and the engine test that checks them", () => {
+  assert.deepEqual(on(["client/src/api/generated/engine.ts"]), ["android", "client", "engine", "payload"]);
 });
 
 test("desktop shell only: desktop, android, and the client tests that read it", () => {
@@ -83,8 +92,9 @@ test("payload headers reach the engine's tests; backup.c a client test", () => {
   assert.deepEqual(on(["payload/src/backup.c"]), ["client", "ctest", "payload"]);
 });
 
-test("tailnet: the helper and the engine", () => {
-  assert.deepEqual(on(["tailnet/src/noise.c"]), ["android", "desktop", "engine", "payload"]);
+test("tailnet: the helper, the engine, and PS5Upload Play (its TLS roots)", () => {
+  assert.deepEqual(on(["tailnet/src/noise.c"]), ["android", "desktop", "engine", "payload", "play"]);
+  assert.ok(on(["tailnet/src/isrg_roots.h"]).includes("play"));
 });
 
 test("a workflow, a lockfile, VERSION or a submodule runs everything", () => {
@@ -121,6 +131,13 @@ test("markdown the engine or the app embeds is not docs-only", () => {
 
 test("the site's guest and pad pages are checked against the client build", () => {
   assert.deepEqual(on(["site/join/index.html"]), ["client"]);
+  assert.deepEqual(on(["site/pad/index.html"]), ["client"]);
+  // The Rooms page too: a hand edit to the built file must meet check-embedded-pages.mjs.
+  assert.deepEqual(on(["site/rooms/index.html"]), ["client"]);
+});
+
+test("the Share page is embedded in the engine", () => {
+  assert.deepEqual(on(["site/share/index.html"]), ["engine"]);
 });
 
 test("a script anywhere gets the full repo-scripts matrix", () => {
@@ -134,4 +151,22 @@ test("every lane the PR gate knows is a lane this script outputs", () => {
   for (const [job, lane] of Object.entries(JOB_LANES)) {
     if (lane !== "always") assert.ok(outputs.has(lane), `${job}: ${lane}`);
   }
+});
+
+test("new_tests: on for a PR that adds or changes a test, off for everything run because of --all", () => {
+  const out = (files) => outputLines(classify(files)).find((l) => l.startsWith("new_tests="));
+  assert.equal(out(["payload/tests/smbd_copy_selftest.c"]), "new_tests=true");
+  assert.equal(out(["engine/crates/ps5upload-ctest/tests/readback.rs"]), "new_tests=true");
+  assert.equal(out(["engine/crates/ps5upload-engine/src/join_net.rs"]), "new_tests=true");
+  assert.equal(out(["client/src/lib/format.test.ts"]), "new_tests=true");
+  assert.equal(out(["client/e2e/upload.spec.ts", "client/src-tauri/src/lib.rs", "README.md"]), "new_tests=false");
+  assert.equal(out(["payload/src/stream_relay.c"]), "new_tests=false");
+  assert.equal(out([]), "new_tests=false", "an unreadable list or --all: every lane, but not this job");
+});
+
+test("new_tests_os: macOS when a payload self-test changed (make test-payload runs them there), else Linux", () => {
+  const os = (files) => outputLines(classify(files)).find((l) => l.startsWith("new_tests_os="));
+  assert.equal(os(["payload/tests/smbd_copy_selftest.c", "client/src/lib/format.test.ts"]), "new_tests_os=macos-15");
+  assert.equal(os(["engine/crates/ps5upload-ctest/tests/readback.rs"]), "new_tests_os=ubuntu-24.04");
+  assert.equal(os([]), "new_tests_os=ubuntu-24.04");
 });

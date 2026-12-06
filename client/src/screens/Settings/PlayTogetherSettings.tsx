@@ -23,6 +23,14 @@ import {
   type NetSettingsBody,
   type NetSource,
 } from "../Play/playTogetherState";
+import { ConnectionCheck } from "./ConnectionCheck";
+
+/** What the switches show after a save the engine refused: what they showed before it, unless
+ *  something newer than the refused value (`shown`) is already there. */
+export function afterRefusedSave<T>(cur: T, shown: T, before: T): T {
+  return cur === shown ? before : cur;
+}
+
 /**
  * Settings › App › Play Together: where invites work. Anywhere: one link (through the signalling
  * hub, the friend's browser connecting straight to this computer over WebRTC, staying on the Wi-Fi
@@ -93,6 +101,15 @@ export function PlayTogetherSettings() {
     }
     return r.error ?? null;
   };
+  // A switch shows its new value at once and goes back when the engine refuses it (or can't be
+  // reached): it used to stay on what was never saved.
+  const saveShown = (shown: NetSettings, body: NetSettingsBody) => {
+    const before = net;
+    setNet(shown);
+    void save(body).then((err) => {
+      if (err) setNet((cur) => afterRefusedSave(cur, shown, before));
+    });
+  };
 
   if (unread) {
     return (
@@ -103,7 +120,7 @@ export function PlayTogetherSettings() {
         {tr(
           "pt_unavailable",
           undefined,
-          "Play Together could not start. Check that the engine is up to date.",
+          "Your Play Room could not start. Check that the engine is up to date.",
         )}
       </p>
     );
@@ -156,13 +173,11 @@ export function PlayTogetherSettings() {
           value={invites}
           onChange={(v) => {
             const anywhere = v === "anywhere";
-            setNet({
-              ...net,
-              internetInvites: anywhere,
-              invites: anywhere ? "anywhere" : "wifi",
-            });
             // Both names: an engine from before `invites` reads internet_invites.
-            void save(invitesBody(anywhere ? "anywhere" : "wifi"));
+            saveShown(
+              { ...net, internetInvites: anywhere, invites: anywhere ? "anywhere" : "wifi" },
+              invitesBody(anywhere ? "anywhere" : "wifi"),
+            );
           }}
           segments={[
             {
@@ -200,8 +215,7 @@ export function PlayTogetherSettings() {
         <Toggle
           checked={net.upnp}
           onChange={(on) => {
-            setNet({ ...net, upnp: on });
-            void save({ upnp: on });
+            saveShown({ ...net, upnp: on }, { upnp: on });
           }}
           label={tr(
             "pt_set_upnp",
@@ -261,18 +275,32 @@ export function PlayTogetherSettings() {
           </p>
         </div>
       )}
+      {net.port !== null && invites === "anywhere" && <ConnectionCheck port={net.port || null} />}
       <div data-testid="pt-set-video-track">
         <Toggle
           checked={net.videoTrack}
           onChange={(on) => {
-            setNet({ ...net, videoTrack: on });
-            void save({ video_track: on });
+            saveShown({ ...net, videoTrack: on }, { video_track: on });
           }}
           label={tr("pt_set_video_track", undefined, "Video track for internet friends")}
           hint={tr(
             "pt_set_video_track_hint",
             undefined,
             "Sends the picture the way video calls do, so a lost packet costs a resend instead of a frozen picture. Off: the picture goes with the controls and the sound, as before.",
+          )}
+        />
+      </div>
+      <div data-testid="pt-set-play-discovery">
+        <Toggle
+          checked={net.playDiscovery}
+          onChange={(on) => {
+            saveShown({ ...net, playDiscovery: on }, { play_discovery: on });
+          }}
+          label={tr("pt_set_play_discovery", undefined, "PS5Upload Play can find this computer")}
+          hint={tr(
+            "pt_set_play_discovery_hint",
+            undefined,
+            "PS5Upload Play on your PS5 looks for this computer on your home network. Off: type this computer's address in the app instead.",
           )}
         />
       </div>

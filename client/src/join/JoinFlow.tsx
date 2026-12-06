@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Users } from "lucide-react";
 
 import { useTr } from "../state/lang";
@@ -6,12 +6,22 @@ import { tokenKey } from "../lib/joinClient";
 import { joinAppLink } from "../lib/joinProtocol";
 import { OpenInAppGate } from "../components/OpenInAppGate";
 import { JoinView } from "./JoinView";
-import { holdWhileJoined, JoinSession } from "./session";
+import { holdWhileJoined, JoinSession, restartsAfterCache } from "./session";
 import type { JoinTransport } from "./rtcTransport";
 import type { NetPath } from "./netPath";
 import { defaultName, lastName, rememberName } from "./guestName";
 import { OpenOnWifi, useHubDown } from "./OpenOnWifi";
+import { PlayOnPs5 } from "./Ps5Page";
 import { sidewaysNow } from "../lib/pageFill";
+import { fetchStatus } from "../lib/room/hubRooms";
+import { knockPlan } from "../lib/room/knock";
+import { deviceId, dropPass, friendKeys, passFor } from "../lib/room/played";
+import { APP_VERSION } from "../lib/room/version";
+import { readViewers } from "../lib/room/rooms";
+import { rtcTransport } from "./rtcTransport";
+import { RoomOverlay } from "./RoomOverlay";
+import { usePageNotice } from "./PageNotice";
+import type { RoomFragment } from "./roomFragment";
 
 export { NAME_KEY, defaultName } from "./guestName";
 
@@ -19,6 +29,19 @@ export { NAME_KEY, defaultName } from "./guestName";
 function hasPlace(invite: string | null): boolean {
   try {
     return !!sessionStorage.getItem(tokenKey(invite));
+  } catch {
+    return false;
+  }
+}
+
+/** Whether the host's own page (on their Wi-Fi or Tailscale) may offer "Ask to watch": its
+ *  engine's preview, beside the socket, lists `"viewers"` and the room takes some. Never guessed:
+ *  an engine from before viewers would seat someone who asked to watch as a player. */
+export async function lanTakesViewers(socketUrl: string, get: typeof fetch = fetch): Promise<boolean> {
+  try {
+    const r = await get(socketUrl.replace(/^ws/, "http").replace(/\/ws$/, "/preview"));
+    const p = (await r.json()) as { caps?: unknown; room?: { viewers?: unknown } };
+    return r.ok && readViewers(p.room?.viewers, Array.isArray(p.caps) ? (p.caps as string[]) : [])[1] > 0;
   } catch {
     return false;
   }
@@ -53,6 +76,8 @@ export function JoinFlow({
   lanUrl = null,
   path = null,
   internet,
+  room = null,
+  hostKeys,
 }: {
   url: string;
   invite: string | null;
@@ -66,12 +91,43 @@ export function JoinFlow({
   path?: NetPath | null;
   /** An internet invite (absent: one when it has a transport). */
   internet?: boolean;
+  /** Play Rooms: a room to knock on (from the website's Rooms page), no invite. */
+  room?: RoomFragment | null;
+  /** What the host is known by before joining (lib/room/played `friendKeys`), for its friend
+   *  pass. A room is known by its lobby. */
+  hostKeys?: string[];
 }) {
   const tr = useTr();
   const hubDown = useHubDown(transport && internet !== false ? url : null, lanUrl);
   const [name, setName] = useState(() => lastName(defaultName(typeof navigator === "undefined" ? "" : navigator.userAgent)));
   const [session, setSession] = useState<JoinSession | null>(null);
   const [round, setRound] = useState(0);
+  const notice = usePageNotice();
+  const [password, setPassword] = useState("");
+  // Watching (no seat) is offered only where the host is known to take viewers: a room whose
+  // card said so, or the host's own page asking its engine. `watch`: what the last ask was.
+  const [canWatch, setCanWatch] = useState(!!room?.watch);
+  const [watch, setWatch] = useState(room?.watch === "go");
+  useEffect(() => {
+    if (room || internet !== false) return;
+    let alive = true;
+    void lanTakesViewers(url).then((ok) => alive && setCanWatch(ok));
+    return () => {
+      alive = false;
+    };
+  }, [room, internet, url]);
+  // The room's key (to seal the password), from the hub's lookup of this room.
+  const [pk, setPk] = useState<string | null>(null);
+  useEffect(() => {
+    if (!room?.pw) return;
+    let alive = true;
+    void fetchStatus({ base: `https://${room.hub}`, viaEngine: false }, [room.lobby]).then((r) => {
+      if (alive && typeof r === "object") setPk(r.rooms[room.lobby]?.pk ?? null);
+    });
+    return () => {
+      alive = false;
+    };
+  }, [room]);
   // When the name step shows (after the "Open in the app?" question too), a TV's remote or a
   // keyboard starts on Join, or on the name when there is none yet (#926). Not the name on a
   // touch screen, where its keyboard would cover the page.
@@ -83,11 +139,48 @@ export function JoinFlow({
     if (id) el.querySelector<HTMLElement>(`[data-testid="${id}"]`)?.focus({ preventScroll: true });
   }, []);
 
-  const go = (n: string) => {
+  const go = async (n: string, pw: string = password, asViewer: boolean = watch) => {
     // Remembered on this device: the next invite has it filled in.
     const clean = rememberName(n);
     if (!clean) return;
-    const s = new JoinSession({ url, invite, name: clean, host, transport, path, ...(internet === undefined ? {} : { internet }) });
+    // A room from Rooms: the responsibility notice first, once per device (design 7B).
+    if (room && room.via === "rooms" && !(await notice.ask())) return;
+    setWatch(asViewer);
+    const role = asViewer ? { role: "viewer" as const } : {};
+    const keys = room ? friendKeys({ lobby: room.lobby }) : (hostKeys ?? []);
+    const t = room
+      ? rtcTransport(
+          { room: room.lobby, key: "", fp: "", hub: room.hub },
+          {
+            video: true,
+            log: (m) => console.info(`[join] ${m}`),
+            knock: knockPlan({
+              via: room.via,
+              name: clean,
+              device: deviceId(),
+              client: "web",
+              ver: APP_VERSION,
+              password: room.pw && pw ? pw : null,
+              pass: passFor(keys),
+              pk,
+              dropPass,
+              ...role,
+              code: room.code ?? null,
+            }),
+          },
+        )
+      : transport;
+    const s = new JoinSession({
+      url,
+      invite,
+      name: clean,
+      host,
+      transport: t,
+      path,
+      friendKeys: keys,
+      ...role,
+      ...(room ? { internet: true, ...(room.tag ? { hostTag: room.tag } : {}) } : internet === undefined ? {} : { internet }),
+    });
     setSession(s);
     setRound((r) => r + 1);
     s.start();
@@ -95,7 +188,8 @@ export function JoinFlow({
 
   // A reload while playing resumes the place without asking again.
   useEffect(() => {
-    if (!session && hasPlace(invite) && name.trim()) go(name);
+    // (No role: the place says whether it is a seat or a viewer's.)
+    if (!session && !room && hasPlace(invite) && name.trim()) void go(name, password, false);
     // Once, on load.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -103,11 +197,27 @@ export function JoinFlow({
   // This page has no store: the session is its own.
   useEffect(() => (session ? holdWhileJoined(session) : undefined), [session]);
 
+  const latestGo = useRef(go);
+  useEffect(() => {
+    latestGo.current = go;
+  });
   useEffect(() => {
     if (!session) return;
     const away = () => session.stop();
+    // Back or Forward to this page as the browser kept it: the session was stopped on the way
+    // out and nothing would start it again, so the game would sit there, still. Join again (the
+    // place is kept for a while, as for a reload).
+    const back = (e: PageTransitionEvent) => {
+      if (restartsAfterCache(e.persisted, session.snapshot.stage.kind)) void latestGo.current(name);
+    };
     window.addEventListener("pagehide", away);
-    return () => window.removeEventListener("pagehide", away);
+    window.addEventListener("pageshow", back);
+    return () => {
+      window.removeEventListener("pagehide", away);
+      window.removeEventListener("pageshow", back);
+    };
+    // The name is the one this session joined with.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [session]);
 
   if (session) {
@@ -120,22 +230,41 @@ export function JoinFlow({
         onLeave={() => setSession(null)}
         onAgain={() => {
           session.stop();
-          go(name);
+          void go(name);
+        }}
+        onAgainWith={(o) => {
+          session.stop();
+          if (o.name) setName(o.name);
+          if (o.password) setPassword(o.password);
+          void go(o.name ?? name, o.password ?? password);
         }}
         onFullscreen={pageFullscreen}
+        roomExtras={
+          <>
+            <RoomOverlay
+              link={session.room}
+              ownRttMs={null}
+              ownTier={null}
+              ensureNotice={() => notice.ask()}
+              onRules={notice.show}
+              touch={typeof window !== "undefined" && !!window.matchMedia?.("(pointer: coarse)").matches}
+            />
+            {notice.sheet}
+          </>
+        }
       />
     );
   }
 
   const shownHost = host ?? tr("join_host_fallback", undefined, "your friend");
   const nameStep = (
-    <div className="flex min-h-[100dvh] items-center justify-center bg-black px-6 text-white" data-testid="join-name-step" data-join-ui="">
+    <div className="flex min-h-[100dvh] items-center justify-center bg-black px-6 py-6 text-white" data-testid="join-name-step" data-join-ui="">
       <form
         ref={form}
         className="w-full max-w-sm space-y-4 rounded-2xl border border-white/10 bg-neutral-900 p-6"
         onSubmit={(e) => {
           e.preventDefault();
-          go(name);
+          void go(name);
         }}
       >
         <div className="flex items-center gap-3">
@@ -144,11 +273,15 @@ export function JoinFlow({
           </span>
           <div>
             <h1 className="text-lg font-semibold">{tr("join_title", undefined, "Join a friend's game")}</h1>
-            <p className="text-sm text-white/60">{tr("join_title_body", { host: shownHost }, `Play on ${shownHost}'s PS5 as Player 2, 3 or 4.`)}</p>
+            <p className="text-sm text-white/60">
+              {room?.watch === "go"
+                ? tr("join_watch_body", { host: shownHost }, `Watch and hear ${shownHost}'s game. You don't play.`)
+                : tr("join_title_body", { host: shownHost }, `Play on ${shownHost}'s PS5 as Player 2, 3 or 4.`)}
+            </p>
           </div>
         </div>
         <label className="block space-y-1.5">
-          <span className="text-sm font-medium">{tr("join_name_label", undefined, "Your name")}</span>
+          <span className="block text-sm font-medium">{tr("join_name_label", undefined, "Your name")}</span>
           <input
             value={name}
             onChange={(e) => setName(e.target.value)}
@@ -159,19 +292,85 @@ export function JoinFlow({
           />
           <span className="block text-xs text-white/50">{tr("join_name_hint", undefined, "Your friend sees this when you ask to join.")}</span>
         </label>
+        {room?.pw && (
+          <label className="block space-y-1.5">
+            <span className="block text-sm font-medium">{tr("room_password", undefined, "Password")}</span>
+            <input
+              type="password"
+              value={password}
+              onChange={(e) => setPassword(e.target.value)}
+              maxLength={64}
+              autoComplete="current-password"
+              className="block w-full rounded-lg border border-white/15 bg-black px-3 py-2 text-base outline-none focus:border-white/50"
+              data-testid="join-password"
+            />
+          </label>
+        )}
         <button
           type="submit"
-          disabled={!name.trim()}
+          disabled={!name.trim() || (!!room?.pw && password.length < 4)}
           className="w-full rounded-full bg-white py-2.5 text-sm font-semibold text-black disabled:opacity-40"
           data-testid="join-go"
+          data-watch={room?.watch === "go" ? "1" : undefined}
         >
-          {tr("join_button", undefined, "Join")}
+          {room?.watch === "go" ? tr("rooms_watch_ask", undefined, "Ask to watch") : tr("join_button", undefined, "Join")}
         </button>
+        {/* Watching instead: no seat, no controller. Only where the host takes viewers. */}
+        {canWatch && room?.watch !== "go" && (
+          <button
+            type="button"
+            disabled={!name.trim() || (!!room?.pw && password.length < 4)}
+            onClick={() => void go(name, password, true)}
+            className="w-full rounded-full bg-white/15 py-2.5 text-sm font-semibold disabled:opacity-40"
+            data-testid="join-watch"
+          >
+            {tr("rooms_watch_ask", undefined, "Ask to watch")}
+          </button>
+        )}
+        {(invite || room) && <PlayOnPs5 />}
+        {/* A room is picked from the website's Rooms list: Cancel goes back to it. */}
+        {room && (
+          <button
+            type="button"
+            onClick={backToRooms}
+            className="w-full rounded-full py-2 text-sm text-white/70 hover:text-white"
+            data-testid="join-cancel"
+          >
+            {tr("join_cancel", undefined, "Cancel")}
+          </button>
+        )}
         {hubDown && lanUrl && <OpenOnWifi href={lanUrl} />}
+        {room && (
+          <button type="button" className="block w-full text-center text-xs text-white/60 underline" onClick={notice.show} data-testid="room-rules">
+            {tr("room_notice_link", undefined, "Rules & responsibility")}
+          </button>
+        )}
+        <p className="text-center text-[11px] leading-snug text-white/40" data-testid="join-legal">
+          {tr(
+            "join_legal",
+            undefined,
+            "PS5Upload is free, unofficial and not affiliated with Sony. You're responsible for what you say and do while you play.",
+          )}
+        </p>
       </form>
+      {notice.sheet}
     </div>
   );
   // A link opened in a browser: offer the app first (Slack-style); a typed code has no link. The
   // app joins an internet invite too (state/joinSession), so it is offered for every link.
   return invite ? <OpenInAppGate appLink={joinAppLink(location.href)}>{nameStep}</OpenInAppGate> : nameStep;
+}
+
+/** Back to the Rooms list this room was picked from: the browser's own Back when the guest came
+ *  from it (keeps its filters and scroll), else the Rooms page beside this one. */
+export function backToRooms(): void {
+  const rooms = new URL("../rooms/", window.location.href);
+  let fromRooms: boolean;
+  try {
+    fromRooms = !!document.referrer && new URL(document.referrer).pathname === rooms.pathname;
+  } catch {
+    fromRooms = false;
+  }
+  if (fromRooms && window.history.length > 1) window.history.back();
+  else window.location.assign(rooms.href);
 }

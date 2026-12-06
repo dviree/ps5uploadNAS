@@ -5,6 +5,7 @@ import {
   Gamepad2,
   HardDriveDownload,
   Layers,
+  LibraryBig,
   Pause,
   Play,
   ShieldCheck,
@@ -23,6 +24,7 @@ import {
   type InstalledTitle,
   type SdkScanResponse,
 } from "../../api/ps5";
+import { type FakelibChoice, hasFakelibFolder, readFakelibLists, setFakelibChoice } from "../../api/fakelibOff";
 import { hiddenIcons, setIconHidden } from "../../api/hiddenIcons";
 import { Button, Card, ErrorCard } from "../../components";
 // Direct import to avoid the barrel's circular-dep warning at build.
@@ -31,7 +33,7 @@ import { mgmtAddr, transferAddr } from "../../lib/addr";
 import { isBackportEligible } from "../../lib/backport";
 import { krakenGameFor, krakenTitleIds } from "../../lib/mounter";
 import { isSmpMountSource } from "../../lib/mountPaths";
-import { humanizePs5Error } from "../../lib/humanizeError";
+import { humanizePs5Error, humanizeUninstallError } from "../../lib/humanizeError";
 import { useStaleHostGuard } from "../../lib/staleHostGuard";
 import { isTauriEnv } from "../../lib/tauriEnv";
 import { audit } from "../../state/auditLog";
@@ -48,6 +50,7 @@ import { withConsolePrefix } from "../../state/roster";
 import { BackportPanel } from "../Backport/BackportPanel";
 import { DisplacedInstallNotice } from "./DisplacedInstallNotice";
 import { DumpThisGame, isDumpable, useTitleDumpJobs } from "./DumpThisGame";
+import { GameLibsCrashHint, gameLibsChoices, gameLibsLabel, gameLibsState } from "./gameLibraries";
 import { useCollectionItems, useCollectionLoaded } from "./collectionLink";
 import { InstalledKindBadge, installedKindOf } from "./installedKind";
 import { readRunningApps } from "./runningAppsRead";
@@ -113,6 +116,9 @@ export function OnThisPs5Card({
   const [actionError, setActionError] = useState<{ title: string; detail: string } | null>(null);
   /** Whether its home-screen icon is hidden; undefined when the console cannot say. */
   const [hidden, setHidden] = useState<boolean | undefined>(undefined);
+  /** The game's own libraries (its fakelib folder, #1064): its setting, and whether its last run
+   *  crashed with them in place; undefined when it has none, or the console cannot say. */
+  const [libs, setLibs] = useState<{ choice: FakelibChoice; crashed: boolean } | undefined>(undefined);
   const [sdk, setSdk] = useState<SdkScanResponse>({ titles: [] });
   const [backportOpen, setBackportOpen] = useState(false);
   const [corpus, setCorpus] = useState<FakelibCorpus>(EMPTY_CORPUS);
@@ -129,7 +135,19 @@ export function OnThisPs5Card({
   useEffect(() => {
     let cancelled = false;
     setHidden(undefined);
+    setLibs(undefined);
     setSdk({ titles: [] });
+    if (!title.system) {
+      const addr = mgmtAddr(host);
+      Promise.all([
+        readFakelibLists(addr),
+        hasFakelibFolder(addr, title.titleId, title.source).catch(() => false),
+      ])
+        .then(([lists, present]) => {
+          if (!cancelled) setLibs(gameLibsState(lists, title.titleId, present));
+        })
+        .catch(() => {});
+    }
     hiddenIcons(host)
       .then((ids) => {
         if (!cancelled) setHidden(ids.includes(title.titleId));
@@ -145,7 +163,7 @@ export function OnThisPs5Card({
     return () => {
       cancelled = true;
     };
-  }, [host, title.titleId, title.source]);
+  }, [host, title.titleId, title.source, title.system]);
 
   const sdkRow = useMemo(
     () => (sdk.titles ?? []).find((r) => r.title_id === title.titleId),
@@ -207,7 +225,7 @@ export function OnThisPs5Card({
       if (probe.isStale()) return;
       setActionError({
         title: tr("installed_uninstall_failed", { name: t.titleName }, `Couldn't uninstall ${t.titleName}`),
-        detail: humanizePs5Error(e instanceof Error ? e.message : String(e)),
+        detail: humanizeUninstallError(e instanceof Error ? e.message : String(e)),
       });
     } finally {
       setBusy(null);
@@ -360,20 +378,13 @@ export function OnThisPs5Card({
       const raw = e instanceof Error ? e.message : String(e);
       // Sony's 0x80B2xxxx codes read as install failures in the shared wording: an uninstall
       // says what it is.
-      const code = /0x80B2_?[0-9A-Fa-f]{4}/i.exec(raw)?.[0];
       setActionError({
         title: tr(
           "installed_uninstall_failed",
           { name: t.titleName },
           `Couldn't uninstall ${t.titleName}`,
         ),
-        detail: code
-          ? tr(
-              "installed_uninstall_refused",
-              { code },
-              `The PS5 refused to uninstall it (${code}). Close the game if it is running and try again; if it stays, delete it from the PS5's Settings → Storage.`,
-            )
-          : humanizePs5Error(raw),
+        detail: humanizeUninstallError(raw),
       });
     } finally {
       setBusy(null);
@@ -416,6 +427,71 @@ export function OnThisPs5Card({
     } finally {
       setBusy(null);
     }
+  };
+
+  /** Set the game's own libraries (its fakelib folder) for its next start (#1064): used (the
+   *  default), off for this game, or on for this game. */
+  const setLibsChoice = async (choice: FakelibChoice) => {
+    if (libs === undefined) return;
+    const probe = guard.capture();
+    setBusy("libs");
+    setActionError(null);
+    try {
+      await setFakelibChoice(mgmtAddr(probe.host), title.titleId, choice);
+      // "on" was the name of turning them back on (now the default), before there was a forced on.
+      const kind = choice === "off" ? "game_libraries_off" : choice === "on" ? "game_libraries_forced_on" : "game_libraries_on";
+      audit(kind, withConsolePrefix(probe.host, title.titleName), {
+        context: title.titleId,
+      });
+      if (probe.isStale()) return;
+      setLibs({ choice, crashed: false });
+      pushNotification("success", withConsolePrefix(probe.host, title.titleName), {
+        body:
+          choice === "off"
+            ? tr(
+                "game_libs_off_done",
+                undefined,
+                "The PS5Upload helper will no longer put this game's own libraries (its fakelib folder) in place when it starts. This takes effect the next time the game starts. If the game no longer starts, turn them back on from this page.",
+              )
+            : choice === "on"
+              ? tr(
+                  "game_libs_forced_on_done",
+                  undefined,
+                  "The PS5Upload helper will always put this game's own libraries (its fakelib folder) in place when it starts, from the next time it starts.",
+                )
+              : tr(
+                  "game_libs_on_done",
+                  undefined,
+                  "The PS5Upload helper will put this game's own libraries (its fakelib folder) in place again the next time it starts.",
+                ),
+      });
+    } catch (e) {
+      if (probe.isStale()) return;
+      const raw = e instanceof Error ? e.message : String(e);
+      setActionError({
+        title: tr("game_libs_failed", { name: title.titleName }, `Couldn't change the game libraries setting for ${title.titleName}`),
+        detail: humanizePs5Error(raw),
+      });
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  /** Ask which setting the game's libraries should have, starting on the one they have now. */
+  const pickLibs = async () => {
+    if (libs === undefined) return;
+    const picked = await choose({
+      title: tr("game_libs_choose_title", { name: title.titleName }, `Game libraries for ${title.titleName}`),
+      message: tr(
+        "game_libs_hint",
+        undefined,
+        "This game has its own libraries (a fakelib folder, from a backport). The PS5Upload helper puts them in place of the system ones when the game starts. If the game crashes only while the helper runs, turn them off.",
+      ),
+      choices: gameLibsChoices(tr),
+      initialChoice: libs.choice,
+      confirmLabel: tr("game_libs_choose_save", undefined, "Save"),
+    });
+    if (picked === "default" || picked === "off" || picked === "on") await setLibsChoice(picked);
   };
 
   const fixPermissions = async () => {
@@ -606,6 +682,24 @@ export function OnThisPs5Card({
               : tr("installed_hide_from_home", undefined, "Hide from home screen")}
           </Button>
         )}
+        {libs !== undefined && (
+          <Button
+            size="sm"
+            variant="ghost"
+            leftIcon={<LibraryBig size={13} />}
+            loading={busy === "libs" && !libs.crashed}
+            disabled={busy !== null}
+            title={tr(
+              "game_libs_hint",
+              undefined,
+              "This game has its own libraries (a fakelib folder, from a backport). The PS5Upload helper puts them in place of the system ones when the game starts. If the game crashes only while the helper runs, turn them off.",
+            )}
+            onClick={() => void pickLibs()}
+            data-testid="game-libs-toggle"
+          >
+            {gameLibsLabel(libs.choice, tr)}
+          </Button>
+        )}
         {title.source && (
           <Button
             size="sm"
@@ -636,6 +730,13 @@ export function OnThisPs5Card({
           {tr("installed_uninstall", undefined, "Uninstall")}
         </Button>
       </div>
+      {libs?.crashed && (
+        <GameLibsCrashHint
+          busy={busy === "libs"}
+          disabled={busy !== null}
+          onTurnOff={() => void setLibsChoice("off")}
+        />
+      )}
       {sdk.truncated && !sdkRow && title.source && (
         <p className="mt-2 text-xs text-[var(--color-muted)]">
           {tr(

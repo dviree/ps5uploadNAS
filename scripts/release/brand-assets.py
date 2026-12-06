@@ -8,12 +8,16 @@ outlines, so nothing here needs the font installed. This writes:
   client/src-tauri/icons/sources/macos_squircle_1024.png  the app icon source; then run
         `npx tauri icon` on it (desktop sizes, .icns, .ico) and the Android and iOS scripts
   client/public/logo-square.png        favicon, sidebar, About, the console page's top bar
-  payload/assets/webui_tile_icon0.png  the PS5 home-screen tile (512x512, no transparency)
+  payload/assets/webui_tile_icon0.png  Minion's PS5 home-screen tile, from branding/icon-minion.svg (512x512,
+        no transparency)
   site/assets/logo.png, favicon.png    the website
   engine/.../src/app_icon/, site/app-icon/  a phone's Home Screen icons for the web pages the
         engine serves (/app-icon/*) and the website's /join and /pad: apple-touch-icon.png
         (180, opaque), icon-192.png, icon-512.png, icon-maskable-512.png. Only these:
         python3 scripts/release/brand-assets.py --home-icons
+  site/rooms/og.png                    the picture a shared link to the website's Rooms page shows
+        (1200x630): the white lockup over three room rows, on the page's black. Only this:
+        python3 scripts/release/brand-assets.py --rooms-card
   logo.png                             the README logo (light); branding/png/ has the dark one
   branding/png/                        lockups, icon and mark at full size, the GitHub social
                                        preview and the Discord server icon and banner
@@ -92,7 +96,37 @@ def home_icons() -> None:
             shutil.copyfile(f, d / f.name)
 
 
+ROOM_ROWS = """<svg xmlns="http://www.w3.org/2000/svg" width="720" height="150" viewBox="0 0 720 150">
+  <g fill="#fff">
+    <rect x="0" y="0" width="720" height="38" rx="19" opacity="0.22"/>
+    <rect x="0" y="56" width="720" height="38" rx="19" opacity="0.14"/>
+    <rect x="0" y="112" width="720" height="38" rx="19" opacity="0.08"/>
+    <circle cx="26" cy="19" r="8"/><circle cx="26" cy="75" r="8" opacity="0.7"/><circle cx="26" cy="131" r="8" opacity="0.45"/>
+  </g>
+</svg>"""
+
+
+def rooms_card() -> None:
+    """The Rooms page's link preview: no words (the page's title carries them), so it needs no font."""
+    size = (1200, 630)
+    card = Image.new("RGBA", size, (0, 0, 0, 255))
+    with tempfile.TemporaryDirectory() as tmp:
+        wide = Image.open(render(B / "lockup-horizontal-white.svg", Path(tmp) / "wide.png", h=600)).convert("RGBA")
+        rows = Image.open(render(ROOM_ROWS, Path(tmp) / "rows.png", w=720)).convert("RGBA")
+    k = size[0] * 0.6 / wide.width
+    fitted = wide.resize((round(wide.width * k), round(wide.height * k)), Image.LANCZOS)
+    top = (size[1] - fitted.height - 60 - rows.height) // 2
+    card.alpha_composite(fitted, ((size[0] - fitted.width) // 2, top))
+    card.alpha_composite(rows, ((size[0] - rows.width) // 2, top + fitted.height + 60))
+    out = ROOT / "site/rooms/og.png"
+    card.convert("RGB").save(out, optimize=True)
+
+
 def main() -> None:
+    if "--rooms-card" in sys.argv:
+        rooms_card()
+        print("rooms card written")
+        return
     if "--home-icons" in sys.argv:
         home_icons()
         print("home screen icons written")
@@ -105,8 +139,9 @@ def main() -> None:
     # In the app and the console page.
     out = render(icon, ROOT / "client/public/logo-square.png", w=256)
     optimise(out)
-    # The PS5 tile: square, opaque (the console rounds it itself).
-    square = re.sub(r'rx="58"', 'rx="0"', icon.read_text())
+    # Minion's PS5 tile: the icon with its browser badge, square and opaque (the console rounds
+    # it itself).
+    square = re.sub(r'rx="58"', 'rx="0"', (B / "icon-minion.svg").read_text())
     with tempfile.TemporaryDirectory() as tmp:
         t = render(square, Path(tmp) / "tile.png", w=512)
         Image.open(t).convert("RGB").save(ROOT / "payload/assets/webui_tile_icon0.png", optimize=True)
@@ -145,6 +180,7 @@ def main() -> None:
     for tmp in ("_mark.png", "_wide.png"):
         (PNG / tmp).unlink()
     home_icons()
+    rooms_card()
     print("brand assets written")
 
 

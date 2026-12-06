@@ -1,4 +1,5 @@
 import { Link, useNavigate } from "react-router";
+import { RateFigures } from "../../components/RateFigures";
 import {
   copyToCollection,
   openConsoleCopyInConvert,
@@ -122,7 +123,7 @@ import { mgmtAddr } from "../../lib/addr";
 import { useImageRetry } from "../../lib/useImageRetry";
 import { isTauriEnv } from "../../lib/tauriEnv";
 import { createLimiter } from "../../lib/limitConcurrency";
-import { humanizePs5Error, humanizeCaught } from "../../lib/humanizeError";
+import { humanizePs5Error, humanizeCaught, humanizeUninstallError } from "../../lib/humanizeError";
 import { ConsoleInstallRefusal, installRefusal, registerRefusedText } from "../../lib/consoleInstall";
 import {
   fetchTitleInfo,
@@ -1282,6 +1283,7 @@ function LibraryRowImpl({
    *  and surfaces the engine's error verbatim. */
   const runDownload = async () => {
     const picked = await pickPath({
+      purpose: "game-drive",
       mode: "folder",
       title: tr(
         "library_download_dialog_title",
@@ -1833,6 +1835,7 @@ function LibraryRowImpl({
     if (entry.kind !== "game") return;
     try {
       const dest = await pickPath({
+        purpose: "game-drive",
         mode: "folder",
         title: tr(
           "library_backup_picker",
@@ -2018,7 +2021,7 @@ function LibraryRowImpl({
     } catch (e) {
       okOutcome = false;
       errMsg = e instanceof Error ? e.message : String(e);
-      const human = humanizePs5Error(errMsg);
+      const human = humanizeUninstallError(errMsg);
       setError(human);
       pushNotification(
         "error",
@@ -2589,17 +2592,16 @@ function LibraryRowImpl({
               {downloadProgress &&
                 downloadProgress.totalBytes === 0 &&
                 ` · ${formatBytes(downloadProgress.bytesReceived)}`}
-              {/* Live throughput. Driven off `elapsedMs` (which the
-                useElapsed hook ticks every 500 ms) so the value
-                refreshes naturally; computing it inline avoids a
-                separate state field for what's a derived value. */}
-              {busy === "download" &&
-                downloadProgress &&
-                downloadProgress.bytesReceived > 0 &&
-                elapsedMs > 0 &&
-                ` · ${formatBytes(
-                  (downloadProgress.bytesReceived * 1000) / elapsedMs,
-                )}/s`}
+              {/* Speed over the last seconds and the time left (#981): the
+                same figures as the Activity panel, not an average since the start. */}
+              {busy === "download" && downloadProgress && (
+                <RateFigures
+                  id={`lib-download:${entry.name}`}
+                  done={downloadProgress.bytesReceived}
+                  total={downloadProgress.totalBytes}
+                  prefix=" · "
+                />
+              )}
               {/* Same shape for the move's in-flight fs_copy: the
                 FS_OP_STATUS poller writes bytesCopied/totalBytes
                 into moveProgress on a 500 ms cadence. */}
@@ -2610,13 +2612,14 @@ function LibraryRowImpl({
                   (moveProgress.bytesCopied / moveProgress.totalBytes) *
                   100
                 ).toFixed(0)}%)`}
-              {busy === "move-copying" &&
-                moveProgress &&
-                moveProgress.bytesCopied > 0 &&
-                elapsedMs > 0 &&
-                ` · ${formatBytes(
-                  (moveProgress.bytesCopied * 1000) / elapsedMs,
-                )}/s`}
+              {busy === "move-copying" && moveProgress && (
+                <RateFigures
+                  id={`lib-move:${entry.name}`}
+                  done={moveProgress.bytesCopied}
+                  total={moveProgress.totalBytes}
+                  prefix=" · "
+                />
+              )}
             </span>
             {busy === "download" && (
               <button
@@ -3844,21 +3847,15 @@ export function ConfirmRow({
   );
 }
 
+/** The Payloads library filtered to the kstuff builds. */
+const KSTUFF_LIBRARY_LINK = "/payloads?tab=catalog&q=kstuff";
+
 /**
- * One-line tip surfaced in the Library "Disk images" section: nudge
- * .ffpkg/.exfat users at drakmor/kstuff-lite which has a measured
- * 3-4× faster mount path than EchoStretch's lite build. Only renders
- * if the user has at least one disk image in their library (the
- * caller's `split.images.length > 0` gate handles that). Dismissible
- * — choice persists in localStorage so it doesn't keep nagging.
- *
- * We deliberately don't try to detect which kstuff is loaded (both
- * variants drop the same /data/kstuff.elf marker; the active one is
- * only inferrable from the user's autoload list). The cost of a
- * stale tip when the user is already on drakmor is one extra
- * click on the dismiss X — cheap. The cost of NOT showing it when
- * they're on the slower default is every mount being slower than
- * it has to be.
+ * One-line tip surfaced next to disk images (.ffpkg/.exfat): mount speed
+ * depends on the kstuff build, so point users at the Payloads library,
+ * filtered to kstuff, where every build is listed with its own notes. It
+ * names no build and ranks none. Dismissible; the choice persists in
+ * localStorage so it doesn't keep nagging.
  */
 export function FpkgKstuffTip() {
   const tr = useTr();
@@ -3889,20 +3886,14 @@ export function FpkgKstuffTip() {
         {tr(
           "library_fpkg_kstuff_tip",
           undefined,
-          "Tip: for faster .ffpkg / .exfat mounting (3-4×), try drakmor/kstuff-lite (FW 3.00-10.01) instead of the default kstuff. Install from the Payloads library.",
+          "Tip: mounting speed for .ffpkg / .exfat images depends on the kstuff build. The Payloads library lists the kstuff builds with each one's notes; pick the one that fits your firmware and setup.",
         )}{" "}
-        <button
-          type="button"
-          onClick={() =>
-            openExternal("https://github.com/drakmor/kstuff-lite").catch(
-              () => {},
-            )
-          }
-          className="inline-flex items-center gap-0.5 underline decoration-dotted hover:text-[var(--color-text)]"
+        <Link
+          to={KSTUFF_LIBRARY_LINK}
+          className="underline decoration-dotted hover:text-[var(--color-text)]"
         >
-          {tr("library_fpkg_kstuff_tip_repo", undefined, "View on GitHub")}
-          <ExternalLink size={10} />
-        </button>
+          {tr("library_fpkg_kstuff_tip_open", undefined, "See the kstuff builds")}
+        </Link>
       </div>
       <button
         type="button"

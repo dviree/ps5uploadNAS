@@ -17,11 +17,16 @@ export const NS_PREFIX = "ps5upload.";
 const LAST_AUTO_KEY = "ps5upload.settings_backup.last_auto.v1";
 /** Per console: when this device's copy there was last written ({host: ms}). Not backed up either. */
 const LAST_CONSOLE_KEY = "ps5upload.settings_backup.last_console.v1";
+/** Set by a restore or an import, for the start that follows it (state/userConfig.ts): the
+ *  settings it wrote are the ones asked for, and the desktop app's settings file, which still
+ *  holds the ones from before, must not be applied over them. */
+export const RESTORED_KEY = "ps5upload.settings_backup.restored.v1";
 /** Keys that describe this app rather than its set-up: never backed up, never restored (restoring
  *  another device's sync id would make two devices one in the settings sync). */
 const OWN_KEYS = new Set([
   LAST_AUTO_KEY,
   LAST_CONSOLE_KEY,
+  RESTORED_KEY,
   "ps5upload.mesh_state.v2",
   "ps5upload.shared_prefs.meta.v1",
   "ps5upload.mesh_prefs.meta.v1",
@@ -29,6 +34,18 @@ const OWN_KEYS = new Set([
   "ps5upload.roster.share_unsaved.v1",
   "ps5upload.browser_staged.v1",
   "ps5upload.resume_txids.v1",
+  // Work, not set-up: the queues and the task list as they are now. A restore put an old copy
+  // of them over the live ones (13.0.6): games added since were gone, and ones finished since
+  // came back as waiting and were made or sent again.
+  "ps5upload.convert_queue.v1",
+  "ps5upload.fsUploadQueue.v1",
+  "ps5upload.uploadQueue",
+  "ps5upload.queue.leader",
+  "ps5upload.tasks.v1",
+  // What this page reloaded itself for (lib/webUiStale.ts, lib/lazyWithReload.ts).
+  "ps5upload.webui-reloaded-for",
+  "ps5upload.webui-reloaded-for-build",
+  "ps5upload.chunk-reload-at",
 ]);
 /** The keys that sign in to a console's user. A saved file can go anywhere, so it never carries them
  *  (`buildBundle`). The engine's copy keeps them sealed (settings_backup.rs) and a console's own copy
@@ -39,8 +56,12 @@ const PAIRING_FIELDS = ["wake_credential", "wake_regist_key", "wake_rp_key", "rp
 const DAY_MS = 24 * 60 * 60 * 1000;
 /** Before-sync backups at most this often (a busy sync must not rotate the daily ones out). */
 const BEFORE_SYNC_EVERY_MS = 60 * 60 * 1000;
-/** A console document holds at most 160 KiB; the console copy stays under this. */
-const CONSOLE_BUDGET = 140 * 1024;
+/** The console copy as written, JSON and all, stays under this. A console document may hold
+ *  160 KiB, but one request to the console carries at most 56 KiB, and the copy is sent in one:
+ *  a 104 KB copy made the console end the connection every time it was written, which took the
+ *  USB Ethernet adapter out of use for a while each time (#986). 48 KiB leaves room for the
+ *  request's own fields. */
+export const CONSOLE_BUDGET = 48 * 1024;
 
 export interface Bundle {
   meta: {
@@ -174,27 +195,36 @@ export function applyBundle(parsed: unknown): number {
   if (typeof ls[ROSTER_KEY] === "string") {
     safeSetItem("ps5upload.roster.share_unsaved.v1", JSON.stringify({ base: null }));
   }
+  if (actions.length > 0) safeSetItem(RESTORED_KEY, "1");
   return actions.length;
 }
 
 /** The bundle cut to `budget` bytes for the console: the largest values (histories, caches) go
  *  first, and are listed in `meta.dropped`. */
 export function trimBundle(b: Bundle, budget = CONSOLE_BUDGET): Bundle {
-  const entries = Object.entries(b.local_storage).sort(
-    (x, y) => (x[1]?.length ?? 0) + x[0].length - ((y[1]?.length ?? 0) + y[0].length),
-  );
+  // Sizes as written: a stored value is JSON text, and every quote in it is escaped again.
+  const cost = (k: string, v: string | null) => JSON.stringify(k).length + JSON.stringify(v).length + 2;
+  const entries = Object.entries(b.local_storage).sort((x, y) => cost(x[0], x[1]) - cost(y[0], y[1]));
   const kept: Record<string, string | null> = {};
   const dropped: string[] = [];
   let size = 512;
   for (const [k, v] of entries) {
-    const add = k.length + (v?.length ?? 4) + 8;
+    const add = cost(k, v);
     if (size + add > budget) dropped.push(k);
     else {
       kept[k] = v;
       size += add;
     }
   }
-  return { meta: { ...b.meta, dropped }, local_storage: kept };
+  const out = (): Bundle => ({ meta: { ...b.meta, dropped }, local_storage: kept });
+  // The list of dropped names counts too: the largest kept values go until the whole fits.
+  const byCost = Object.keys(kept).sort((x, y) => cost(y, kept[y]) - cost(x, kept[x]));
+  while (JSON.stringify(out()).length > budget && byCost.length > 0) {
+    const k = byCost.shift() as string;
+    delete kept[k];
+    dropped.push(k);
+  }
+  return out();
 }
 
 // ---- the engine's copies ----

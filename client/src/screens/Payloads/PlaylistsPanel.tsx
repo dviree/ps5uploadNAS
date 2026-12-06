@@ -52,6 +52,7 @@ import { log } from "../../state/logs";
 import { physicalPointInRect } from "./dropZone";
 import { formatAgo } from "../../lib/formatDate";
 import { useRosterStore } from "../../state/roster";
+import { useConnectionStore } from "../../state/connection";
 import { BringUpPlaylistSelect } from "../Settings/ConsoleBringUp";
 
 /**
@@ -105,10 +106,22 @@ export function PlaylistsPanel({ host, port }: { host: string; port: number }) {
     const doc = parsePlaylistExport(text);
     // The file's custom repos are not added: the app doesn't download payloads, so a repo step
     // runs from a copy saved here, or asks for the file.
-    const added = usePayloadPlaylistsStore.getState().importPlaylists(doc);
+    // A step's own address is kept only when it is one of this user's consoles.
+    const ownHosts = [
+      useConnectionStore.getState().host,
+      ...useRosterStore.getState().profiles.map((p) => p.host),
+    ];
+    const { added, dropped } = usePayloadPlaylistsStore.getState().importPlaylists(doc, ownHosts);
+    const imported = tr("playlists_imported_only", { count: added }, `Imported ${added} playlist(s)`);
     setShareMsg({
       ok: true,
-      text: tr("playlists_imported_only", { count: added }, `Imported ${added} playlist(s)`),
+      text: dropped
+        ? `${imported} ${tr(
+            "playlists_imported_addresses_dropped",
+            { count: dropped },
+            `${dropped} step(s) named an address that is not one of your consoles. Those addresses were left out: the steps go to the console you run the playlist on.`,
+          )}`
+        : imported,
     });
   };
   const importPlaylists = async () => {
@@ -121,7 +134,7 @@ export function PlaylistsPanel({ host, port }: { host: string; port: number }) {
       const { readTextFileFromPath } = await import("../../lib/saveTextFile");
       const { pickPath } = await import("../../lib/pickPath");
       // Not the system dialog directly: on Android it answers with a content:// URI.
-      const src = await pickPath({ mode: "file", thisDevice: true, filters: [{ name: "JSON", extensions: ["json"] }] });
+      const src = await pickPath({ purpose: "playlists", mode: "file", thisDevice: true, filters: [{ name: "JSON", extensions: ["json"] }] });
       if (!src) return;
       await applyImport(await readTextFileFromPath(src));
     } catch (e) {
@@ -224,6 +237,7 @@ export function PlaylistsPanel({ host, port }: { host: string; port: number }) {
 
   const handleFromFiles = async () => {
     const picked = await pickPaths({
+      purpose: "payloads",
       filters: [
         { name: "Payload", extensions: ["elf", "bin", "js", "lua", "jar"] },
         { name: "All files", extensions: ["*"] },
@@ -288,6 +302,7 @@ export function PlaylistsPanel({ host, port }: { host: string; port: number }) {
             </Button>
           )}
           <BrowseButton
+            purpose="payloads"
             mode="file"
             remote
             icon={<FilePlus size={12} />}
@@ -786,6 +801,7 @@ function PlaylistCard({
     // Multi-select: pick several payloads at once and append them all as
     // steps (each with no post-send sleep — the user tunes timing after).
     const picked = await pickPaths({
+      purpose: "payloads",
       filters: [
         { name: "Payload", extensions: ["elf", "bin", "js", "lua", "jar"] },
         { name: "All files", extensions: ["*"] },
@@ -798,6 +814,7 @@ function PlaylistCard({
    *  stay). */
   const chooseStepFile = async (index: number) => {
     const [path] = await pickPaths({
+      purpose: "payloads",
       filters: [
         { name: "Payload", extensions: ["elf", "bin", "js", "lua", "jar"] },
         { name: "All files", extensions: ["*"] },

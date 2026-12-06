@@ -62,7 +62,7 @@ AVA1_LIB := ava1_wire.c ava1_frame.c ava1_keys.c ava1_noise.c ava1_conn.c \
             ava1_aead.c ava1_chacha_avx2.c ava1_b3.c ava1_ranges.c \
             ava1_journal.c ava1_tune.c ava1_thread.c ava1_manifest.c \
             ava1_job.c ava1_data.c ava1_apply.c ava1_recv.c ava1_send.c \
-            ava1_copy.c ava1_calibrate.c ava1_op.c ava1_events.c gen/ava1_gen.c
+            ava1_copy.c ava1_calibrate.c ava1_op.c ava1_parked.c ava1_events.c gen/ava1_gen.c
 # ps5upload's own side of AVA1: the glue, and the codecs of its application schema
 # (protocol/ps5upload-ava1/app.toml, `make ava1-app-gen`).
 # AVA1 is built as objects at -O2: it seals every byte of a transfer, and the rest of the
@@ -72,7 +72,8 @@ AVA1_LIB := ava1_wire.c ava1_frame.c ava1_keys.c ava1_noise.c ava1_conn.c \
 AVA1_OBJS := $(patsubst %.c,build/ava1/lib/%.o,$(AVA1_LIB)) build/ava1/src/ava1_glue.o build/ava1/gen/ava1_app_gen.o
 AVA1_CFLAGS = $(CFLAGS) -O2 \
     -DAVA1_TIMING_FLAG='"/data/ps5upload/debug/ava1-timing"' \
-    -DAVA1_LOG_SMALL_OFF_FLAG='"/data/ps5upload/debug/ava1-log-small-off"'
+    -DAVA1_LOG_SMALL_OFF_FLAG='"/data/ps5upload/debug/ava1-log-small-off"' \
+    -DAVA1_PREALLOC_REOPEN_OFF_FLAG='"/data/ps5upload/debug/ava1-prealloc-reopen-off"'
 
 # Only the compile-time options that are safe with the *prebuilt*
 # amalgamation. SQLite's grammar-affecting SQLITE_OMIT_* flags (OMIT_VACUUM,
@@ -110,7 +111,7 @@ TAILNET_DIR := ../tailnet
 TAILNET_BUILD := $(TAILNET_DIR)/build/ps5
 TAILNET_LIBS := $(TAILNET_BUILD)/libtailnet.a $(TAILNET_BUILD)/liblwip.a $(TAILNET_BUILD)/libbearssl.a
 
-INCLUDES := -Iinclude -Ismb -I$(BLAKE3_DIR) -I$(SQLITE_DIR) -Ithird_party/tiny_aes -I$(AVA1) -I$(AVA1)/gen -I$(MONO_DIR) -Igen -I$(TAILNET_DIR)/include
+INCLUDES := -Iinclude -Ismb -I$(BLAKE3_DIR) -I$(SQLITE_DIR) -Ithird_party/tiny_aes -I$(AVA1) -I$(AVA1)/gen -I$(MONO_DIR) -Igen -I$(TAILNET_DIR)/include -I../third_party/bearssl/inc
 CFLAGS := -Wall -Wextra -Werror -g $(INCLUDES)
 
 # Sony sprx linkage. The payload calls sceLncUtilLaunchApp +
@@ -169,10 +170,13 @@ CFLAGS := -Wall -Wextra -Werror -g $(INCLUDES)
 LIBS := -lSceSystemService -lSceUserService -lSceIpmi -lSceAppInstUtil \
         -lSceNotification -lSceRegMgr -lSceFsInternalForVsh -lkernel_sys
 
-# The home-screen tile's icon0.png (512x512, the app icon client/src-tauri/icons/icon.png),
-# embedded as a C array by xxd: webui_tile_icon0_png[] + webui_tile_icon0_png_len, which
+# The home-screen tile's icon0.png (512x512, branding/icon-minion.svg: the app icon with a browser
+# badge; scripts/release/brand-assets.py renders it), embedded as a C array by xxd:
+# webui_tile_icon0_png[] + webui_tile_icon0_png_len, which
 # webui_tile.c writes into /data/ps5upload/tile/PSUP00001/sce_sys/. Generated under build/
 # (git-ignored); `cd assets` keeps xxd's symbol names independent of the path.
+# A changed icon re-registers the tile on the next helper start (webui_tile.c), so the home
+# screen picks it up.
 WEBUI_TILE_ICON_PNG := assets/webui_tile_icon0.png
 WEBUI_TILE_ICON_C := build/webui_tile_icon.c
 
@@ -244,24 +248,35 @@ VINPUT_DEPS := $(VINPUT_DIR)/main.c $(VINPUT_DIR)/Makefile src/vinput_companion.
         src/vinput_mbus.c include/vinput.h include/vinput_wire.h include/vinput_companion.h include/vinput_dev.h \
         include/vinput_mbus.h
 
-SRCS := src/main.c src/runtime.c src/shell_builtin.c src/takeover.c src/takeover_flag.c src/start_dedupe.c src/start_trace.c src/ownership_record.c src/ava1_stop.c src/register.c src/hw_info.c \
-        src/drive_sensors.c src/plog.c \
+# The USB Ethernet adapter daemon, experimental (usbnet/, include/usbnet_proto.h): its own lwIP and a
+# user-space driver for Realtek USB 2.5G/5G/10G adapters, built by its own Makefile, stripped and
+# embedded by xxd as usbnet_elf[] + usbnet_elf_len, which src/usbnet.c sends to the console's ELF
+# loader while a supported adapter is plugged in. The helper never runs the driver itself.
+USBNET_DIR := usbnet
+USBNET_ELF := $(USBNET_DIR)/ps5u-usbnet.elf
+USBNET_ELF_C := build/usbnet_elf.c
+USBNET_DEPS := $(wildcard $(USBNET_DIR)/*.c $(USBNET_DIR)/*.h $(USBNET_DIR)/arch/*.h) $(USBNET_DIR)/Makefile \
+        include/usbnet_proto.h smb/smbd_json.c smb/smbd_json.h
+
+SRCS :=src/main.c src/runtime.c src/shell_builtin.c src/takeover.c src/takeover_flag.c src/start_dedupe.c src/start_trace.c src/ownership_record.c src/ava1_stop.c src/register.c src/hw_info.c \
+        src/drive_sensors.c src/plog.c src/ava1_ends.c \
         src/proc_list.c src/ptrace_remote.c src/shellui_rpc.c \
-        src/sony_api_lock.c src/kernel_rw_lock.c src/sys_time.c \
+        src/sony_api_lock.c src/kernel_rw_lock.c src/folder_rebind.c src/sys_time.c \
         src/sys_registry.c src/smp_meta.c src/profile.c \
         src/backup.c src/remoteplay.c src/rp_pair.c src/fan_curve.c src/fan_map.c src/fan_servo.c src/mp1_clock.c src/game_fps.c src/cpu_measure.c src/indicator.c src/notif.c \
         src/wake_watchdog.c src/power_phase.c src/icon_keeper.c src/ffpfsc_unpack.c src/cheats.c src/cheats_plan.c src/cheats_guard.c src/cheats_session.c src/cheats_list.c src/game_patch.c src/xml_encoding.c src/activity.c src/sdk_changer.c src/fakelib_overlay.c \
         src/tmdb.c src/fw_spoof.c src/focus_probe.c \
         src/content_db.c src/mgmt_rpc.c src/mgmt_page_keep.c src/fs_jobs.c src/net_probe.c src/net_ports.c src/mgmt_fs.c src/path_policy.c \
-        src/webui_http.c src/webui_auth.c src/webui_server.c src/webui_codec.c src/webui_api.c src/console_tasks.c \
+        src/webui_http.c src/webui_auth.c src/webui_server.c src/webui_codec.c src/webui_api.c src/console_tasks.c src/console_queue.c src/webui_queue.c \
         src/webui_settings.c src/webui_inputlog.c src/webui_files.c src/webui_cheats_store.c src/webui_tile.c src/webui_strings.c src/webui_offline.c src/files_prefs.c src/files_handoff.c src/vinput.c src/vinput_ps5.c src/vinput_relay.c src/vinput_wire.c $(VINPUT_ELF_C) src/vpad.c src/mesh.c src/storage_cleanup.c src/cleanup_rules.c src/archive_extract.c src/console_convert.c src/console_convert_wire.c $(CONVERT_ELF_C) \
         src/app_dump.c src/app_dump_core.c src/app_dump_pkg.c src/app_dump_fself.c src/app_dump_self.c src/app_dump_sha256.c $(WEBUI_TILE_ICON_C) $(EXTRACTOR_ELF_C) \
         src/pkg_info.c src/webui_pkg.c $(WEBUI_INSTALLER_C) \
+        src/leases.c src/lease_guard.c src/lease_runtime.c src/console_events.c src/library_manifest.c \
         src/webui_smb.c src/smb_shares.c src/smb_client.c smb/smbd_json.c smb/smbd_path.c $(SMBD_ELF_C) \
-        src/tailnet_node.c \
+        src/tailnet_node.c src/console_download.c src/dl_inflight.c src/dl_resume.c src/dl_dns.c src/http_download.c src/http1.c src/dl_net.c src/usbnet.c src/usbnet_util.c src/stream_relay.c installer/http_range.c $(USBNET_ELF_C) src/app_api.c src/app_api_server.c src/play_app.c src/play_host.c src/rate_gate.c \
         src/save_sfo.c src/save_owner.c src/trophy_fix.c src/title_restore.c \
-        src/helper_uninstall.c \
-        src/file_compare.c \
+        src/helper_uninstall.c src/home_restart.c src/reg_scan.c \
+        src/file_compare.c src/library_care.c src/copy_check.c src/webui_care.c \
         $(WEBUI_PAGE_C) $(WEBUI_STRINGS_C) $(WEBUI_OFFLINE_C) \
         third_party/tiny_aes/aes.c \
         $(BLAKE3_SRCS)
@@ -383,6 +398,14 @@ $(VINPUT_ELF_C): $(VINPUT_ELF) Makefile
 	$(PS5_PAYLOAD_SDK)/bin/prospero-strip -o build/vinput.elf $(VINPUT_ELF)
 	(cd build && xxd -i vinput.elf) > $@.tmp && mv $@.tmp $@
 
+$(USBNET_ELF): $(USBNET_DEPS)
+	$(MAKE) -C $(USBNET_DIR)
+
+$(USBNET_ELF_C): $(USBNET_ELF) Makefile
+	@mkdir -p $(dir $@)
+	$(PS5_PAYLOAD_SDK)/bin/prospero-strip -o build/usbnet.elf $(USBNET_ELF)
+	(cd build && xxd -i usbnet.elf) > $@.tmp && mv $@.tmp $@
+
 # Written from the dist-console/strings the page rule's build just produced.
 $(WEBUI_STRINGS_C): $(WEBUI_PAGE_C) ../scripts/embed-console-strings.mjs Makefile
 	@mkdir -p $(dir $@)
@@ -414,9 +437,10 @@ clean:
 	rm -f $(CONVERT_ELF_C)
 	rm -f $(WEBUI_TILE_ICON_C) $(WEBUI_PAGE_C) $(WEBUI_STRINGS_C) $(WEBUI_OFFLINE_C) build/webui_page.gz \
 		build/webui_sw.js build/webui_cache.appcache $(WEBUI_INSTALLER_C) build/webui_installer.elf $(SMBD_ELF_C) build/smbd.elf \
-		$(VINPUT_ELF_C) build/vinput.elf
+		$(VINPUT_ELF_C) build/vinput.elf $(USBNET_ELF_C) build/usbnet.elf
 	$(MAKE) -C $(SMBD_DIR) clean
 	$(MAKE) -C $(VINPUT_DIR) clean
+	$(MAKE) -C $(USBNET_DIR) clean
 
 send: $(ELF)
 	@echo "Sending $(ELF) to $(PS5_HOST):$(PS5_PORT) ..."

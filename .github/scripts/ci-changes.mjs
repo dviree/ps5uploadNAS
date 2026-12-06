@@ -24,6 +24,7 @@ export const LANES = {
   desktop: "rust desktop (3 OS)",
   android: "android (apk build)",
   scripts: "repo scripts on macOS and Windows (Ubuntu always runs)",
+  play: "PS5Upload Play (apps/play: the native PS5 app, built in Docker)",
 };
 
 const ALL = Object.keys(LANES);
@@ -48,6 +49,7 @@ export const RULES = [
   { pattern: ".gitmodules", lanes: ALL },
   { pattern: ".gitattributes", lanes: ALL },
   { pattern: ".cargo/**", lanes: ALL },
+  { pattern: "rust-toolchain.toml", lanes: ALL },
   { pattern: "third_party/**", lanes: ALL },
   // The AVA1 schema generates C, Rust and the client's codecs.
   { pattern: "protocol/**", lanes: ALL },
@@ -64,6 +66,12 @@ export const RULES = [
   { pattern: ".github/dependabot.yml", lanes: [] },
   // Read by the codeql workflow only.
   { pattern: ".github/codeql/**", lanes: [] },
+
+  // PS5Upload Play, the native PS5 app: its own Docker build. The engine embeds the zip only
+  // when one was built (release builds), so no other lane reads these files; version-sync, which
+  // always runs, checks its param.json against VERSION.
+  { pattern: "apps/play/**", lanes: ["play"] },
+  { pattern: "scripts/check-play-version*", lanes: ["play", "scripts"] },
 
   // The Play Together hub stands alone: no workspace crate depends on it and it on none.
   { pattern: "engine/crates/ps5upload-hub/**", lanes: ["hub"] },
@@ -93,8 +101,11 @@ export const RULES = [
   { pattern: "payload/src/backup.c", lanes: ["payload", "ctest", "client"] },
   { pattern: "payload/**", lanes: ["payload", "ctest"] },
   // The tailnet core: the helper links it (payload), and so does the engine (ps5upload-tailnet).
-  { pattern: "tailnet/**", lanes: ["payload", "engine", "desktop", "android"] },
+  // PS5Upload Play compiles its TLS roots from tailnet/src (apps/play/Makefile, TLS_INC).
+  { pattern: "tailnet/**", lanes: ["payload", "engine", "desktop", "android", "play"] },
 
+  // Written from the engine's typed API bodies (api_types.rs); the engine's tests check it is fresh.
+  { pattern: "client/src/api/generated/**", lanes: ["client", "android", "payload", "engine"] },
   // The desktop shell; Android builds the same crate, and the client's tests read its CSP
   // (tauri.conf.json) and its commands (browserInvokeCoverage, bgWork).
   { pattern: "client/src-tauri/**", lanes: ["desktop", "android", "client"] },
@@ -110,6 +121,10 @@ export const RULES = [
   // The site's guest and pad pages are the engine's, byte for byte (check-embedded-pages.mjs).
   { pattern: "site/join/**", lanes: ["client"] },
   { pattern: "site/pad/**", lanes: ["client"] },
+  // The Rooms page is built from client/src/rooms and checked the same way.
+  { pattern: "site/rooms/**", lanes: ["client"] },
+  // The engine's built-in hub serves the Share page (builtin_hub.rs embeds it and tests it).
+  { pattern: "site/share/**", lanes: ["engine"] },
   // The website and its scripts: version-sync runs site-i18n.mjs on every change.
   { pattern: "site/**", lanes: [] },
   { pattern: "scripts/site-*", lanes: ["scripts"] },
@@ -124,6 +139,20 @@ export const RULES = [
   { pattern: "*.md", lanes: [] },
   { pattern: "**/README.md", lanes: [] },
 ];
+
+// Paths that may hold a test the stress gate runs (scripts/stress-new-tests.mjs picks the exact
+// tests from the diff; this only decides whether its job starts). Not a lane: an unreadable change
+// list or a push to main leaves it off, since the gate is about what a PR adds.
+const STRESS_CANDIDATE = [
+  /^payload\/tests\/[^/]+\.c$/,
+  /^engine\/crates\/[^/]+\/(?:src|tests)\/.+\.rs$/,
+  /^client\/(?!e2e\/|src-tauri\/).+\.test\.tsx?$/,
+];
+
+/** True when a changed path may hold a test for the stress gate. */
+export function stressCandidate(file) {
+  return STRESS_CANDIDATE.some((re) => re.test(file));
+}
 
 function toRegex(pattern) {
   if (pattern.startsWith("**/")) {
@@ -170,17 +199,24 @@ export function classify(files) {
     const targets = rule ? rule.lanes : ALL;
     for (const l of targets) on(l, rule ? file : `${file} (no rule: run everything)`);
   }
-  return { lanes, why, all: ALL.every((l) => lanes[l]) };
+  const newTests = list.some(stressCandidate);
+  // The payload's host self-tests are made and checked on macOS (the payload-selftests job), so
+  // their stress runs there too; everything else on Linux.
+  const newCTests = list.some((f) => STRESS_CANDIDATE[0].test(f));
+  return { lanes, why, all: ALL.every((l) => lanes[l]), newTests, newCTests };
 }
 
 /** The `$GITHUB_OUTPUT` lines for a result. */
-export function outputLines({ lanes, all }) {
+export function outputLines({ lanes, all, newTests = false, newCTests = false }) {
   const out = ALL.map((l) => `${l}=${lanes[l]}`);
   // The hub has its own short job only when the engine lane, which tests it too, is off.
   out.push(`hub_only=${lanes.hub && !lanes.engine}`);
   // The docs job runs a subset of the client lane's tests: only when that lane is off.
   out.push(`docs_only=${lanes.docs && !lanes.client}`);
   out.push(`all=${all}`);
+  // The stress gate's job (stress-new-tests): a PR that adds or changes a test.
+  out.push(`new_tests=${newTests}`);
+  out.push(`new_tests_os=${newCTests ? "macos-15" : "ubuntu-24.04"}`);
   return out;
 }
 

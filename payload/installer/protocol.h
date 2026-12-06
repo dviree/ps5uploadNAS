@@ -30,12 +30,22 @@ typedef struct {
     char       url[INST_URL_MAX];
     char       path[INST_PATH_MAX];
     char       name_hint[INST_HINT_MAX];
+    /* The Downloads list's title and cover (1.6.4). Optional: name_hint stays the kind-only
+     * name ("PPSA01234 (Base)") older daemons read, and the one fallen back to, with no cover,
+     * when Sony refuses these as a bad parameter. */
+    char       card_name[INST_HINT_MAX];
+    char       icon_url[INST_HINT_MAX];
     char       job[INST_JOBID_MAX];
     /* An install with `"route":"path"`: hand Sony the file's plain path and
      * never serve it over loopback. Only the engine's guarded last resort
      * asks for it (a base game that is not installed, on a console that
      * refused its own loopback copy and cannot reach the engine). */
     int        bare_path;
+    /* How long the engine waits for this install's answer, in seconds (`"wait_s"`, 1.6.5). Sony's
+     * call for a large PS5 package can run past 15 minutes before it answers (#1098: 13 minutes
+     * for 65 GB on FW 13.60), so the daemon's watchdog gives the call this long (plus a minute)
+     * before it counts as never returning. 0: absent, the fixed ceiling. */
+    uint32_t   wait_s;
     /* A stop with `"force":true`: also ends a job Sony is still being served. */
     int        force;
     /* NULL on success; otherwise our string error code ("bad_request"). */
@@ -47,6 +57,20 @@ typedef struct {
  * that does not carry exactly one of url/path sets req->error="bad_request".
  * Always fully initializes *req. */
 void inst_parse_request(const char *buf, size_t len, inst_request_t *req);
+
+int inst_icon_url_ok(const char *u);
+
+/* SCE_APP_INSTALLER_ERROR_PARAM: Sony's refusal of a parameter it will not take. */
+#define INST_SONY_ERROR_PARAM 0x80A30003u
+
+/* The content name for the first call: the title when one came, else name_hint. */
+const char *inst_card_name(const inst_request_t *req);
+
+/* 1 when a refusal with `code` should be tried once more with name_hint and no cover: Sony
+ * refused the call as a bad parameter and a title or a cover was in it. A content name of 128
+ * bytes or more is refused that way (127 accepted; FW 13.60), so the card must never cost an
+ * install. */
+int inst_card_retry_plain(uint32_t code, const inst_request_t *req);
 
 /* Reply builders. Each writes a single JSON object (no trailing newline;
  * the accept loop appends "\n"). Return bytes written excluding the NUL,

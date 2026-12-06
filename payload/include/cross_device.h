@@ -45,6 +45,9 @@
  *                                 (same folder), for runtime.c's save close and the copies of a save an
  *                                 earlier helper left open
  *   src/fs_jobs.c         1  dir    chmod/copy tmp inside the destination folder
+ *   src/console_download.c 1 dir    Download to PS5: .ps5upload-dl-<hex>.part beside the target -> target
+ *   src/dl_resume.c       1  dir    Download to PS5 resume record: <file>.tmp -> file (dl-resume folder)
+ *                                   (same folder; the device is compared again before the rename)
  *   src/icon_keeper.c     1  dir    hidden_icons.txt: tmp -> final
  *   src/smp_meta.c        1  dir    restored tile art / param.json: <file>.tmp-<pid> -> file, same appmeta folder
  *   src/register.c        2  dir    param.json: tmp -> final; a staged metadata copy: <dst>.tmp sibling -> <dst>
@@ -55,11 +58,19 @@
  *   src/webui_tile.c      3  dir    tile folder files: tmp -> final; mount.lnk <-> ps5upload.lnk in
  *                                   /user/app/PSUP00001 (kept from ShadowMount+, #480)
  *   src/smb_client.c      1  dir    SMB daemon key: <key>.tmp -> key
+ *   src/usbnet.c          2  dir    USB adapter daemon key and settings: <file>.tmp -> file (usbnet dir)
  *   src/smb_shares.c      1  dir    saved shares: <file>.tmp -> file
  *   src/files_prefs.c     1  dir    files-prefs.json: tmp -> final
- *   src/fakelib_overlay.c 1  dir    the overlay record left for the next helper: <record>.tmp -> record
+ *   src/library_manifest.c 1 dir    the shared library manifest.json: tmp -> final, same folder
+ *   src/fakelib_overlay.c 2  dir    the overlay record left for the next helper, and the crash-with-libraries list
+ *                                   (fakelib_crash.txt): <file>.tmp -> file, same folder
  *   src/console_convert.c 1  dir    the leftover-output record (pending.rec): <file>.<pid>.<n>.tmp -> file
  *   src/mesh.c            1  dir    device list, settings and shared documents: <file>.tmp -> file
+ *   src/play_app.c        1  guard  PS5Upload Play's install (same_dev_rename: st_dev of the source and of
+ *                                   the destination's folder compared first, refused when they differ):
+ *                                   <drive>/prosperostore/staging/FAKE99261 -> <location>/FAKE99261, each
+ *                                   staged file over its target (same drive by construction), and the
+ *                                   receipt / install.json <file>.tmp -> file
  *   src/profile.c         3  dir    PSN sign-in backup: <uid>.txt.tmp -> <uid>.txt (made, or a slot added) and
  *                                   <uid>.txt -> .restored;
  *                                   an NP file put back: <file>.ps5upload-tmp -> file
@@ -69,14 +80,22 @@
  *   src/title_restore.c   2  1 guard (an installed game's app.pkg / patch.pkg moved aside to
  *                                   <drive>/ps5upload/restore/<id> and back: safe_move, only on
  *                                   XDEV_SAME and never over an entry, #961), 1 dir (restore.txt: tmp -> final)
- *   ava1/ava1_events.c    1  dir    events.log -> events.log.old
+ *   src/library_care.c    2  1 guard (Minion's trash, restore and organize: l_rename refuses unless
+ *                                   xdev_rename_crosses_l says XDEV_SAME and the target is absent; the
+ *                                   trash is <drive>/.ps5upload-trash, never another drive), 1 dir
+ *                                   (the trash .info and the organize journal: <file>.tmp -> file)
+ *   src/ava1_ends.c       1  dir    the AVA1 connection-end ring: ava1_ends.log.tmp -> ava1_ends.log (#986)
+ *   ava1/ava1_events.c    1  dir    ava1_events.log -> ava1_events.log.old
  *   ava1/ava1_apply.c     3  guard  file and folder commit (same_device hook, only a definite 1 renames);
  *                                   held param.json/param.sfo: name.ava-hold -> name, same dir
  *   ava1/ava1_journal.c   1  dir    journal: tmp -> final
  *   ava1/ava1_store.c     1  dir    key and trust stores: tmp -> final
  *   ava1/ava1_recv.c      2  dir    outboard renames inside the job folder
  *   (the extractor payload, not counted by the test: extractor/src/xsink.c 1 dir, an extracted file's
- *   .ps5u-x-<pid>-<n>.part beside it -> its name; extractor/src/xreq.c 1 dir, status.json.tmp -> status.json)
+ *   .ps5u-x-<pid>-<n>.part beside it -> its name; extractor/src/xreq.c 1 dir, status.json.tmp -> status.json;
+ *   and the SMB daemon, also not counted: smb/smbd_main.c 1 dir, smbd.log -> smbd.log.old;
+ *   smb/smbd_library.c 1 dir, a library result or cover: <file>.tmp -> file; smb/smbd_localfs.c 1 dir,
+ *   l_rename, refused unless both names have one parent (a copy's <name>.ps5u-part -> <name>))
  *
  * `XDEV_UNKNOWN` is deliberately a third value rather than being folded
  * into "safe", and it is FAIL CLOSED: a caller proceeds to rename() only on

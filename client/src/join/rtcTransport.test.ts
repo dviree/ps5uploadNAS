@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { JoinClient, type JoinStage, type JoinStorage } from "../lib/joinClient";
 import { IDLE_PAD } from "../lib/remotePlayStream";
 import { endText } from "./JoinView";
+import { fromB64url, knockPlan, type KnockPlan } from "../lib/room/knock";
 import {
   DC_MAX,
   framePieces,
@@ -27,6 +28,7 @@ import {
   STUN_SERVERS,
   trackCodecs,
   usefulCandidate,
+  withKnockToken,
   type InternetInvite,
 } from "./rtcTransport";
 
@@ -556,6 +558,8 @@ describe("the WebRTC transport", () => {
     for (const [msg, why] of [
       [{ t: "error", why: "no_room" }, "no_room"],
       [{ t: "error", why: "room_full" }, "net_full"],
+      // 13.1.10: this network already holds its share of the room's places.
+      [{ t: "error", why: "too_many_seats" }, "too_many_seats"],
       [{ t: "signal", from: "host", data: { type: "bye", why: "full" } }, "net_full"],
       [{ t: "signal", from: "host", data: { type: "bye", why: "offer" } }, "offer"],
     ] as const) {
@@ -693,6 +697,234 @@ describe("the WebRTC transport", () => {
   });
 });
 
+describe("Play Rooms knocks over the hub", () => {
+  let stages: JoinStage[];
+  beforeEach(() => {
+    vi.useFakeTimers();
+    resetPrejoin();
+    FakeHub.all = [];
+    FakePC.all = [];
+    stages = [];
+  });
+  afterEach(() => vi.useRealTimers());
+
+  function knocker(secret: { pw?: string; pass?: string } | null, pk: string | null, stale?: { hello: Record<string, unknown>; secret: { pw?: string } | null; drop: () => void }) {
+    const lobby: InternetInvite = { room: ROOM, key: "", fp: "", hub: "127.0.0.1:8787" };
+    const c = new JoinClient({
+      url: "ws://127.0.0.1:8787/ws",
+      invite: null,
+      name: "Jo",
+      readPad: () => ({ ...IDLE_PAD }),
+      onStage: (s) => stages.push(s),
+      storage: new MemStorage(),
+      WebSocketImpl: rtcTransport(lobby, {
+        WebSocketImpl: FakeHub as unknown as typeof WebSocket,
+        PeerConnection: FakePC as unknown as typeof RTCPeerConnection,
+        knock: { hello: { knock: { via: "rooms", name: "Jo", device: "D", client: "web", ver: "13.0.0" } }, secret, pk, ...(stale ? { stale } : {}) },
+      }),
+      now: () => Date.now(),
+      raf: () => 0,
+      cancelRaf: () => {},
+    });
+    c.start();
+    return c;
+  }
+
+  it("knocks first, offers only after ok, and shows the wait as asking", async () => {
+    knocker(null, null);
+    await vi.advanceTimersByTimeAsync(0);
+    const hub = FakeHub.all[0];
+    hub.open();
+    hub.say({ t: "joined", gid: "G1" });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(hub.sent[1]).toEqual({ t: "signal", to: "host", data: { knock: { via: "rooms", name: "Jo", device: "D", client: "web", ver: "13.0.0" } } });
+    // The seat the engine holds after ok: the hello resumes it.
+    expect(JSON.parse(withKnockToken(JSON.stringify({ hello: { name: "Jo" } }), "T1"))).toEqual({ hello: { name: "Jo", resume: "T1" } });
+    expect(withKnockToken("{\"ping\":1}", "T1")).toBe("{\"ping\":1}");
+    // A dropped connection knocks again: the engine gave up the place the session's own token
+    // names when it seated this knock, so the hello goes with the new one.
+    expect(JSON.parse(withKnockToken(JSON.stringify({ hello: { name: "Jo", resume: "OLD" } }), "T2"))).toEqual({ hello: { name: "Jo", resume: "T2" } });
+    expect(hub.signals("offer")).toEqual([]);
+    hub.say({ t: "signal", from: "host", data: { knock: "wait" } });
+    expect(stages[stages.length - 1]).toEqual({ kind: "asking" });
+    // A limit on knocks is waited out quietly, then the knock goes again.
+    hub.say({ t: "error", why: "rate_limited", retry_s: 2 });
+    await vi.advanceTimersByTimeAsync(3000);
+    expect(hub.sent.filter((m) => (m.data as { knock?: unknown } | undefined)?.knock && typeof (m.data as { knock: unknown }).knock === "object")).toHaveLength(2);
+    hub.say({ t: "signal", from: "host", data: { knock: "ok" } });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(hub.signals("offer")).toHaveLength(1);
+  });
+
+  it("a friend pass the host no longer knows is dropped and the knock goes again as a plain ask, once", async () => {
+    let dropped = 0;
+    const plain = { knock: { via: "friends", name: "Jo" } };
+    knocker({ pass: "p".repeat(43) }, null, { hello: plain, secret: null, drop: () => dropped++ });
+    await vi.advanceTimersByTimeAsync(0);
+    const hub = FakeHub.all[0];
+    hub.open();
+    hub.say({ t: "joined", gid: "G1" });
+    await vi.advanceTimersByTimeAsync(0);
+    hub.say({ t: "signal", from: "host", data: { knock: "no", why: "friend" } });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(dropped).toBe(1);
+    expect(hub.sent[hub.sent.length - 1]).toEqual({ t: "signal", to: "host", data: plain });
+    expect(stages.some((s) => s.kind === "refused")).toBe(false);
+    // The plain ask is the host's to answer; a second "friend" is a no like any other.
+    hub.say({ t: "signal", from: "host", data: { knock: "wait" } });
+    expect(stages[stages.length - 1]).toEqual({ kind: "asking" });
+    hub.say({ t: "signal", from: "host", data: { knock: "no", why: "friend" } });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(dropped).toBe(1);
+    expect(stages[stages.length - 1].kind).toBe("refused");
+  });
+
+  it("a no ends it with the room's reason; a wrong password says how many tries are left", async () => {
+    knocker(null, null);
+    await vi.advanceTimersByTimeAsync(0);
+    const hub = FakeHub.all[0];
+    hub.open();
+    hub.say({ t: "joined", gid: "G1" });
+    await vi.advanceTimersByTimeAsync(0);
+    hub.say({ t: "signal", from: "host", data: { knock: "no", why: "password", tries_left: 4 } });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(stages[stages.length - 1]).toEqual({ kind: "refused", why: "password", triesLeft: 4 });
+    const tr = ((_k: string, _v: unknown, f: string) => f) as unknown as Parameters<typeof endText>[0];
+    expect(endText(tr, stages[stages.length - 1], "Sam")).toBe("Wrong password. 4 tries left.");
+  });
+
+  it("a room found by its room code: code knock, password sealed with the code, password refusals as ever", async () => {
+    const subtle = globalThis.crypto.subtle;
+    const room = (await subtle.generateKey({ name: "ECDH", namedCurve: "P-256" }, true, ["deriveBits"])) as CryptoKeyPair;
+    const raw = new Uint8Array(await subtle.exportKey("raw", room.publicKey));
+    const pk = btoa(String.fromCharCode(...raw)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+    vi.useRealTimers();
+    const run = async (plan: KnockPlan) => {
+      FakeHub.all = [];
+      stages = [];
+      const c = new JoinClient({
+        url: "ws://127.0.0.1:8787/ws",
+        invite: null,
+        name: "Jo",
+        readPad: () => ({ ...IDLE_PAD }),
+        onStage: (st) => stages.push(st),
+        storage: new MemStorage(),
+        WebSocketImpl: rtcTransport({ room: ROOM, key: "", fp: "", hub: "127.0.0.1:8787" }, {
+          WebSocketImpl: FakeHub as unknown as typeof WebSocket,
+          PeerConnection: FakePC as unknown as typeof RTCPeerConnection,
+          knock: plan,
+        }),
+        now: () => Date.now(),
+        raf: () => 0,
+        cancelRaf: () => {},
+      });
+      c.start();
+      await new Promise((r) => setTimeout(r, 0));
+      const hub = FakeHub.all[0];
+      hub.open();
+      hub.say({ t: "joined", gid: "G1" });
+      return hub;
+    };
+    const plan = knockPlan({ via: "rooms", name: "Jo", device: "D", client: "web", ver: "13.1.10", password: "hunter22", pass: null, pk: null, code: "K7P2Q9" });
+    const hub = await run(plan);
+    // The first knock: the code kind with a flag; neither the code nor the password in the clear.
+    expect(hub.sent[1]).toMatchObject({ t: "signal", to: "host", data: { knock: { via: "code", code: true, name: "Jo" } } });
+    expect(JSON.stringify(hub.sent)).not.toContain("K7P2Q9");
+    expect(JSON.stringify(hub.sent)).not.toContain("hunter22");
+    hub.say({ t: "signal", from: "host", data: { knock: "challenge", c: "AAAAAAAAAAAAAAAAAAAAAA", pk } });
+    for (let i = 0; i < 50 && !hub.sent.some((m) => (m.data as { knock?: unknown } | undefined)?.knock === "sealed"); i++) {
+      await new Promise((r) => setTimeout(r, 5));
+    }
+    const sealed = hub.sent.find((m) => (m.data as { knock?: unknown } | undefined)?.knock === "sealed");
+    // Opened as the host engine does: the password and the code.
+    const blob = fromB64url((sealed!.data as { blob: string }).blob)!;
+    const eph = await subtle.importKey("raw", blob.slice(1, 66), { name: "ECDH", namedCurve: "P-256" }, false, []);
+    const shared = await subtle.deriveBits({ name: "ECDH", public: eph }, room.privateKey, 256);
+    const hk = await subtle.importKey("raw", shared, "HKDF", false, ["deriveKey"]);
+    const info = new TextEncoder().encode("ps5upload room knock v1");
+    const key = await subtle.deriveKey({ name: "HKDF", hash: "SHA-256", salt: new Uint8Array(16), info }, hk, { name: "AES-GCM", length: 128 }, false, ["decrypt"]);
+    const plain = JSON.parse(new TextDecoder().decode(await subtle.decrypt({ name: "AES-GCM", iv: blob.slice(66, 78) }, key, blob.slice(78))));
+    expect(plain).toMatchObject({ secret: "hunter22", code: "K7P2Q9", gid: "G1" });
+    // A wrong (or missing) password: the room's own password words.
+    hub.say({ t: "signal", from: "host", data: { knock: "no", why: "password", tries_left: 2 } });
+    await new Promise((r) => setTimeout(r, 0));
+    const tr = ((_k: string, _v: unknown, f: string) => f) as unknown as Parameters<typeof endText>[0];
+    expect(stages[stages.length - 1]).toEqual({ kind: "refused", why: "password", triesLeft: 2 });
+    expect(endText(tr, stages[stages.length - 1], "Sam")).toBe("Wrong password. 2 tries left.");
+    // A wrong room code: its own words.
+    const hub2 = await run(knockPlan({ via: "rooms", name: "Jo", device: "D", client: "web", ver: "13.1.10", password: null, pass: null, pk: null, code: "ABCDEF" }));
+    hub2.say({ t: "signal", from: "host", data: { knock: "no", why: "code" } });
+    await new Promise((r) => setTimeout(r, 0));
+    expect(endText(tr, stages[stages.length - 1], "Sam")).toBe("That room code didn't work.");
+  });
+
+  it("passes the session's own refusals through, each with its own words", async () => {
+    const tr = ((_k: string, _v: unknown, f: string) => f) as unknown as Parameters<typeof endText>[0];
+    const want: Record<string, string> = {
+      busy: "Too many people are asking to join this room right now. Try again in a moment.",
+      slow_down: "Too many wrong room codes. Wait a minute, then try again.",
+      unreachable: "Sam's computer couldn't reach their PS5. Try again in a moment.",
+      old_helper: "Sam's PS5 needs an updated helper for Play Rooms.",
+      expired: "Your place in the game was lost. Ask Sam to let you in again.",
+      already_asking: "You're already asking Sam from this device. Wait for their answer.",
+    };
+    for (const [why, text] of Object.entries(want)) {
+      FakeHub.all = [];
+      stages = [];
+      knocker(null, null);
+      await vi.advanceTimersByTimeAsync(0);
+      const hub = FakeHub.all[0];
+      hub.open();
+      hub.say({ t: "joined", gid: "G1" });
+      await vi.advanceTimersByTimeAsync(0);
+      hub.say({ t: "signal", from: "host", data: { knock: "no", why } });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(stages[stages.length - 1]).toEqual({ kind: "refused", why });
+      expect(endText(tr, stages[stages.length - 1], "Sam")).toBe(text);
+    }
+  });
+
+  it("a full room says its own size; a room that closed is not an invite to renew", async () => {
+    const tr = ((_k: string, _v: unknown, f: string) => f) as unknown as Parameters<typeof endText>[0];
+    knocker(null, null);
+    await vi.advanceTimersByTimeAsync(0);
+    const hub = FakeHub.all[0];
+    hub.open();
+    hub.say({ t: "joined", gid: "G1" });
+    await vi.advanceTimersByTimeAsync(0);
+    hub.say({ t: "signal", from: "host", data: { knock: "no", why: "full", allowed: 2, in: 2 } });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(stages[stages.length - 1]).toEqual({ kind: "refused", why: "full", allowed: 2 });
+    expect(endText(tr, stages[stages.length - 1], "Sam")).toBe("The game is full: 2 players already.");
+    // No size from an older engine: no number guessed.
+    expect(endText(tr, { kind: "refused", why: "full" }, "Sam")).toBe("The game is full.");
+    // The hub says the room is gone: a Rooms knock is told the room closed, an invite to ask again.
+    const gone = { kind: "ended" as const, why: "no_room" as const };
+    expect(endText(tr, gone, "Sam", true, false, true)).toBe("This room is closed.");
+    expect(endText(tr, gone, "Sam", true)).toBe("This invite isn't open any more. Ask Sam for a new link.");
+  });
+
+  it("answers a challenge with the secret sealed to the room key", async () => {
+    const subtle = globalThis.crypto.subtle;
+    const room = (await subtle.generateKey({ name: "ECDH", namedCurve: "P-256" }, true, ["deriveBits"])) as CryptoKeyPair;
+    const raw = new Uint8Array(await subtle.exportKey("raw", room.publicKey));
+    const pk = btoa(String.fromCharCode(...raw)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+    vi.useRealTimers();
+    knocker({ pw: "hunter22" }, pk);
+    await new Promise((r) => setTimeout(r, 0));
+    const hub = FakeHub.all[0];
+    hub.open();
+    hub.say({ t: "joined", gid: "G1" });
+    hub.say({ t: "signal", from: "host", data: { knock: "challenge", c: "AAAAAAAAAAAAAAAAAAAAAA" } });
+    for (let i = 0; i < 50 && !hub.sent.some((m) => (m.data as { knock?: unknown } | undefined)?.knock === "sealed"); i++) {
+      await new Promise((r) => setTimeout(r, 5));
+    }
+    const sealed = hub.sent.find((m) => (m.data as { knock?: unknown } | undefined)?.knock === "sealed");
+    expect(typeof (sealed?.data as { blob?: unknown })?.blob).toBe("string");
+    expect(((sealed?.data as { blob: string }).blob).length).toBeGreaterThan(100);
+  });
+});
+
 describe("the picture as a video track", () => {
   beforeEach(() => {
     vi.useFakeTimers();
@@ -802,5 +1034,115 @@ describe("the picture as a video track", () => {
     const { c, pc } = await joinOver(false);
     expect(pc.transceivers).toEqual([]);
     c.stop();
+  });
+});
+
+// ── Why no direct path was found (lib/room/netWhy) ──────────────────────────────────────────────
+
+describe("a connection that could not be made says why", () => {
+  let stages: JoinStage[];
+  beforeEach(() => {
+    vi.useFakeTimers();
+    resetPrejoin();
+    FakeHub.all = [];
+    FakePC.all = [];
+    stages = [];
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  const HOST_SDP = (fp = FP) =>
+    `v=0\r\na=fingerprint:sha-256 ${fp}\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\na=candidate:1 1 udp 2130706431 192.168.1.10 5000 typ host\r\na=candidate:2 1 udp 1694498815 203.0.113.5 40000 typ srflx raddr 192.168.1.10 rport 5000\r\n`;
+  const MDNS = "candidate:1 1 udp 2113937151 0f1e2d3c-aaaa-bbbb-cccc-000000000001.local 50000 typ host";
+  const SRFLX = "candidate:2 1 udp 1677729535 198.51.100.4 51234 typ srflx raddr 0.0.0.0 rport 0";
+
+  async function failed(o: { mine: string[]; hostNet?: string; myNet?: "open" | "moderate" | "strict" | "unknown"; logs?: string[] }) {
+    const T = rtcTransport(INV, {
+      WebSocketImpl: FakeHub as unknown as typeof WebSocket,
+      PeerConnection: FakePC as unknown as typeof RTCPeerConnection,
+      ...(o.myNet ? { myNet: () => o.myNet! } : {}),
+      log: (m) => o.logs?.push(m),
+    });
+    const c = new JoinClient({
+      url: "ws://127.0.0.1:8787/ws",
+      invite: KEY,
+      name: "Ben",
+      readPad: () => ({ ...IDLE_PAD }),
+      onStage: (s) => stages.push(s),
+      storage: null,
+      WebSocketImpl: T,
+      now: () => Date.now(),
+      raf: () => 0,
+      cancelRaf: () => {},
+    });
+    c.start();
+    await vi.advanceTimersByTimeAsync(0);
+    const hub = FakeHub.all[FakeHub.all.length - 1];
+    hub.open();
+    hub.say({ t: "joined", gid: "G" });
+    await vi.advanceTimersByTimeAsync(0);
+    const pc = FakePC.all[FakePC.all.length - 1];
+    for (const candidate of o.mine) pc.onicecandidate?.({ candidate: { candidate, sdpMid: "0" } });
+    hub.say({ t: "signal", from: "host", data: { type: "answer", sdp: HOST_SDP(), ...(o.hostNet ? { net: o.hostNet } : {}) } });
+    await vi.advanceTimersByTimeAsync(ICE_TIMEOUT_MS + 100);
+    const end = stages[stages.length - 1];
+    c.stop();
+    return { end, hub };
+  }
+
+  it("this network gave no outside address: it blocks UDP", async () => {
+    const { end } = await failed({ mine: [MDNS] });
+    expect(end).toEqual({ kind: "ended", why: "nd_guest_udp" });
+  });
+
+  it("both routers strict (the app knows its own; the host says its own in the answer)", async () => {
+    const logs: string[] = [];
+    const { end, hub } = await failed({ mine: [MDNS, SRFLX], hostNet: "s", myNet: "strict", logs });
+    expect(end).toEqual({ kind: "ended", why: "nd_both_strict" });
+    // The app's offer told the host its own word.
+    expect((hub.signals("offer")[0].data as { net?: string }).net).toBe("s");
+    // The log has kinds and words for a bug report, and no address.
+    const line = logs.find((l) => l.startsWith("no direct path"))!;
+    expect(line).toContain("both_strict");
+    expect(line).toContain("stun4:1 hidden:1");
+    expect(line).not.toMatch(/203\.0\.113|198\.51\.100|192\.168/);
+  });
+
+  it("a host with an open port that nothing reached: its computer's firewall", async () => {
+    const { end } = await failed({ mine: [MDNS, SRFLX], hostNet: "o" });
+    expect(end).toEqual({ kind: "ended", why: "nd_host_firewall" });
+  });
+
+  it("a strict host and a browser that can't know its own router: the host's router", async () => {
+    const { end, hub } = await failed({ mine: [MDNS, SRFLX], hostNet: "s" });
+    expect(end).toEqual({ kind: "ended", why: "nd_host_strict" });
+    // A browser has no word of its own to send.
+    expect(hub.signals("offer")[0].data).toEqual({ type: "offer", sdp: "v=0\r\nOFFER\r\n" });
+  });
+
+  it("nothing known of either router (an older host's answer): the general message, as before", async () => {
+    const { end } = await failed({ mine: [MDNS, SRFLX] });
+    expect(end).toEqual({ kind: "ended", why: "no_direct" });
+  });
+
+  it("each reason has its own words for the guest, with what to do", () => {
+    const tr = ((_key: string, vars?: Record<string, string | number> | string, fallback?: string) => {
+      const text = typeof vars === "string" ? vars : (fallback ?? _key);
+      const v = typeof vars === "object" ? vars : {};
+      return text.replace(/\{(\w+)\}/g, (m, k: string) => (k in v ? String(v[k]) : m));
+    }) as Parameters<typeof endText>[0];
+    const say = (why: string) => endText(tr, { kind: "ended", why } as Parameters<typeof endText>[1], "Ann");
+    expect(say("nd_guest_udp")).toContain("This network blocks");
+    expect(say("nd_host_udp")).toContain("Ann's network blocks");
+    expect(say("nd_both_strict")).toContain("both strict");
+    expect(say("nd_both_strict")).toContain("Tailscale");
+    expect(say("nd_host_firewall")).toContain("firewall");
+    expect(say("nd_guest_firewall")).toContain("this device");
+    expect(say("nd_host_strict")).toContain("Ann's router is strict");
+    expect(say("nd_guest_strict")).toContain("Your router is strict");
+    const all = ["nd_guest_udp", "nd_host_udp", "nd_both_strict", "nd_host_firewall", "nd_guest_firewall", "nd_host_strict", "nd_guest_strict"].map(say);
+    expect(new Set(all).size).toBe(7);
+    expect(all.every((t) => t.length > 20 && t !== say("no_direct"))).toBe(true);
   });
 });

@@ -3,6 +3,7 @@
 
 #include "install_guard.h"
 #include "unregister_outcome.h"
+#include "folder_rebind.h"
 #include <stddef.h>
 #include <stdint.h>
 
@@ -100,6 +101,11 @@ int unregister_title(const char *title_id,
                      const char **err_reason_out,
                      unregister_outcome_t *out);
 
+/* How many register_title_from_path / unregister_title(_ex) / launch_title calls run now, from
+ * entry to return. 0 = none. Read-only; home_restart.c refuses a restart of the home screen
+ * while one runs. */
+int register_ops_in_flight(void);
+
 /* unregister_title, but when `registration_only` is set it refuses, before anything is touched,
  * a title the console's own installer has installed on any storage
  * ("unregister_title_installed:<where>", #884): a folder or image row removing its registration
@@ -131,6 +137,14 @@ int uninstall_patch(const char *title_id, uint32_t *rc_out);
  * 0, or -1 with *err_reason_out set. */
 int register_remount_nullfs(const char *title_id, const char *src_path,
                            const char **err_reason_out);
+
+/* One title of the folder re-bind pass (folder_rebind.h, #1084): binds the folder its mount.lnk
+ * names at /system_ex/app/<title_id> again when the title is ours, not attached, its folder is there
+ * and no mount payload runs (`mounter_running`). `failures`: its failed binds since the helper
+ * started. The source path read goes to `src_out` (may be NULL); a failed bind's reason to
+ * *err_out. Never calls Sony. Serialised with unregister_title_ex. */
+folder_rebind_action_t register_rebind_folder_title(const char *title_id, int mounter_running, int failures,
+                                                    char *src_out, size_t src_cap, const char **err_out);
 
 /* Launch an already-registered title via sceLncUtilLaunchApp. The title
  * must already be in app.db; this does not register. On firmware where

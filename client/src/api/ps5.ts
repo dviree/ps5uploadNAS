@@ -4,6 +4,7 @@
 // allowlisting, and host-local calls (folder inspection, ELF loader
 // TCP send) stay in-process.
 
+import type { LeaseHit } from "../lib/consoleLeases";
 import { trStatic } from "../lib/trStatic";
 import type { InstallWaiting, ReachFail } from "../lib/streamReach";
 import { discardBody } from "../lib/discardBody";
@@ -18,15 +19,17 @@ import {
 import { Channel } from "@tauri-apps/api/core";
 import { getEngineUrl } from "../state/engine";
 import { hostOf } from "../lib/addr";
+import { LOADER_NOT_CHECKED, loaderCheckHeld } from "../lib/helperSendGate";
 import { kernelPatcherOf, rememberKernelSend } from "../lib/autoLoaderGuard";
-import { fetchConsoleStat } from "./consoleFiles";
+import { fetchConsoleStat, fetchConsoleStatOrMissing } from "./consoleFiles";
 import { readWithRetries } from "../lib/pollRead";
 import { ENGINE_LONG_TIMEOUT_MS, ENGINE_TIMEOUT_MS, engineFetch, engineLongPost } from "../lib/engineFetch";
 import { WORDED_ERROR_CODES } from "../lib/payloadErrors";
+import { errorWithApiCode } from "../lib/apiError";
 // Logging wrapper: every command leaves a trace breadcrumb + logs failures at
 // warn. See lib/invokeLogged.ts. (Channel still comes straight from core.)
 import { isTauriEnv } from "../lib/tauriEnv";
-import { toExtractResult, type ExtractResult } from "../lib/archiveName";
+import { toExtractResult, toFreePlan, type ExtractResult, type FreePlan } from "../lib/archiveName";
 import { invoke } from "../lib/invokeLogged";
 import { randomHexId } from "../lib/randomId";
 import { APPINFO_VERSION_KEYS, installedAppVersion } from "../lib/versionNumbers";
@@ -1497,7 +1500,8 @@ async function fsLongOp(route: string, body: Record<string, unknown>): Promise<R
   const error = ans.body.error;
   if (typeof error !== "string") throw new Error(`engine HTTP ${ans.status}`);
   const code = ans.body.code;
-  throw new Error(typeof code === "string" && WORDED_ERROR_CODES.has(code) ? `${code}: ${error}` : error);
+  // The engine's error code, when it is one (lib/apiError.ts), rides along for humanizeCaught.
+  throw errorWithApiCode(typeof code === "string" && WORDED_ERROR_CODES.has(code) ? `${code}: ${error}` : error, code);
 }
 
 export async function fsDelete(
@@ -1535,6 +1539,9 @@ export interface FsExtractOptions {
   /** Top-level entries of the archive put under another name (`to`), or left out (`to` empty):
    *  "Extract here" with Keep both or Skip existing (#891). */
   top?: { from: string; to: string }[];
+  /** Delete the archive as it is unpacked (opt-in: it can't be used again). A set of parts goes
+   *  part by part, anything else once everything is out. */
+  free?: boolean;
 }
 
 /** An archive's top-level names, read on the console without extracting anything. */
@@ -1544,6 +1551,9 @@ export interface ExtractListing {
   dirs: string[];
   /** More names than the console could report (the rest are not known). */
   more: boolean;
+  /** Asked with `free`: how the archive would be deleted as it unpacks (null: the console is
+   *  too old to say). */
+  free?: FreePlan | null;
 }
 
 /** Extract an archive on the console (.zip, .7z, .rar, tar.*, the first volume of a split one)
@@ -1562,6 +1572,7 @@ export async function fsExtract(
   if (opts.merge) body.merge = true;
   if (opts.replace) body.replace = true;
   if (opts.top && opts.top.length > 0) body.top = opts.top;
+  if (opts.free) body.free = true;
   // Thousands of files take far longer than a minute (#712): followed to the end, not timed out.
   return toExtractResult(await fsLongOp("/api/ps5/fs/extract", body));
 }
@@ -1574,16 +1585,22 @@ export async function fsExtractList(
   transferAddr: string,
   path: string,
   dir: string,
-  opts: { password?: string } = {},
+  opts: { password?: string; free?: boolean } = {},
 ): Promise<ExtractListing> {
   const opId = Math.floor(Math.random() * Number.MAX_SAFE_INTEGER);
   const body: Record<string, unknown> = { addr: toMgmtAddr(transferAddr), path, dest: dir, list: true, op_id: opId };
   if (opts.password) body.password = opts.password;
+  if (opts.free) body.free = true;
   const r = await fsLongOp("/api/ps5/fs/extract", body);
   if (r.listed !== true) throw new Error("fs_extract_list_unsupported");
   const names = (v: unknown) =>
     Array.isArray(v) ? v.filter((n): n is string => typeof n === "string" && n !== "") : [];
-  return { top: names(r.top), dirs: names(r.top_dirs), more: r.top_more === true };
+  return {
+    top: names(r.top),
+    dirs: names(r.top_dirs),
+    more: r.top_more === true,
+    ...(opts.free ? { free: toFreePlan(r.free) } : {}),
+  };
 }
 
 export interface FsDirEntry {
@@ -1698,8 +1715,9 @@ export function isPathMissingError(e: unknown): boolean {
  *  when the console could not answer, for decisions where "don't know" must not read as "no". */
 export async function fsPathPresent(transferAddr: string, path: string): Promise<boolean> {
   try {
-    await fetchConsoleStat(transferAddr, path);
-    return true;
+    // missing_ok: "not there" is an answer, not an error the engine logs (the Hush check asks
+    // every few seconds on consoles without it).
+    return (await fetchConsoleStatOrMissing(transferAddr, path)) !== null;
   } catch (e) {
     if (isPathMissingError(e)) return false;
     throw e;
@@ -2494,12 +2512,6 @@ export async function payloadsLocalInventory(): Promise<PayloadLocalEntry[]> {
   return invoke<PayloadLocalEntry[]>("payloads_local_inventory");
 }
 
-/** Remove a user-added custom repo by id (#93). No-op for a catalogue id.
- *  Returns true if something was removed. */
-export async function payloadsRemoveCustomRepo(id: string): Promise<boolean> {
-  return invoke<boolean>("payloads_remove_custom_repo", { id });
-}
-
 /** A payload list added by its address (#829), Payload Manager's "Payload Sources" format. */
 export interface PayloadSourceInfo {
   id: string;
@@ -2733,6 +2745,8 @@ export interface UsbDrive {
   label: string;
   free_bytes: number;
   total_bytes: number;
+  /** A drive built into the computer (macOS says so): listed last and marked. */
+  internal?: boolean;
 }
 
 export interface AutoloaderInstallResult {
@@ -4327,6 +4341,9 @@ export interface InstalledTitle {
   source: string;
   /** NPXS-prefixed system title — UI greys it and double-confirms uninstall. */
   system: boolean;
+  /** The title ID the game keeps its saves under when another edition's (param.json
+   *  `savedata.titleIdForSharing`, #1119); absent when it is the game's own. */
+  saveTitleId?: string;
 }
 
 export interface InstalledAppsResult {
@@ -4354,6 +4371,7 @@ export async function appsInstalled(
       image_backed?: boolean;
       source?: string;
       system?: boolean;
+      save_title_id?: string;
     }>;
     registered_unavailable?: boolean;
     incomplete?: boolean;
@@ -4368,6 +4386,7 @@ export async function appsInstalled(
       imageBacked: !!t.image_backed,
       source: t.source ?? "",
       system: !!t.system,
+      ...(t.save_title_id ? { saveTitleId: t.save_title_id.toUpperCase() } : {}),
     }));
   return {
     titles,
@@ -4968,6 +4987,11 @@ export interface JobSnapshot {
    *  computer, and why not direct. Absent until the route is known (and on other jobs). */
   route?: string;
   route_reason?: string;
+  /** A console with a USB Ethernet adapter: the network this transfer takes, "usb" (the
+   *  adapter's own address) or "console" (its own network), and the adapter's link speed in
+   *  Mbit/s. Absent for a console that never reported an adapter (and on older engines). */
+  link?: "usb" | "console";
+  link_mbps?: number;
   /** The final status of a finished job (AVA1: protocol, files, bytes, bottleneck, ...). */
   commit_ack?: { bottleneck?: string } & Record<string, unknown>;
   /** Files actually sent (Done only). */
@@ -5141,6 +5165,21 @@ export function humanizeJobErrorReason(
       return trStatic(
         "joberr.file_too_large",
         "This file is too big for the destination drive's format: FAT32 holds at most 4 GiB per file. Use a drive formatted as exFAT, or the PS5's internal storage.",
+      );
+    case "unfinished_mismatch":
+      return trStatic(
+        "joberr.unfinished_mismatch",
+        "This folder does not have the same files as the unfinished upload (other names, sizes or number of files). Pick the folder it was sent from, or a copy of it.",
+      );
+    case "unfinished_not_found":
+      return trStatic(
+        "joberr.unfinished_not_found",
+        "The PS5 no longer has this unfinished upload. Send the folder again as a new upload.",
+      );
+    case "unfinished_running":
+      return trStatic(
+        "joberr.unfinished_running",
+        "This upload is being sent right now. Wait for it to stop, then try again.",
       );
     case "source_missing":
       return trStatic(
@@ -5699,6 +5738,10 @@ export async function portProbe(
   ip: string,
   port: number,
 ): Promise<{ open: boolean; error: string | null }> {
+  // #1006: the loader is not connected to while a helper is being sent to it or is still
+  // starting. It took (or is taking) that send, so it reads as open; `error` says it was not
+  // looked at.
+  if (loaderCheckHeld(ip, port)) return { open: true, error: LOADER_NOT_CHECKED };
   const resp = await invoke<{ open?: boolean; error?: string }>("port_check", {
     ip,
     port,
@@ -6133,6 +6176,35 @@ export interface RemotePlayReadiness {
   login_count?: number;
   /** The registry slot of the signed-in user, account ID or not; -1 when there is none. */
   signed_in_slot?: number;
+  /** When the console booted, seconds on its own clock; 0 when unread. Compared for change
+   *  only: the offline sign-in takes effect after a restart (#971). A newer helper sends it. */
+  boot_time_sec?: number;
+  /** Every user the console's registry knows, raw (no names, no account IDs). A newer helper
+   *  sends it. */
+  slots?: ReadinessSlot[];
+}
+
+/** One user in the console's registry as the helper read it; an int it could not read is -1. */
+export interface ReadinessSlot {
+  /** Registry slot, 1 to 16. */
+  slot: number;
+  uid: number;
+  /** An account ID is set (0 or 1). */
+  acct: number;
+  /** The account type reads "np" (0 or 1). */
+  np: number;
+  /** login_flag. */
+  lf: number;
+  /** user_status. */
+  us: number;
+  /** NP_sub_account, which the offline sign-in sets. */
+  sf: number;
+  /** An online ID is set (0 or 1). */
+  oid: number;
+  /** A short tag of the user's account ID (lib/rpUsers.ts accountTag), when one is set: which
+   *  Remote Play pairing belongs to a user still on the console (#1009). Absent from an older
+   *  helper. */
+  ah?: string;
 }
 
 /** ── Console health check ──────────────────────────────────────────
@@ -6769,6 +6841,10 @@ export interface InstallRequestBody {
   title_id?: string | null;
   package_app_ver?: string | null;
   category?: string | null;
+  /** This window's lease client (its mesh client id, which owns its "install" turn lock on the
+   *  console): the engine holds the install's lease as the same client, so the console doesn't
+   *  refuse this install as busy because of the window's own turn (#1080). */
+  lease_client?: string;
   options?: {
     delete_source_copy_after?: boolean;
     allow_destructive_reinstall?: boolean;
@@ -6805,6 +6881,14 @@ export async function hostNetAllowFirewall(profile: "public" | "private"): Promi
   await invoke("host_net_allow_firewall", { profile, confirm: true });
 }
 
+/** Where a stream install stopped part way (the engine's `install::status::Stopped`). */
+interface InstallStopped {
+  covered: number;
+  total: number;
+  rereading: boolean;
+  same_as_before: boolean;
+}
+
 export interface InstallStatus {
   job: string;
   ps5_addr: string;
@@ -6838,6 +6922,9 @@ export interface InstallStatus {
   replaces?: string | null;
   /** What the engine took the package to be (`PS4DP`, `PS5GD`…). */
   package_type?: string | null;
+  /** With `reason: "busy"` from the console's lease table: who holds the install (device,
+   *  surface, what they do), for the app to name them. Absent from an older engine or helper. */
+  held_by?: LeaseHit | null;
   /** Windows only: the local adapter facing the console and what Windows says about it, set
    *  when the console could not reach this computer. Absent elsewhere and from an older engine. */
   net_diag?: NetDiag | null;
@@ -6847,6 +6934,10 @@ export interface InstallStatus {
   reach?: ReachFail | null;
   /** On a running job: what it waits for before the PS5 has moved a byte. */
   waiting?: InstallWaiting | null;
+  /** With `reason: "stalled"` once the PS5 had more than the header (#1060): where it stopped,
+   *  whether it went on asking only for parts it already had, and whether an earlier try of the
+   *  same package stopped at the same place. Absent from an older engine. */
+  stopped?: InstallStopped | null;
   started_at: number;
   updated_at: number;
 }

@@ -3,6 +3,7 @@
 // tests agree on every state.
 
 import type { NpState, RemotePlayReadiness } from "../../../api/ps5";
+import { npSignedIn } from "../../Accounts/signInMark";
 
 export type SetupKey =
   | "connect"
@@ -48,6 +49,9 @@ export interface SetupInput {
   /** Payloads on the console that block Remote Play's picture (lib/rpBlockers.ts), or null
    *  while unread. */
   blockers?: readonly string[] | null;
+  /** The offline sign-in was run for this user and the console has not restarted since
+   *  (Accounts/signInMark.ts): its files are there, but the PS5 does not use them yet. */
+  signInWaitsRestart?: boolean;
 }
 
 export function setupStates(i: SetupInput): Record<SetupKey, SetupState> {
@@ -60,10 +64,20 @@ export function setupStates(i: SetupInput): Record<SetupKey, SetupState> {
   const connect: SetupState = i.connected ? "ok" : "todo";
   const user = after(connect, r ? userSignedIn(r) : undefined);
   const account = after(user, r ? r.account_id_raw !== 0 && r.account_type === "np" : undefined);
-  // Signed in: np-fake-signin (or PSN) left an online id and its auth file; a console whose
-  // Remote Play service is already on got past this step some other way.
-  const npSigned = !!(i.np && i.np.online_id.trim() && i.np.auth_dat);
-  const signin = after(account, r ? npSigned || r.service_enabled !== 0 : undefined);
+  // Signed in: np-fake-signin (or PSN) left an online id and its auth file. The service switch
+  // counts only when the account's PSN state can't be read: it is a registry value this app
+  // (Turn on, a PIN for the PS Remote Play app) or anything else can set without the account
+  // being signed in. Ticking this step on it skipped the sign-in, the console's own switch
+  // stayed greyed out and pairing was refused with 80108b03 (#971).
+  //
+  // And only after a restart: np-fake-signin writes both at once, the PS5 uses them from the
+  // next boot. Ticked seconds after the run, this step sent people on to "Allow" and "Pair"
+  // with the console's switch still greyed out, and every pairing was refused (80108b03, #971).
+  const npSigned = npSignedIn(i.np) && !i.signInWaitsRestart;
+  const signin = after(
+    account,
+    r ? (i.np ? npSigned : r.service_enabled !== 0 && !i.signInWaitsRestart) : undefined,
+  );
   const userOn = r && r.has_per_user !== 0 ? r.user_enabled !== 0 : true;
   const service = after(signin, r ? r.service_enabled !== 0 && userOn : undefined);
   // Only for starting Play while the PS5 is in rest mode: someone who turns the console on
@@ -75,6 +89,14 @@ export function setupStates(i: SetupInput): Record<SetupKey, SetupState> {
   const blockers: SetupState = !i.connected || i.blockers == null ? "wait" : i.blockers.length ? "todo" : "ok";
   const play: SetupState = i.played ? "ok" : pair === "ok" ? "todo" : "wait";
   return { connect, user, account, signin, service, rest, pair, blockers, play };
+}
+
+/** Whether the setting "Turn on" (service) or "Allow" (user) wrote reads back as on in the
+ *  helper's answer. The helper re-reads after writing; one that did not take must not look like
+ *  a step done (#971). */
+export function enableKept(scope: "service" | "user", r: RemotePlayReadiness): boolean {
+  if (scope === "service") return r.service_enabled !== 0;
+  return r.has_per_user === 0 || r.user_enabled !== 0;
 }
 
 /** A user is signed in on the console, with an account ID or not. `account_uid` is only the
@@ -132,4 +154,15 @@ export function setupProgress(s: Record<SetupKey, SetupState>): { done: number; 
  *  still work). */
 export function playReady(s: Record<SetupKey, SetupState>): boolean {
   return s.pair === "ok";
+}
+
+/** How often the poll looks for Remote Play blockers again (Hush): what it finds changes only when
+ *  someone sends or removes one, and each look is several reads of the console. An explicit
+ *  refresh (after the user did something) always looks. 10 s: Hush switched off on the console
+ *  itself still ticks the step soon after, with a third of the reads of every poll. */
+const BLOCKERS_POLL_MS = 10_000;
+
+/** Whether a poll at `now` looks for blockers again, after the last look at `last` (0: never). */
+export function blockersDue(now: number, last: number, force: boolean): boolean {
+  return force || last === 0 || now - last >= BLOCKERS_POLL_MS;
 }

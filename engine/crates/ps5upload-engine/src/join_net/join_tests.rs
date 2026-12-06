@@ -30,6 +30,7 @@ async fn open_party(console: &str) -> serde_json::Value {
             h,
             Json(AddrBody {
                 addr: console.into(),
+                room: None,
             }),
         )
         .await,
@@ -39,13 +40,7 @@ async fn open_party(console: &str) -> serde_json::Value {
 
 async fn close_party(console: &str) {
     let (ci, h) = local();
-    close(
-        ci,
-        h,
-        Json(AddrBody {
-            addr: console.into(),
-        }),
-    )
+    close(ci, h, Query(Default::default()), Json(CloseBody { addr: console.into(), confirm_friends: true }))
     .await;
 }
 
@@ -102,6 +97,7 @@ fn settings_body() -> SettingsBody {
         upnp: None,
         port: None,
         video_track: None,
+        play_discovery: None,
     }
 }
 
@@ -109,6 +105,7 @@ fn settings_body() -> SettingsBody {
 async fn an_internet_guest_joins_over_webrtc_plays_and_gets_the_picture() {
     let _turn = PARTY_TESTS.lock().await;
     let _live_turn = crate::rp_stream_api::LIVE_TEST_LOCK.lock().await;
+    let _router_turn = crate::join_net::rtc::ROUTER_TURN.lock().await;
     let hub = FakeHub::start().await;
     let igd = crate::join_net::nat::tests::FakeIgd::start("198.51.100.7").await;
     *crate::join_net::rtc::TEST_NAT.lock().unwrap() = Some(crate::join_net::nat::Search {
@@ -228,6 +225,48 @@ async fn an_internet_guest_joins_over_webrtc_plays_and_gets_the_picture() {
             .any(|s| s.slot == 2 && s.state.buttons & pad::CROSS != 0)
     })
     .await;
+
+    // Play Rooms voice on the page's own unordered `voice` channel (join_comms.rs): the host hears
+    // the guest's frames, and the host's bundles come back on that channel.
+    g.text(serde_json::json!({"notice": 1}));
+    g.text(serde_json::json!({"mic": "on"}));
+    let _ = g.tx.send(GOut::OpenVoice);
+    let mut host = crate::join_comms::attach(console, crate::join_comms::HOST_PID, "H", None, true);
+    host.on_text(r#"{"notice": 1}"#);
+    host.on_text(r#"{"room_mic": "on"}"#);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut seq = 0u16;
+    'heard: loop {
+        assert!(Instant::now() < deadline, "the host never heard the guest");
+        seq += 1;
+        let _ = g.tx.send(GOut::Voice(crate::join_voice::up_frame(seq, 90, &[1; 40])));
+        while let Ok(m) = tokio::time::timeout(Duration::from_millis(40), host.next(false)).await {
+            if let Message::Binary(b) = m {
+                let f = crate::join_voice::parse_bundle(&b).unwrap();
+                assert_eq!(f[0].2.len(), 40);
+                break 'heard;
+            }
+        }
+    }
+    'back: loop {
+        assert!(Instant::now() < deadline, "the guest never heard the host");
+        seq += 1;
+        host.on_binary(&crate::join_voice::up_frame(seq, 90, &[2; 30]));
+        while let Ok(Some(m)) = tokio::time::timeout(Duration::from_millis(40), g.rx.recv()).await {
+            match m {
+                GIn::Voice(b) => {
+                    let f = crate::join_voice::parse_bundle(&b).unwrap();
+                    assert_eq!((f[0].0, f[0].2.len()), (0, 30), "the host's sid 0");
+                    break 'back;
+                }
+                GIn::Binary(b) => {
+                    assert_ne!(b.first(), Some(&crate::join_voice::KIND_VOICE_DOWN), "voice on the reliable channel")
+                }
+                _ => {}
+            }
+        }
+    }
+    drop(host);
 
     // The host's panel: an internet guest, direct, with round trips (the channel's ping).
     let st = until_state(console, "a direct guest with a round trip", |s| {
@@ -516,19 +555,21 @@ async fn an_internet_room_takes_no_hello_without_the_current_invite() {
     let mut g = connect_guest(&hub.url, &room).await;
     g.text(serde_json::json!({"hello": {"invite": old, "name": "Old link"}}));
     let v = g.next_with("stage").await;
-    assert_eq!((&v["stage"], &v["why"]), (&"refused".into(), &"key".into()), "{v}");
+    assert_eq!((&v["stage"], &v["why"]), (&"refused".into(), &"expired".into()), "{v}");
     assert_eq!(
         host_state(console).await["pending"],
         serde_json::json!([]),
         "nobody was put in front of the host"
     );
 
-    // The home network's own join still may ask with nothing: the host decides.
+    // The home network's own join with nothing: not in a Private room (13.1.10: "Show on this
+    // network" is for Public rooms only), and nobody is put in front of the host.
     let signal = serve().await.replace("/api/join/ws", "/api/join/signal");
     let mut near = crate::join_net::tests::connect_guest_lan(&signal, false).await;
     near.text(serde_json::json!({"hello": {"name": "Near"}}));
-    assert_eq!(near.next_with("stage").await["stage"], "asking");
-    allow_next(console, false).await;
+    let v = near.next_with("stage").await;
+    assert_eq!((&v["stage"], &v["why"]), (&"refused".into(), &"not_listed".into()), "{v}");
+    assert_eq!(host_state(console).await["pending"], serde_json::json!([]));
 
     close_party(console).await;
     *SETTINGS.lock().unwrap_or_else(|e| e.into_inner()) = None;
@@ -867,6 +908,13 @@ async fn e2e_internet_guest_fixture() {
         upnp: false,
         ..Settings::default()
     });
+    // With PS5UPLOAD_E2E_LOBBY the Play Room's lobby runs too (it never starts under test
+    // otherwise): a Public or Friends room set through `/api/join/room` lists on the hub.
+    let lobby = std::env::var_os("PS5UPLOAD_E2E_LOBBY").is_some();
+    if lobby {
+        crate::join_room::test_clear_blocks();
+        crate::join_net::lobby::TEST_LOBBY.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
     let console = "10.77.0.60";
     set_helper(console, Arc::new(FakeHelper::default()));
     set_live(console, 1);
@@ -914,6 +962,11 @@ async fn e2e_internet_guest_fixture() {
     });
     let _ = served.await;
     close_party(console).await;
+    if lobby {
+        crate::join_net::lobby::changed();
+        crate::join_net::lobby::TEST_LOBBY.store(false, std::sync::atomic::Ordering::Relaxed);
+        let _ = crate::join_room::set_password(None);
+    }
     set_live(console, 0);
     *SETTINGS.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
@@ -1252,6 +1305,44 @@ fn invites_work_is_saved_and_an_old_off_reads_as_wifi() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Two saves at once (two switches flipped together are two requests) never leave a file that
+/// doesn't read: each is written whole, one after the other.
+#[test]
+fn saves_at_once_leave_a_file_that_reads() {
+    let dir = crate::test_tmp::temp_path(format!("ps5u-invites-race-{}", std::process::id()));
+    let p = dir.join(INVITES_FILE);
+    let d = crate::self_host::defaults();
+    let long = Settings {
+        internet_invites: false,
+        port: 41234,
+        stun: vec!["stun.example.net:3478".into(); 8],
+        block_system_buttons: false,
+        ..Settings::default()
+    };
+    let short = Settings {
+        internet_invites: false,
+        ..Settings::default()
+    };
+    std::thread::scope(|s| {
+        for set in [&long, &short] {
+            let p = &p;
+            s.spawn(move || {
+                for _ in 0..200 {
+                    write_invites(p, set, d).unwrap();
+                }
+            });
+        }
+    });
+    let body = std::fs::read(&p).unwrap();
+    assert!(
+        serde_json::from_slice::<serde_json::Value>(&body).is_ok(),
+        "{}",
+        String::from_utf8_lossy(&body)
+    );
+    assert_eq!(read_invites(&p).anywhere, Some(false));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// The host's switches (Block PS & Create, Play as me, the most players, Ask the router, Picture
 /// as video) are kept for the next Play Together and the next run: a round trip, defaults leave
 /// nothing in the file, and a missing, broken or out-of-range file gives the defaults.
@@ -1274,16 +1365,28 @@ fn host_switches_survive_a_save_and_load() {
         max_players: 2,
         upnp: false,
         video_track: false,
+        play_discovery: false,
         ..Settings::default()
     };
     write_invites(&p, &chosen, d).unwrap();
     assert_eq!(load(&p), chosen);
-    assert!(!p.with_extension("json.tmp").exists(), "written aside and renamed");
+    assert_eq!(
+        std::fs::read_dir(&dir).unwrap().count(),
+        1,
+        "written aside and renamed"
+    );
 
     // Back to the defaults: none of the switches stays in the file.
     write_invites(&p, &Settings::default(), d).unwrap();
     let text = std::fs::read_to_string(&p).unwrap();
-    for k in ["block_system_buttons", "stream_seat", "max_players", "upnp", "video_track"] {
+    for k in [
+        "block_system_buttons",
+        "stream_seat",
+        "max_players",
+        "upnp",
+        "video_track",
+        "play_discovery",
+    ] {
         assert!(!text.contains(k), "{k} left in {text}");
     }
     assert_eq!(load(&p), Settings::default());
@@ -1295,6 +1398,60 @@ fn host_switches_survive_a_save_and_load() {
     let s = load(&p);
     assert_eq!((s.max_players, s.stream_seat), (MAX_GUESTS, true));
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Two saves at once (two switches flipped together: two requests, or the picked port beside a
+/// change) each write a whole file: the one left is one of them, never a mix that reads as
+/// nothing saved.
+#[test]
+fn saves_at_once_never_leave_a_mixed_file() {
+    let dir = crate::test_tmp::temp_path(format!("ps5u-saves-at-once-{}", std::process::id()));
+    let p = dir.join(INVITES_FILE);
+    let d = crate::self_host::defaults();
+    // A long body and a short one: a short one written over a long one without the truncate
+    // in between leaves the long one's tail.
+    let long = Settings {
+        block_system_buttons: false,
+        stream_seat: true,
+        max_players: 2,
+        upnp: false,
+        video_track: false,
+        port: 40_000,
+        stun: vec!["stun:a.example.com:3478".into(); 8],
+        ..Settings::default()
+    };
+    let short = Settings::default();
+    let valid = [read_invites_text(&long, d), read_invites_text(&short, d)];
+    for _ in 0..200 {
+        std::thread::scope(|sc| {
+            for s in [&long, &short, &long, &short] {
+                let p = &p;
+                sc.spawn(move || {
+                    let _ = write_invites(p, s, d);
+                });
+            }
+        });
+        let text = std::fs::read_to_string(&p).unwrap();
+        assert!(valid.contains(&text), "a mixed file: {text}");
+    }
+    let left: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n != INVITES_FILE)
+        .collect();
+    assert!(left.is_empty(), "left behind: {left:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// What [`write_invites`] puts in the file for `s`.
+fn read_invites_text(s: &Settings, d: &crate::self_host::Defaults) -> String {
+    let dir = crate::test_tmp::temp_path(format!("ps5u-invites-text-{}", std::process::id()));
+    let p = dir.join(INVITES_FILE);
+    write_invites(&p, s, d).unwrap();
+    let text = std::fs::read_to_string(&p).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    text
 }
 
 /// The hub, the page base and the STUN servers are kept across restarts (#881) while they differ
@@ -1605,5 +1762,147 @@ async fn the_stun_candidate_survives_a_lost_request_and_follows_a_moved_mapping(
     assert!(answer.contains("203.0.113.5 40002 typ srflx"), "{answer}");
     assert!(!answer.contains("203.0.113.5 40000 typ srflx"), "{answer}");
     net.cmd.send(Cmd::RoomClose("stun-room".into())).unwrap();
+    *SETTINGS.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
+/// A guest that could not get through: the host keeps why, in one word, and the kinds of
+/// candidates each side had (counts only, no address), for its panel and a bug report. The answer
+/// tells the guest this side's word, and a port forwarded by hand is offered as a candidate (the
+/// router's outside address with the engine's own port).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_guest_that_could_not_connect_leaves_a_reason_and_no_address() {
+    use crate::join_net::netcheck::{self, Tier};
+    use crate::join_net::rtc::{self, Cmd};
+    let _turn = PARTY_TESTS.lock().await;
+    // The last network check is the process's own: nothing else sets it while this reads it.
+    let _last = netcheck::LAST_TEST_LOCK.lock().await;
+    let stun = fake_stun("203.0.113.5:40000".parse().unwrap()).await;
+    *SETTINGS.lock().unwrap_or_else(|e| e.into_inner()) = Some(Settings {
+        stun: vec![stun.to_string()],
+        upnp: false,
+        ..Settings::default()
+    });
+    netcheck::set_last(Some(Tier::Strict));
+    let net = rtc::net().await.unwrap();
+    let port = rtc::NET_PORT.load(std::sync::atomic::Ordering::Relaxed);
+    let (sig, mut sig_rx) = tokio::sync::mpsc::unbounded_channel();
+    let room = "why-room";
+    net.cmd
+        .send(Cmd::RoomOpen(room.into(), crate::join_net::Kind::Join))
+        .unwrap();
+    // A guest behind a strict router too: its offer has an outside (STUN) address nobody answers
+    // on, and says so.
+    let mut g = str0m::Rtc::builder()
+        .set_crypto_provider(crate::join_net::crypto::provider())
+        .build(Instant::now());
+    let _ = g.add_local_candidate(
+        str0m::Candidate::server_reflexive(
+            ([198, 51, 100, 9], 41000).into(),
+            ([192, 0, 2, 9], 9).into(),
+            "udp",
+        )
+        .unwrap(),
+    );
+    let mut api = g.sdp_api();
+    api.add_channel("join".into());
+    let offer = api.apply().unwrap().0.to_sdp_string();
+    net.cmd
+        .send(Cmd::Offer {
+            room: room.into(),
+            gid: "g1".into(),
+            sdp: offer,
+            signal: sig.clone(),
+        })
+        .unwrap();
+    net.cmd
+        .send(Cmd::PeerNet {
+            room: room.into(),
+            gid: "g1".into(),
+            net: "s".into(),
+        })
+        .unwrap();
+    // The answer says this side's word; the forwarded-port guess comes with it or right after.
+    let guess = format!("203.0.113.5 {port} typ srflx");
+    let mut net_said = None;
+    let mut guessed = false;
+    let until = Instant::now() + Duration::from_secs(10);
+    while (net_said.is_none() || !guessed) && Instant::now() < until {
+        let Ok(Some((_, m))) = tokio::time::timeout(Duration::from_secs(10), sig_rx.recv()).await
+        else {
+            break;
+        };
+        if m["type"] == "answer" {
+            net_said = Some(m["net"].clone());
+        }
+        let line = m["candidate"].as_str().or(m["sdp"].as_str()).unwrap_or("");
+        guessed |= line.contains(&guess);
+    }
+    assert_eq!(net_said, Some(serde_json::json!("s")));
+    assert!(
+        guessed,
+        "the router's address with the engine's own port {port}"
+    );
+
+    // The guest gives up (its page waits 15 s; the tests' line is shorter) and leaves the hub.
+    tokio::time::sleep(rtc::GAVE_UP_AFTER + Duration::from_millis(300)).await;
+    net.cmd
+        .send(Cmd::Left {
+            room: room.into(),
+            gid: "g1".into(),
+        })
+        .unwrap();
+    // Waits on the peer's state (the net task may be slow to get there), not on a fixed time.
+    let peer_now = |gid: &str| {
+        crate::join_net::peers_json(room)
+            .into_iter()
+            .find(|p| p["gid"] == gid)
+            .unwrap_or_default()
+    };
+    let until = Instant::now() + Duration::from_secs(30);
+    let mut peer = peer_now("g1");
+    // (The row reads its path and its reason one after the other: both, once ended.)
+    while !(peer["why"].is_string() && peer["path"] == "failed") && Instant::now() < until {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        peer = peer_now("g1");
+    }
+    assert_eq!(peer["reason"], "both_strict", "{peer}");
+    assert_eq!(peer["path"], "failed", "{peer}");
+    let cands = peer["cands"].as_str().unwrap();
+    assert!(cands.starts_with("host lan:"), "{cands}");
+    assert!(
+        cands.contains("stun4:") && cands.ends_with("guest stun4:1"),
+        "{cands}"
+    );
+    // Nothing in what a bug report carries looks like an address.
+    let text = peer.to_string();
+    for addr in ["203.0.113", "198.51.100", "192.0.2", "127.0.0.1"] {
+        assert!(!text.contains(addr), "{text}");
+    }
+    // A guest that left at once (it changed its mind) is given no reason.
+    net.cmd
+        .send(Cmd::Offer {
+            room: room.into(),
+            gid: "g2".into(),
+            sdp: data_offer(),
+            signal: sig.clone(),
+        })
+        .unwrap();
+    net.cmd
+        .send(Cmd::Left {
+            room: room.into(),
+            gid: "g2".into(),
+        })
+        .unwrap();
+    let until = Instant::now() + Duration::from_secs(30);
+    let mut g2 = peer_now("g2");
+    while !(g2["why"] == "left" && g2["path"] == "failed") && Instant::now() < until {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        g2 = peer_now("g2");
+    }
+    assert_eq!(g2["why"], "left", "{g2}");
+    assert!(g2["reason"].is_null(), "{g2}");
+
+    net.cmd.send(Cmd::RoomClose(room.into())).unwrap();
+    netcheck::set_last(None);
     *SETTINGS.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }

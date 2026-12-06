@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 
 import * as storage from "../lib/safeStorage";
-import { DEFAULT_RP_PREFS, LOWEST_AUDIO_BUFFER_MS, audioBufferFor, loadRpPrefs } from "./remotePlay";
+import { DEFAULT_RP_PREFS, LOWEST_AUDIO_BUFFER_MS, audioBufferFor, loadRpPrefs, soundToggle } from "./remotePlay";
 
 describe("audioBufferFor", () => {
   it("is the chosen sound buffer, or the smallest one in low-latency mode", () => {
@@ -19,6 +19,32 @@ describe("audioBufferFor", () => {
 describe("the picture on this device", () => {
   it("is on unless the setting says otherwise", () => {
     expect(DEFAULT_RP_PREFS.pictureHere).toBe(true);
+  });
+});
+
+describe("picture in picture Keep on top", () => {
+  it("is on by default and in settings saved before it existed", () => {
+    expect(DEFAULT_RP_PREFS.pipOnTop).toBe(true);
+    vi.spyOn(storage, "safeGetItem").mockReturnValueOnce(JSON.stringify({ rumble: false }));
+    expect(loadRpPrefs().pipOnTop).toBe(true);
+  });
+
+  it("stays off once turned off", () => {
+    vi.spyOn(storage, "safeGetItem").mockReturnValueOnce(JSON.stringify({ pipOnTop: false }));
+    expect(loadRpPrefs().pipOnTop).toBe(false);
+  });
+});
+
+describe("picture in picture Keep the picture's shape", () => {
+  it("is on by default and in settings saved before it existed", () => {
+    expect(DEFAULT_RP_PREFS.pipKeepShape).toBe(true);
+    vi.spyOn(storage, "safeGetItem").mockReturnValueOnce(JSON.stringify({ rumble: false }));
+    expect(loadRpPrefs().pipKeepShape).toBe(true);
+  });
+
+  it("stays off once turned off", () => {
+    vi.spyOn(storage, "safeGetItem").mockReturnValueOnce(JSON.stringify({ pipKeepShape: false }));
+    expect(loadRpPrefs().pipKeepShape).toBe(false);
   });
 });
 
@@ -58,6 +84,17 @@ describe("loadRpPrefs", () => {
     vi.restoreAllMocks();
   });
 
+  it("keeps the controller playing in the background only when turned on (#1078)", () => {
+    expect(DEFAULT_RP_PREFS.padInBackground).toBe(false);
+    stored({});
+    expect(loadRpPrefs().padInBackground).toBe(false);
+    stored({ padInBackground: "yes" });
+    expect(loadRpPrefs().padInBackground).toBe(false);
+    stored({ padInBackground: true });
+    expect(loadRpPrefs().padInBackground).toBe(true);
+    vi.restoreAllMocks();
+  });
+
   it("keeps the system media player as the video decoding (#720)", () => {
     stored({ decoding: "mse" });
     expect(loadRpPrefs().decoding).toBe("mse");
@@ -72,5 +109,18 @@ describe("loadRpPrefs", () => {
     stored(null);
     expect(loadRpPrefs()).toEqual(DEFAULT_RP_PREFS);
     vi.restoreAllMocks();
+  });
+});
+
+describe("the Mute / Sound on button", () => {
+  it("mutes when sound plays, and brings the sound back when muted", () => {
+    expect(soundToggle({ muted: false, volume: 0.6 })).toEqual({ muted: true });
+    expect(soundToggle({ muted: true, volume: 0.6 })).toEqual({ muted: false, volume: 0.6 });
+  });
+
+  it("at volume 0 (the slider at its end) one press is Sound on, not a second muted state", () => {
+    // The button shows "Sound on" there; flipping only `muted` left it silent for a press.
+    expect(soundToggle({ muted: false, volume: 0 })).toEqual({ muted: false, volume: 1 });
+    expect(soundToggle({ muted: true, volume: 0 })).toEqual({ muted: false, volume: 1 });
   });
 });

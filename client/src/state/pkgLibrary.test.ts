@@ -98,6 +98,8 @@ beforeEach(() => {
 });
 import { useInstallSettingsStore } from "./installSettings";
 import { answerInstallAsk, registerInstallAskHost, useInstallAskStore } from "./installAsk";
+import { useToastStore } from "./toasts";
+import { useLogsStore } from "./logs";
 import { usePkgStorageStore } from "../lib/pkgStorage";
 import {
   listVolumes,
@@ -124,7 +126,8 @@ import {
   isFinishedPkg,
   pkgTypeForCategory,
   pkgRowInstalled,
-  installSpaceWarning,
+  withSpaceCause,
+  declinedForSpace,
   installedLastResult,
   describeInstallSample,
   runPkgInstall,
@@ -725,22 +728,114 @@ describe("pkgTypeForCategory (patch data-loss guard input)", () => {
   });
 });
 
-describe("installSpaceWarning (#115 pre-install free-space check)", () => {
-  it("warns when the pkg is larger than free space", () => {
-    const w = installSpaceWarning("Big Game", 50_000_000_000, 10_000_000_000);
-    expect(w).toMatch(/needs about/);
-    expect(w).toMatch(/Big Game/);
+describe("withSpaceCause (0x80B21104 with a full install drive)", () => {
+  const GB = 1e9;
+  const vol = (path: string, free: number, fs_type = "bfs") => ({
+    path,
+    fs_type,
+    total_bytes: 2000 * GB,
+    free_bytes: free,
+    allocatable_bytes: free,
+    writable: true,
   });
-  it("does not warn when it fits", () => {
-    expect(
-      installSpaceWarning("Game", 5_000_000_000, 50_000_000_000),
-    ).toBeNull();
+  const failed = (code: number, total: number) =>
+    ({
+      phase: "failed",
+      verdict: "failed",
+      reason: "sony_refused",
+      code,
+      metrics: { total_bytes: total, served_bytes: 0 },
+    }) as unknown as InstallStatus;
+  const before = { installed: false, mayNotLaunch: false, errMessage: "package not accepted" };
+
+  afterEach(() => {
+    vi.mocked(listVolumes).mockReset().mockResolvedValue([]);
   });
-  it("never blocks when free space is unknown (null)", () => {
-    expect(installSpaceWarning("Game", 50_000_000_000, null)).toBeNull();
+
+  it("leads with space when the M.2 drive is short, even with room on internal (the reported case)", async () => {
+    vi.mocked(listVolumes).mockResolvedValue([vol("/data", 509 * GB, "nullfs"), vol("/mnt/ext1", 100 * GB)] as never);
+    const o = await withSpaceCause("192.168.1.2", failed(0x80b21104, 216 * GB), before);
+    expect(o.errMessage).toMatch(/^The PS5 would not install this package \(0x80B21104\), most likely for lack of space/);
+    expect(o.errMessage).toMatch(/M\.2 drive/);
+    expect(o.errMessage).not.toMatch(/Internal storage/);
+    expect(o.errMessage).toMatch(/Installation location/);
+    expect(o.installed).toBe(false);
   });
-  it("ignores a zero/unknown pkg size", () => {
-    expect(installSpaceWarning("Game", 0, 1)).toBeNull();
+
+  it("keeps the message when every install drive has room", async () => {
+    vi.mocked(listVolumes).mockResolvedValue([vol("/data", 509 * GB, "nullfs"), vol("/mnt/ext1", 900 * GB)] as never);
+    expect(await withSpaceCause("192.168.1.2", failed(0x80b21104, 216 * GB), before)).toEqual(before);
+  });
+
+  it("keeps the message when the drives can't be read", async () => {
+    vi.mocked(listVolumes).mockRejectedValue(new Error("offline"));
+    expect(await withSpaceCause("192.168.1.2", failed(0x80b21104, 216 * GB), before)).toEqual(before);
+  });
+
+  it("leaves codes that are not about space alone, and never asks the console", async () => {
+    vi.mocked(listVolumes).mockClear();
+    expect(await withSpaceCause("192.168.1.2", failed(0x80b2116f, 216 * GB), before)).toEqual(before);
+    expect(listVolumes).not.toHaveBeenCalled();
+  });
+
+  // #1050: the PS5's own "not enough storage space".
+  it("explains 0x80B22410 as the PS5 saying there is no space, even with no size or drives", async () => {
+    vi.mocked(listVolumes).mockRejectedValue(new Error("offline"));
+    const o = await withSpaceCause("192.168.1.2", failed(0x80b22410, 0), before);
+    expect(o.errMessage).toMatch(/^The PS5 says there isn't enough space to install this package \(0x80B22410\)/);
+    vi.mocked(listVolumes).mockResolvedValue([vol("/user", 340 * GB), vol("/mnt/ext1", 5.8 * GB)] as never);
+    const named = await withSpaceCause("192.168.1.2", failed(0x80b22410, 221.6 * GB), before);
+    expect(named.errMessage).toMatch(/Not enough on: M\.2 drive/);
+  });
+});
+
+describe("declinedForSpace (#1050)", () => {
+  const GB = 1e9;
+  const vol = (path: string, free: number) => ({
+    path,
+    fs_type: "bfs",
+    total_bytes: 2000 * GB,
+    free_bytes: free,
+    allocatable_bytes: free,
+    writable: true,
+  });
+
+  afterEach(() => {
+    vi.mocked(listVolumes).mockReset().mockResolvedValue([]);
+    useToastStore.setState({ toasts: [] });
+  });
+
+  it("notes a declared size larger than the free space without asking or stopping, and logs it", async () => {
+    vi.mocked(listVolumes).mockResolvedValue([vol("/user", 340 * GB)] as never);
+    useLogsStore.getState().clear();
+    // 1.2x the package fits; the 320 GiB the game declares does not.
+    expect(await declinedForSpace("192.168.1.2", "GTA", 221.6 * GB, 0, 320)).toBeNull();
+    expect(useInstallAskStore.getState().pending).toHaveLength(0);
+    const toasts = useToastStore.getState().toasts;
+    expect(toasts).toHaveLength(1);
+    expect(toasts[0].message).toMatch(/^GTA asks the PS5 for up to 320 GiB/);
+    const lines = useLogsStore.getState().entries.map((e) => e.message);
+    expect(lines.some((m) => /install space check for GTA: .*space prompt not_shown; app size hint shown/.test(m))).toBe(true);
+  });
+
+  it("says nothing when the declared size fits", async () => {
+    vi.mocked(listVolumes).mockResolvedValue([vol("/user", 900 * GB)] as never);
+    expect(await declinedForSpace("192.168.1.2", "GTA", 221.6 * GB, 0, 320)).toBeNull();
+    expect(useToastStore.getState().toasts).toHaveLength(0);
+  });
+
+  it("logs the answer when the estimate is short and the person is asked", async () => {
+    const end = registerInstallAskHost();
+    vi.mocked(listVolumes).mockResolvedValue([vol("/user", 340 * GB), vol("/mnt/ext1", 5.8 * GB)] as never);
+    const run = declinedForSpace("192.168.1.2", "GTA", 221.6 * GB, 0, 320);
+    await vi.waitFor(() => expect(useInstallAskStore.getState().pending).toHaveLength(1));
+    // The note rides along in the question instead of a second message.
+    expect(useInstallAskStore.getState().pending[0].message).toMatch(/GTA asks the PS5 for up to 320 GiB/);
+    answerInstallAsk(true);
+    expect(await run).toBeNull();
+    const lines = useLogsStore.getState().entries.map((e) => e.message);
+    expect(lines.some((m) => /space prompt install_anyway; app size hint shown/.test(m))).toBe(true);
+    end();
   });
 });
 

@@ -371,6 +371,16 @@ static void escape_makes_valid_json(void) {
     CHECK(n == 4 && strcmp(out, "a") == 0);
 }
 
+static int64_t elapsed_if_first_byte_1(const uint8_t id[16], void *ctx) {
+    (void)ctx;
+    return id[0] == 1 ? 61999 : -1;
+}
+
+static const char *device_if_first_byte_0(const uint8_t id[16], void *ctx) {
+    (void)ctx;
+    return id[0] == 0 ? "Mac \"Studio\"" : NULL;
+}
+
 static int mine_if_first_byte_1(const uint8_t id[16], void *ctx) {
     (void)ctx;
     return id[0] == 1;
@@ -402,14 +412,24 @@ static void jobs_to_json(void) {
     r.jobs_count = 2;
     ava1_w_init(&w, enc, sizeof enc);
     CHECK(ava1_job_list_result_encode(&r, &w) == 0);
-    CHECK(webui_jobs_to_json(enc, w.len, mine_if_first_byte_1, NULL, out, sizeof out) == 2);
+    CHECK(webui_jobs_to_json(enc, w.len, mine_if_first_byte_1, NULL, NULL, out, sizeof out) == 2);
     CHECK(strcmp(out,
                  "{\"jobs\":[{\"job\":\"01ababababababababababababababab\",\"kind\":\"copy\",\"state\":\"running\","
                  "\"files_done\":1,\"files_total\":2,\"bytes_done\":3,\"bytes_total\":4,\"mine\":true},"
                  "{\"job\":\"00000000000000000000000000000000\",\"kind\":\"op\",\"state\":\"failed\","
                  "\"files_done\":0,\"files_total\":0,\"bytes_done\":0,\"bytes_total\":0,\"mine\":false}]}") == 0);
     CHECK(json_valid(out));
-    CHECK(webui_jobs_to_json(enc, w.len, NULL, NULL, out, 40) == -1);
+    CHECK(webui_jobs_to_json(enc, w.len, NULL, NULL, NULL, out, 40) == -1);
+    /* #981: a job whose start is known says how long it has run; the others leave it out */
+    CHECK(webui_jobs_to_json(enc, w.len, mine_if_first_byte_1, elapsed_if_first_byte_1, NULL, out, sizeof out) == 2);
+    CHECK(strstr(out, "\"bytes_total\":4,\"mine\":true,\"elapsed_s\":61}") != NULL);
+    CHECK(strstr(out, "\"bytes_total\":0,\"mine\":false}") != NULL);
+    CHECK(json_valid(out));
+    /* #1073: a paired PC's job says which device it is; the page's own and unknown ones do not */
+    CHECK(webui_jobs_to_json_dev(enc, w.len, mine_if_first_byte_1, NULL, device_if_first_byte_0, NULL, out, sizeof out) == 2);
+    CHECK(strstr(out, "\"mine\":false,\"device\":\"Mac \\\"Studio\\\"\"}") != NULL);
+    CHECK(strstr(out, "\"mine\":true}") != NULL);
+    CHECK(json_valid(out));
 }
 
 static size_t status_enc(const ava1_status_t *st, uint8_t *enc, size_t cap) {
@@ -505,6 +525,33 @@ static void path_job_args(void) {
     CHECK(webui_path_job_args(out, 12, "/data/a.bin", NULL, NULL) == -1 && out[0] == '\0');
     CHECK(webui_path_job_args(out, 23, "/data/a.bin", NULL, NULL) == 22);
     CHECK(webui_path_job_args(out, 22, "/data/a.bin", NULL, NULL) == -1);
+}
+
+/* Files › Extract's job members (#969): the folder, a password, merge/replace, a listing, and the
+ * top-level entries left out or renamed, all read back as archive_extract.c reads them. */
+static void extract_tail(void) {
+    char out[512], args[640], back[256];
+    int merge = -1, list = -1;
+    CHECK(webui_extract_tail(out, sizeof out, "/data/x", NULL, 0, 0, 0, NULL, 0) > 0);
+    CHECK(strcmp(out, ",\"dest\":\"/data/x\",\"merge\":false,\"replace\":false") == 0);
+    /* Free the archive as it unpacks: asked for by name, never sent otherwise. */
+    CHECK(webui_extract_tail(out, sizeof out, "/data/x", NULL, 0, 0, 0, NULL, 1) > 0);
+    CHECK(strcmp(out, ",\"dest\":\"/data/x\",\"merge\":false,\"replace\":false,\"free\":true") == 0);
+    CHECK(webui_extract_tail(out, sizeof out, "/data/x", "p\"w", 1, 0, 1, "", 0) > 0);
+    CHECK(strcmp(out, ",\"dest\":\"/data/x\",\"password\":\"p\\\"w\",\"merge\":true,\"replace\":false,\"list\":true") ==
+          0);
+    CHECK(webui_extract_tail(out, sizeof out, "/data/\xe5\xae\x8c", NULL, 1, 1, 0, "Game/Game (2)/readme.txt/", 0) > 0);
+    CHECK(webui_path_job_args(args, sizeof args, "/data/a.zip", NULL, out) > 0);
+    CHECK(json_valid(args));
+    CHECK(webui_json_str(args, strlen(args), "top", back, sizeof back) == 1 &&
+          strcmp(back, "Game/Game (2)/readme.txt/") == 0);
+    CHECK(webui_json_str(args, strlen(args), "dest", back, sizeof back) == 1 && strcmp(back, "/data/\xe5\xae\x8c") == 0);
+    CHECK(webui_json_bool(args, strlen(args), "merge", &merge) == 1 && merge == 1);
+    CHECK(webui_json_bool(args, strlen(args), "list", &list) == 0);
+    /* no room, or no folder: nothing, and the password is not left behind */
+    CHECK(webui_extract_tail(out, 40, "/data/x", "secret", 0, 0, 0, NULL, 0) == -1 && out[0] == '\0');
+    CHECK(memchr(out, 's', 40) == NULL);
+    CHECK(webui_extract_tail(out, sizeof out, NULL, NULL, 0, 0, 0, NULL, 0) == -1);
 }
 
 static void name_checks(void) {
@@ -660,6 +707,61 @@ static void tz_minutes(void) {
     CHECK(webui_tz_minutes(1, 841, 1, 0, &m) == 0 && m == 777);
     CHECK(webui_tz_minutes(1, -721, 1, 0, &m) == 0 && m == 777);
     CHECK(webui_tz_minutes(1, 0x7fffffff, 1, 1, &m) == 0 && m == 777);
+    /* #978: a key holding seconds is read as seconds (Recife -10800 s, India +19800 s) */
+    CHECK(webui_tz_minutes(1, -10800, 1, 0, &m) == 1 && m == -180);
+    CHECK(webui_tz_minutes(1, 19800, 1, 0, &m) == 1 && m == 330);
+    CHECK(webui_tz_minutes(1, 3600, 1, 1, &m) == 1 && m == 120);
+    m = 777;
+    CHECK(webui_tz_minutes(1, 1000, 1, 0, &m) == 0 && m == 777);   /* neither */
+    CHECK(webui_tz_minutes(1, 51300, 1, 0, &m) == 0 && m == 777);  /* +14:15 in seconds */
+}
+
+/* #978: the console's own conversion, the hand-chosen setting, and the order they win in. */
+static void tz_pick(void) {
+    long m = 777;
+    const long long now = 1795748513LL; /* 2026-11-27 03:01:53 UTC, the report's backup */
+    /* the conversion: local minus UTC */
+    CHECK(webui_tz_kernel_minutes(now, now - 3 * 3600, &m) == 1 && m == -180);
+    CHECK(webui_tz_kernel_minutes(now, now + 5 * 3600 + 45 * 60, &m) == 1 && m == 345);
+    CHECK(webui_tz_kernel_minutes(now, now, &m) == 1 && m == 0);
+    m = 777;
+    CHECK(webui_tz_kernel_minutes(now, now + 7, &m) == 0 && m == 777);          /* not whole minutes */
+    CHECK(webui_tz_kernel_minutes(now, now + 10 * 60, &m) == 0 && m == 777);    /* not a quarter hour */
+    CHECK(webui_tz_kernel_minutes(now, now + 15 * 3600, &m) == 0 && m == 777);  /* beyond +14:00 */
+    CHECK(webui_tz_kernel_minutes(now, 0, &m) == 0 && m == 777);                /* a call that wrote nothing */
+    /* the setting first, whatever the console says */
+    CHECK(webui_tz_pick(1, -180, 1, 60, 1, 60, &m) == WEBUI_TZ_SETTING && m == -180);
+    CHECK(webui_tz_pick(1, 0, 1, -180, 1, -180, &m) == WEBUI_TZ_SETTING && m == 0);
+    /* a setting that is no real offset is ignored */
+    CHECK(webui_tz_pick(1, -181, 1, -180, 0, 0, &m) == WEBUI_TZ_KERNEL && m == -180);
+    /* then the conversion: the report's console, whose registry said 0 */
+    CHECK(webui_tz_pick(0, 0, 1, -180, 1, 0, &m) == WEBUI_TZ_KERNEL && m == -180);
+    CHECK(webui_tz_pick(0, 0, 1, -180, 0, 0, &m) == WEBUI_TZ_KERNEL && m == -180);
+    CHECK(webui_tz_pick(0, 0, 1, 60, 1, 120, &m) == WEBUI_TZ_KERNEL && m == 60);
+    /* the conversion says UTC, the registry a zone: the registry's */
+    CHECK(webui_tz_pick(0, 0, 1, 0, 1, -180, &m) == WEBUI_TZ_REGISTRY && m == -180);
+    /* both UTC: UTC */
+    CHECK(webui_tz_pick(0, 0, 1, 0, 1, 0, &m) == WEBUI_TZ_KERNEL && m == 0);
+    /* no conversion (a firmware without it): the registry */
+    CHECK(webui_tz_pick(0, 0, 0, 0, 1, -180, &m) == WEBUI_TZ_REGISTRY && m == -180);
+    /* nothing: nothing, *out untouched */
+    m = 777;
+    CHECK(webui_tz_pick(0, 0, 0, 0, 0, 0, &m) == WEBUI_TZ_NONE && m == 777);
+    CHECK(webui_tz_pick(0, 0, 0, 0, 1, 99999, &m) == WEBUI_TZ_NONE && m == 777);
+    /* the setting's own check */
+    CHECK(webui_tz_setting_ok(-720) && webui_tz_setting_ok(840) && webui_tz_setting_ok(345) && webui_tz_setting_ok(0));
+    CHECK(!webui_tz_setting_ok(-735) && !webui_tz_setting_ok(855) && !webui_tz_setting_ok(-181));
+    CHECK(strcmp(webui_tz_src_name(WEBUI_TZ_SETTING), "setting") == 0);
+    CHECK(strcmp(webui_tz_src_name(WEBUI_TZ_KERNEL), "console") == 0);
+    CHECK(strcmp(webui_tz_src_name(WEBUI_TZ_REGISTRY), "registry") == 0);
+    CHECK(strcmp(webui_tz_src_name(WEBUI_TZ_NONE), "none") == 0);
+    /* the signed reader the settings use */
+    {
+        long long v = 0;
+        CHECK(webui_json_i64("{\"tz_min\":-180}", 15, "tz_min", &v) == 1 && v == -180);
+        CHECK(webui_json_i64("{\"tz_min\":\"x\"}", 14, "tz_min", &v) == -1);
+        CHECK(webui_json_i64("{\"a\":1}", 7, "tz_min", &v) == 0);
+    }
 }
 
 static void focus_running(void) {
@@ -744,6 +846,23 @@ static void unmount_refusal(void) {
     CHECK(strcmp(webui_unmount_refusal(NULL, 0), "system_volume") == 0);
 }
 
+/* Library care's unmount: an image mount anywhere, never a drive, only what the volumes call an image. */
+static void image_unmount_refusal(void) {
+    static const char vols[] = "{\"volumes\":[{\"path\":\"/data\",\"source_image\":\"\"},"
+                               "{\"path\":\"/data/homebrew/Game\",\"fs_type\":\"exfatfs\",\"source_image\":\"/data/homebrew/Game.exfat\"},"
+                               "{\"path\":\"/mnt/usb0\"},{\"path\":\"/mnt/ext1/x\",\"source_image\":\"\"}]}";
+    size_t n = sizeof vols - 1;
+    CHECK(webui_image_unmount_refusal("/data/homebrew/Game", vols, n, 0) == NULL);
+    CHECK(strcmp(webui_image_unmount_refusal("/data/homebrew/Game", vols, n, 1), "game_running") == 0);
+    CHECK(strcmp(webui_image_unmount_refusal("/data", vols, n, 0), "system_volume") == 0);
+    CHECK(strcmp(webui_image_unmount_refusal("/mnt/usb0", vols, n, 0), "system_volume") == 0);
+    CHECK(strcmp(webui_image_unmount_refusal("/mnt/usb12/", vols, n, 0), "system_volume") == 0);
+    CHECK(strcmp(webui_image_unmount_refusal("/system_ex/app", vols, n, 0), "system_volume") == 0);
+    CHECK(strcmp(webui_image_unmount_refusal("/mnt/ext1/x", vols, n, 0), "not_image_mount") == 0);
+    CHECK(strcmp(webui_image_unmount_refusal("/data/homebrew", vols, n, 0), "not_image_mount") == 0);
+    CHECK(strcmp(webui_image_unmount_refusal("/data/homebrew/Game", NULL, 0, 0), "not_image_mount") == 0);
+}
+
 /* The Games and Processes sections' guards. */
 static void app_refusals(void) {
     CHECK(webui_app_refusal("PPSA01650", 0) == NULL);
@@ -782,6 +901,18 @@ static void proc_guards(void) {
     CHECK(strcmp(webui_proc_kill_refusal(j, n, 999), "not_running") == 0);
     CHECK(strcmp(webui_proc_kill_refusal("{\"procs\":[{\"pid\":120", strlen("{\"procs\":[{\"pid\":120"), 120), "not_running") == 0);
     CHECK(strcmp(webui_proc_kill_refusal("nope", 4, 120), "not_running") == 0);
+    /* the page says what it saw at the pid: still that process, or theirs is gone */
+    CHECK(webui_proc_kill_refusal_seen(j, n, 120, "eboot.bin", "PPSA01650") == NULL);
+    CHECK(webui_proc_kill_refusal_seen(j, n, 120, "eboot.bin", NULL) == NULL);
+    CHECK(webui_proc_kill_refusal_seen(j, n, 120, NULL, "PPSA01650") == NULL);
+    CHECK(webui_proc_kill_refusal_seen(j, n, 130, "kstuff.elf", "") == NULL);
+    CHECK(webui_proc_kill_refusal_seen(j, n, 120, NULL, NULL) == NULL); /* an older page: {pid} only */
+    CHECK(strcmp(webui_proc_kill_refusal_seen(j, n, 120, "eboot.bin", "CUSA07842"), "not_running") == 0); /* another game there now */
+    CHECK(strcmp(webui_proc_kill_refusal_seen(j, n, 130, "etaHEN.elf", ""), "not_running") == 0); /* another payload there now */
+    CHECK(strcmp(webui_proc_kill_refusal_seen(j, n, 130, "kstuff.elf", "PPSA01650"), "not_running") == 0);
+    CHECK(strcmp(webui_proc_kill_refusal_seen(j, n, 999, "eboot.bin", "PPSA01650"), "not_running") == 0);
+    CHECK(strcmp(webui_proc_kill_refusal_seen(j, n, 140, "ps5upload.elf", ""), "helper") == 0);
+    CHECK(strcmp(webui_proc_kill_refusal_seen(j, n, 88, "SceShellUI", "NPXS40087"), "system") == 0);
 
     CHECK(webui_proc_game_running(j, n, "PPSA01650", 0) == 1);
     CHECK(webui_proc_game_running(j, n, "PPSA01650", 1) == 0); /* no OTHER game */
@@ -790,6 +921,13 @@ static void proc_guards(void) {
     CHECK(webui_proc_game_running(j, n, "NPXS40087", 0) == 0); /* system apps are not games */
     CHECK(webui_proc_game_running("{\"procs\":[]}", strlen("{\"procs\":[]}"), "X", 1) == 0);
     CHECK(webui_proc_game_running("{\"x\":1}", 7, "X", 1) == -1);
+    {
+        uint64_t id = 0;
+        CHECK(webui_proc_title_app_id(j, n, "PPSA01650", &id) == 1 && id == 77);
+        CHECK(webui_proc_title_app_id(j, n, "NPXS40087", &id) == 0); /* not an app */
+        CHECK(webui_proc_title_app_id(j, n, "FAKE99261", &id) == 0);
+        CHECK(webui_proc_title_app_id("{\"x\":1}", 7, "X", &id) == -1);
+    }
 }
 
 static void array_strings(void) {
@@ -1060,6 +1198,7 @@ int main(void) {
     array_span();
     array_strings();
     unmount_refusal();
+    image_unmount_refusal();
     app_refusals();
     proc_guards();
     surrogate_pair_decodes();
@@ -1070,6 +1209,7 @@ int main(void) {
     jobs_to_json();
     job_status_to_json();
     path_job_args();
+    extract_tail();
     name_checks();
     rename_detours();
     hex_ids();
@@ -1078,6 +1218,7 @@ int main(void) {
     kv_lines();
     fan_status();
     tz_minutes();
+    tz_pick();
     focus_running();
     focus_running_fallback_games_only();
     cheats_status();

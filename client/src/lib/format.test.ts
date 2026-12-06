@@ -1,5 +1,28 @@
 import { describe, expect, it } from "vitest";
-import { formatBytes, formatDuration } from "./format";
+import { formatBytes, formatBytesDecimal, formatDuration, formatEta } from "./format";
+
+// #1014: the PS5's Storage screen counts in GB; the app in GiB.
+describe("formatBytesDecimal", () => {
+  it("counts in powers of 1000, as the PS5's Storage screen does", () => {
+    expect(formatBytesDecimal(667_200_000_000)).toBe("667 GB");
+    expect(formatBytes(667_200_000_000)).toBe("621 GiB");
+    expect(formatBytesDecimal(1_960_000_000_000)).toBe("1.96 TB");
+    expect(formatBytesDecimal(999)).toBe("999 B");
+    expect(formatBytesDecimal(-1)).toBe("—");
+  });
+});
+
+describe("formatEta", () => {
+  it("rounds so the time left does not tick every second", () => {
+    expect(formatEta(-1)).toBe("—");
+    expect(formatEta(1)).toBe("5s");
+    expect(formatEta(41)).toBe("45s");
+    expect(formatEta(58)).toBe("1m");
+    expect(formatEta(61)).toBe("1m");
+    expect(formatEta(12.6 * 60)).toBe("13m");
+    expect(formatEta(2 * 3600 + 5 * 60 + 20)).toBe("2h 5m");
+  });
+});
 
 describe("formatBytes", () => {
   it("returns dash for negative or non-finite input", () => {

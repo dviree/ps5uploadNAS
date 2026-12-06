@@ -6,6 +6,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
 const releaseCopy = vi.fn(async () => {});
 const materializeRemote = vi.fn(async (p: string) => p);
+// Play Rooms: nobody playing unless a test says so (rest mode waits for friends).
+const friendsNow = { n: 0 };
+vi.mock("../lib/rpStopConfirm", () => ({ friendsPlaying: vi.fn(async () => friendsNow.n) }));
 vi.mock("../lib/materialize", () => ({
   releaseCopy: (...a: unknown[]) => releaseCopy(...(a as [])),
   materializeRemote: (p: string) => materializeRemote(p),
@@ -38,6 +41,10 @@ vi.mock("../api/ps5", async (importOriginal) => {
     powerStandby: vi.fn(async () => ({ ok: true })),
     pkgInstallStop: vi.fn(async () => {}),
   };
+});
+vi.mock("../api/unfinished", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../api/unfinished")>();
+  return { ...actual, startTransferDirRecover: vi.fn(async () => "recover-job") };
 });
 vi.mock("../api/ava1", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../api/ava1")>();
@@ -83,6 +90,7 @@ import { runPkgInstall, pkgLibraryStore } from "./pkgLibrary";
 import {
   registerInstallExecutor,
   registerInstallJobResolver,
+  runningInstallItem,
   type InstallResult,
 } from "./consoleQueueBridge";
 import { pkgQueue } from "./consoleQueueBridge";
@@ -544,6 +552,88 @@ describe("an item from another console", () => {
   });
 });
 
+// ── Unfinished uploads (#1120) ───────────────────────────────────────────────
+
+describe("an unfinished upload resumed from another folder", () => {
+  beforeEach(() => {
+    installLocalStorageStub();
+    vi.useFakeTimers();
+    useUploadQueueStore.setState({ items: [], running: false, runningHosts: {}, loaded: true });
+  });
+
+  it("starts as a recovery of the PS5's upload, under that upload's id", async () => {
+    const { startTransferDirRecover } = await import("../api/unfinished");
+    const { startTransferDir, startTransferDirReconcile } = await import("../api/ps5");
+    vi.mocked(startTransferDirRecover).mockClear();
+    vi.mocked(startTransferDir).mockClear();
+    vi.mocked(startTransferDirReconcile).mockClear();
+    const tx = "00112233445566778899aabbccddeeff";
+    const id = useUploadQueueStore.getState().add({
+      sourceKind: "folder",
+      sourcePath: "/Volumes/Backup/Game",
+      displayName: "Game",
+      resolvedDest: "/data/homebrew/Game",
+      addr: "192.168.1.99",
+      strategy: "resume",
+      reconcileMode: "fast",
+      excludes: [],
+      mountAfterUpload: false,
+      mountReadOnly: false,
+      registerAfterUpload: false,
+      txIdHex: tx,
+      recover: true,
+    });
+    mockedJobStatus.mockResolvedValue({
+      status: "done",
+      bytes_sent: 100,
+      elapsed_ms: 10,
+    } as Awaited<ReturnType<typeof jobStatus>>);
+    const p = useUploadQueueStore.getState().start();
+    await vi.advanceTimersByTimeAsync(5000);
+    await p;
+    expect(vi.mocked(startTransferDirRecover)).toHaveBeenCalledWith(
+      "/Volumes/Backup/Game",
+      "/data/homebrew/Game",
+      "192.168.1.99",
+      tx,
+      [],
+      expect.anything(),
+    );
+    expect(vi.mocked(startTransferDir)).not.toHaveBeenCalled();
+    expect(vi.mocked(startTransferDirReconcile)).not.toHaveBeenCalled();
+    const item = useUploadQueueStore.getState().items.find((i) => i.id === id);
+    expect(item?.txIdHex).toBe(tx);
+    expect(item?.status).toBe("done");
+  });
+
+  it("a plain folder row never takes the recovery path", async () => {
+    const { startTransferDirRecover } = await import("../api/unfinished");
+    vi.mocked(startTransferDirRecover).mockClear();
+    useUploadQueueStore.getState().add({
+      sourceKind: "folder",
+      sourcePath: "/games/Game",
+      displayName: "Game",
+      resolvedDest: "/data/homebrew/Game",
+      addr: "192.168.1.99",
+      strategy: "overwrite",
+      reconcileMode: "fast",
+      excludes: [],
+      mountAfterUpload: false,
+      mountReadOnly: false,
+      registerAfterUpload: false,
+    });
+    mockedJobStatus.mockResolvedValue({
+      status: "done",
+      bytes_sent: 100,
+      elapsed_ms: 10,
+    } as Awaited<ReturnType<typeof jobStatus>>);
+    const p = useUploadQueueStore.getState().start();
+    await vi.advanceTimersByTimeAsync(5000);
+    await p;
+    expect(vi.mocked(startTransferDirRecover)).not.toHaveBeenCalled();
+  });
+});
+
 // ── Rest mode after upload (#165) ────────────────────────────────────────────
 
 describe("rest mode after upload", () => {
@@ -594,6 +684,21 @@ describe("rest mode after upload", () => {
     // Standby targets the mgmt addr of the drained host.
     expect(mockedStandby).toHaveBeenCalledTimes(1);
     expect(mockedStandby).toHaveBeenCalledWith("192.168.1.10");
+  });
+
+  it("never rests a PS5 friends are playing on", async () => {
+    useRestAfterUploadStore.setState({ enabled: true });
+    friendsNow.n = 2;
+    try {
+      addItem("192.168.1.10:9113", "A1");
+      const p = useUploadQueueStore.getState().start();
+      await vi.advanceTimersByTimeAsync(5000);
+      await p;
+      expect(itemsByStatus("done")).toHaveLength(1);
+      expect(mockedStandby).not.toHaveBeenCalled();
+    } finally {
+      friendsNow.n = 0;
+    }
   });
 
   it("each drained console by its own setting (Settings › This PS5), not the selected one", async () => {
@@ -768,6 +873,48 @@ describe("cancelItem (per-item cancel)", () => {
     finish = true;
     await vi.advanceTimersByTimeAsync(5_000);
     expect(byId("A1").status).toBe("done");
+    expect(byId("A2").status).toBe("pending");
+  });
+
+  it("cancelling a row started alone does not start the rows that were waiting", async () => {
+    addItem("192.168.1.10:9113", "A1");
+    addItem("192.168.1.10:9113", "A2");
+    mockedJobStatus.mockImplementation(async (jobId: string) => {
+      const cancelled = vi.mocked(jobCancel).mock.calls.some((c) => c[0] === jobId);
+      return { status: cancelled ? "failed" : "running" } as Awaited<ReturnType<typeof jobStatus>>;
+    });
+    vi.mocked(jobCancel).mockClear();
+
+    void useUploadQueueStore.getState().startHost("192.168.1.10", { onlyIds: [byId("A1").id] });
+    await vi.advanceTimersByTimeAsync(50);
+    expect(byId("A1").status).toBe("running");
+    useUploadQueueStore.getState().cancelItem(byId("A1").id);
+    await vi.advanceTimersByTimeAsync(5_000);
+
+    expect(mockedStartFile).toHaveBeenCalledTimes(1);
+    expect(byId("A2").status).toBe("pending");
+    expect(useUploadQueueStore.getState().runningHosts).toEqual({});
+  });
+
+  it("cancelling one row of a limited run goes on with the rest of that run only", async () => {
+    addItem("192.168.1.10:9113", "A1");
+    addItem("192.168.1.10:9113", "A2");
+    addItem("192.168.1.10:9113", "A3");
+    mockedJobStatus.mockImplementation(async (jobId: string) => {
+      const cancelled = vi.mocked(jobCancel).mock.calls.some((c) => c[0] === jobId);
+      return { status: cancelled ? "failed" : "running" } as Awaited<ReturnType<typeof jobStatus>>;
+    });
+    vi.mocked(jobCancel).mockClear();
+    mockedStartFile.mockReset().mockResolvedValueOnce("job-a1").mockResolvedValue("job-next");
+
+    void useUploadQueueStore
+      .getState()
+      .startHost("192.168.1.10", { onlyIds: [byId("A1").id, byId("A3").id] });
+    await vi.advanceTimersByTimeAsync(50);
+    useUploadQueueStore.getState().cancelItem(byId("A1").id);
+    await vi.advanceTimersByTimeAsync(5_000);
+
+    expect(byId("A3").status).toBe("running");
     expect(byId("A2").status).toBe("pending");
   });
 
@@ -1528,6 +1675,21 @@ describe("install items", () => {
     await waitFor(
       () => useUploadQueueStore.getState().items.find((i) => i.id === q.id)?.status === "done",
     );
+  });
+
+  // #992: the task an install registers names the queue item running it, so its row in Activity
+  // and the task list can stop it. Only while it runs: a later install outside the queue gets none.
+  it("names the running install's item for its task while it runs, and not after", async () => {
+    const q = useUploadQueueStore.getState().enqueueInstall({
+      host,
+      request: { via: "stream", source: "/games/named.pkg" },
+      displayName: "N",
+    });
+    await waitFor(() => calls.length === 1);
+    expect(runningInstallItem(host)).toBe(q.id);
+    gate.get("/games/named.pkg")!({ ok: true });
+    await q.done;
+    await waitFor(() => runningInstallItem(host) === undefined);
   });
 
   it("sizes an install from the caller's size, and leaves an unknown one unknown", async () => {
@@ -2412,6 +2574,36 @@ describe("an archive on a saved server", () => {
     const calls = vi.mocked(startTransferZip).mock.calls;
     expect(calls[calls.length - 1]?.[0]).toBe("/tmp/copies/g.zip");
     expect(releaseCopy).toHaveBeenCalledWith("/tmp/copies/g.zip");
+  });
+
+  it("sends only the files chosen in the archive, and a new choice is a new job (#969)", async () => {
+    const id = useUploadQueueStore.getState().add({
+      sourceKind: "archive",
+      sourcePath: "/dl/bundle.zip",
+      displayName: "bundle.zip",
+      resolvedDest: "/data/homebrew/bundle",
+      addr: "192.168.1.10:9113",
+      strategy: "overwrite",
+      reconcileMode: "fast",
+      excludes: [".DS_Store"],
+      mountAfterUpload: false,
+      mountReadOnly: true,
+      registerAfterUpload: false,
+      estimatedBytes: 900,
+    });
+    const before = useUploadQueueStore.getState().items[0].txIdHex;
+    expect(useUploadQueueStore.getState().chooseArchiveEntries(id, ["Game/base.pkg", "Extras"], 300)).toBe(true);
+    const row = useUploadQueueStore.getState().items[0];
+    expect(row).toMatchObject({ archiveOnly: ["Game/base.pkg", "Extras"], estimatedBytes: 300 });
+    expect(row.txIdHex).not.toBe(before);
+    const p = useUploadQueueStore.getState().start();
+    await vi.advanceTimersByTimeAsync(10_000);
+    await p;
+    const { startTransferZip } = await import("../api/ps5");
+    const calls = vi.mocked(startTransferZip).mock.calls;
+    expect(calls[calls.length - 1]?.[4]).toEqual([".DS_Store", "=Game/base.pkg", "=Extras"]);
+    // Only a waiting archive row takes a choice.
+    expect(useUploadQueueStore.getState().chooseArchiveEntries(id, null, 0)).toBe(false);
   });
 });
 

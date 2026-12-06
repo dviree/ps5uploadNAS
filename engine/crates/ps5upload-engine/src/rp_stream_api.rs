@@ -1,7 +1,7 @@
 //! Remote Play over a WebSocket.
 //!
 //! `GET /api/ps5/rp/ws` upgrades to a WebSocket that views the stream with a
-//! paired console (see `ps5upload_core::rp_stream`, ported from chiaki-ng,
+//! paired console (see `ps5upload_core::rp_stream`,
 //! AGPL-3.0):
 //!
 //! * client → engine, text JSON: first `{"host", "regist_key", "rp_key",
@@ -11,7 +11,11 @@
 //!   "lx", "ly", "rx", "ry"}}` whenever the pad changes, `{"keyframe": true}`,
 //!   `{"ping": t}` (answered at once with `{"pong": t, "engine_us": e}`, for the page to time
 //!   the round trip and, with `e` the engine's clock when the ping came, to line its clock up
-//!   with the engine's), or `{"stop": true}`.
+//!   with the engine's), or `{"stop": true}`. With friends playing through Play Together a stop
+//!   is answered `{"stage": "confirm_friends", "friends": [names], "message"}` and nothing stops;
+//!   `{"stop": true, "confirm_friends": true}` stops anyway (together_guard.rs). Friends playing
+//!   also keep a session with no page attached, picture on or off, for up to 4 hours
+//!   (`HOST_AWAY_MAX`) since the host's last page left.
 //!   Microphone (experimental), only for a session started with `"mic": true`:
 //!   `{"mic": true|false}` turns the console's mic
 //!   on or off, and binary `[5][one Opus packet]` is one mic frame (48 kHz
@@ -34,7 +38,8 @@
 //!   sent instead of 1 only to a page that started with `"timing": true` (older pages, the
 //!   watch page and rp-player never ask, and keep getting 1).
 //!   Text JSON = status (`{"stage": …}`), rumble (`{"rumble": [strong, weak]}`), light bar
-//!   (`{"light": [r, g, b]}`) and, for a session started with `"dualsense": true`, adaptive
+//!   (`{"light": [r, g, b]}`), the pad's player number when it changes (`{"pad_player": n}`,
+//!   from 0) and, for a session started with `"dualsense": true`, adaptive
 //!   triggers (`{"triggers": {"left": [mode, 10 bytes…], "right": […]}}`) and the console's
 //!   effect strengths (`{"ds_intensity": [haptics, triggers]}`, 0 off 1 strong 2 medium 3 weak).
 //!   For a session started with `"keyboard": true`, the console's keyboard
@@ -91,8 +96,8 @@ use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
 use axum::response::{Html, IntoResponse, Response};
 use axum::Json;
 use ps5upload_core::rp_stream::{
-    run_stream, valid_passcode, Codec, ControllerState, KeyboardEvent, KeyboardInput, MicInput,
-    Passcode, Progress, StreamConfig, StreamSink, CTRL_CLOSED_BEFORE_SESSION_ID,
+    run_stream, valid_passcode, Codec, ControllerState, KeyboardEvent, KeyboardInput, LiveStats,
+    MicInput, Passcode, Progress, StreamConfig, StreamSink, CTRL_CLOSED_BEFORE_SESSION_ID,
     CTRL_NO_SESSION_ID, PASSCODE_CANCELLED, PASSCODE_CONSOLE_GAVE_UP, PASSCODE_TIMEOUT,
     PASSCODE_TOO_MANY, PASSCODE_WAIT,
 };
@@ -107,6 +112,9 @@ const VIDEO_QUEUE_LOW_LATENCY: usize = 2;
 /// Audio frames (100/s), status, rumble and light bar.
 const CTL_QUEUE: usize = 512;
 const DEFAULT_KEEP_ALIVE: Duration = Duration::from_secs(60);
+/// The longest a session is kept for friends playing through Play Together with no page of the
+/// host's attached; after it the session ends as any page-less one does.
+pub(crate) const HOST_AWAY_MAX: Duration = Duration::from_secs(4 * 60 * 60);
 const MAX_KEEP_ALIVE: Duration = Duration::from_secs(600);
 /// A start while the console's last session is finishing: asked to look again this soon.
 const STOPPING_RETRY_S: u64 = 2;
@@ -184,6 +192,11 @@ struct StartReq {
     /// (a page that does not know, a reload): what the session has now.
     #[serde(default)]
     picture: Option<bool>,
+    /// The PSN account id (base64) of the PS5 user this pairing is for, when the page knows it:
+    /// compared with the user in front on the PS5 (rp_user_watch.rs, #1041). Absent (an older page,
+    /// a restart): the engine's own list of paired users is asked.
+    #[serde(default)]
+    account_id: Option<String>,
 }
 
 impl StartReq {
@@ -202,6 +215,10 @@ struct ClientMsg {
     pad: Option<ControllerState>,
     #[serde(default)]
     stop: bool,
+    /// With `stop`: stop even though friends are playing through Play Together. Without it the
+    /// page is told `{"stage": "confirm_friends", "friends", "message"}` and nothing stops.
+    #[serde(default, deserialize_with = "crate::together_guard::de_confirm")]
+    confirm_friends: bool,
     #[serde(default)]
     keyframe: bool,
     #[serde(default)]
@@ -256,7 +273,7 @@ fn pong(m: &ClientMsg) -> Option<Message> {
 }
 
 /// The engine's clock for latency stamps: µs since the first time it was read, monotonic.
-fn engine_us() -> u64 {
+pub(crate) fn engine_us() -> u64 {
     static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
     START.get_or_init(Instant::now).elapsed().as_micros() as u64
 }
@@ -287,6 +304,8 @@ struct Live {
     /// This session's id (NEXT_SESSION), shown by `GET /api/ps5/rp/session`.
     session: u64,
     hevc: bool,
+    /// HEVC Main10 in HDR (set as the session starts).
+    hdr: AtomicBool,
     /// The bitrate the console was asked for (kbit/s; it cannot change mid-session): an internet
     /// guest's video track compares its bandwidth estimate with it (join_net).
     bitrate_kbps: std::sync::atomic::AtomicU32,
@@ -299,6 +318,10 @@ struct Live {
     /// The Play Together guest (their id, 0: none) who has the stream's controller: see
     /// [`guest_seat`]. Only their input lands on it, so a kicked guest's late input is dropped.
     guest_seat: AtomicU64,
+    /// The guest (their id, 0: none) the host passed the stream's controller to while still
+    /// watching here ([`pass_seat`], #1076). While that guest has it, the picture on here does
+    /// not take it back: only the host's "Take back", a phone that plays, or a new session does.
+    passed_to: AtomicU64,
     stop: AtomicBool,
     viewer: Mutex<Option<Viewer>>,
     /// Since when no page has been attached.
@@ -316,7 +339,16 @@ struct Live {
     page_off: AtomicBool,
     /// When a keyframe was last asked for on behalf of a watcher or player.
     guest_key_asked: Mutex<Option<Instant>>,
+    /// When a keyframe was last asked for the Play Room viewers who waited too long for one
+    /// ([`VIEWER_KEY_GAP`]), and how many such asks this session made.
+    viewer_key_asked: Mutex<Option<Instant>>,
+    viewer_key_asks: AtomicU64,
+    /// Pictures skipped because the page fell behind (`page_skips`): the one that found its
+    /// queue full and each one after it until the next keyframe.
     dropped: AtomicU64,
+    /// The page fell behind and its pictures are being skipped to the next keyframe (not a page
+    /// that just attached and waits for its first one).
+    behind: AtomicBool,
     next_viewer: AtomicU64,
     /// The session was set up for the mic; if not, the mic is ignored.
     mic_enabled: AtomicBool,
@@ -342,6 +374,96 @@ struct Live {
     /// The regist key (hex) the session was started with: which paired PS5 user it signed in
     /// (consoles_api's `rp_users`). Never shown or logged; `user_name` names it.
     regist_hex: std::sync::OnceLock<String>,
+    /// What the console sent for the controller's effects, and what of it the page never got.
+    pad_fx: PadFeedback,
+}
+
+/// The controller effects the console sent this session (rumble, light bar, adaptive triggers,
+/// its effect strength settings, haptics) and the ones that did not go to the page (its picture
+/// off here, or its queue full), for a bug report (#1009, #1013). Beside the page's own counts it
+/// says where effects stopped: the console sending none, the engine not passing them on, or the
+/// console's own settings (`haptics_setting` / `triggers_setting` "off": the pad is asked to do
+/// nothing with what comes).
+#[derive(Default)]
+struct PadFeedback {
+    rumble: AtomicU64,
+    light: AtomicU64,
+    /// The last light-bar colour, 0xRRGGBB, with bit 24 set once one came.
+    light_rgb: std::sync::atomic::AtomicU32,
+    triggers: AtomicU64,
+    /// Trigger effects with either trigger not free (`trigger_off`).
+    triggers_engaged: AtomicU64,
+    /// Pad infos with new effect strengths, and the last (haptics << 8 | triggers), bit 16 set
+    /// once one came.
+    intensity: AtomicU64,
+    intensity_last: std::sync::atomic::AtomicU32,
+    haptics: AtomicU64,
+    /// Effects not sent to the page: its picture is off here, no page attached, or its queue
+    /// was full.
+    not_sent_picture_off: AtomicU64,
+    not_sent_no_page: AtomicU64,
+    not_sent_queue_full: AtomicU64,
+}
+
+/// A trigger effect mode that leaves the trigger free (0x05 off, 0x00 no effect).
+fn trigger_off(mode: u8) -> bool {
+    matches!(mode, 0x00 | 0x05)
+}
+
+/// The console's effect strength setting by name, as its pad info gives it.
+fn effect_setting(v: u32) -> &'static str {
+    match v {
+        0 => "off",
+        1 => "strong",
+        2 => "medium",
+        3 => "weak",
+        _ => "unknown",
+    }
+}
+
+impl PadFeedback {
+    fn add(c: &AtomicU64) {
+        c.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// An effect for the page, counted when it does not go: the picture is off here, no page is
+    /// attached, or the page's queue was full.
+    fn to_page(&self, live: &Live, m: Message) {
+        if live.picture_off() {
+            Self::add(&self.not_sent_picture_off);
+        } else {
+            match live.ctl() {
+                None => Self::add(&self.not_sent_no_page),
+                Some(tx) => {
+                    if tx.try_send(m).is_err() {
+                        Self::add(&self.not_sent_queue_full);
+                    }
+                }
+            }
+        }
+    }
+
+    fn json(&self) -> serde_json::Value {
+        let get = |c: &AtomicU64| c.load(Ordering::Relaxed);
+        let rgb = self.light_rgb.load(Ordering::Relaxed);
+        let i = self.intensity_last.load(Ordering::Relaxed);
+        let set = i & 0x1_0000 != 0;
+        serde_json::json!({
+            "rumble": get(&self.rumble),
+            "light": get(&self.light),
+            "light_last": (rgb & 0x100_0000 != 0)
+                .then_some([(rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8]),
+            "triggers": get(&self.triggers),
+            "triggers_engaged": get(&self.triggers_engaged),
+            "intensity": get(&self.intensity),
+            "haptics_setting": set.then_some(effect_setting((i >> 8) & 0xff)),
+            "triggers_setting": set.then_some(effect_setting(i & 0xff)),
+            "haptics": get(&self.haptics),
+            "not_sent_picture_off": get(&self.not_sent_picture_off),
+            "not_sent_no_page": get(&self.not_sent_no_page),
+            "not_sent_queue_full": get(&self.not_sent_queue_full),
+        })
+    }
 }
 
 /// A watcher's queue. `need_key`: it cannot use a frame until the next keyframe (it just
@@ -365,6 +487,36 @@ struct Spectator {
     /// Its keyframe gap once it keeps falling behind ([`LAGGING_KEY_GAP`], an internet guest's
     /// [`INTERNET_LAGGING_KEY_GAP`]).
     lagging_gap: Duration,
+    /// Takes timed video (kind 7 instead of 1): a player whose app asked for it (join.rs).
+    timing: bool,
+    /// A Play Room guest's role (join.rs), shared with its place in the room: while it only
+    /// watches it never asks the console for a keyframe ([`Live::viewer_wait`]) and may be paused.
+    watch: Option<Arc<WatchOnly>>,
+    /// A viewer waits for a keyframe since then.
+    wait_since: Option<Instant>,
+    /// A Play Room guest's picture queue is skipped ahead at this many pictures waiting while
+    /// they play, and at [`VIEWER_QUEUE`] while they only watch: the one channel holds the
+    /// deeper of the two, so a move between a seat and watching changes the depth with the role.
+    /// None: the channel's own size.
+    depth: Option<usize>,
+}
+
+/// A Play Room guest's role as the stream needs it (join.rs flips it without a reconnect).
+#[derive(Debug, Default)]
+pub(crate) struct WatchOnly {
+    /// A viewer: watches and hears, no seat. Never the reason for a keyframe on its own.
+    pub on: AtomicBool,
+    /// A viewer whose pictures and sound are held back (players come first, or the host said so).
+    pub paused: AtomicBool,
+}
+
+impl WatchOnly {
+    pub(crate) fn viewer(&self) -> bool {
+        self.on.load(Ordering::Relaxed)
+    }
+    pub(crate) fn is_paused(&self) -> bool {
+        self.viewer() && self.paused.load(Ordering::Relaxed)
+    }
 }
 
 impl Spectator {
@@ -380,7 +532,27 @@ impl Spectator {
             lag_skips: 0,
             last_skip: None,
             lagging_gap: LAGGING_KEY_GAP,
+            timing: false,
+            watch: None,
+            wait_since: None,
+            depth: None,
         }
+    }
+
+    /// The picture queue `q` holds as many as this guest's role lets wait.
+    fn over_depth(&self, q: &mpsc::Sender<Message>) -> bool {
+        self.depth.is_some_and(|d| {
+            let d = if self.viewer() { VIEWER_QUEUE } else { d };
+            q.max_capacity() - q.capacity() >= d
+        })
+    }
+
+    fn viewer(&self) -> bool {
+        self.watch.as_ref().is_some_and(|w| w.viewer())
+    }
+
+    fn paused(&self) -> bool {
+        self.watch.as_ref().is_some_and(|w| w.is_paused())
     }
 
     /// A picture did not fit its queue.
@@ -420,6 +592,21 @@ pub(crate) const LAGGING_KEY_GAP: Duration = Duration::from_secs(5);
 /// (measured: 30 ms, 0.5% loss, 2.6 fps). The every-guest gap still holds.
 pub(crate) const INTERNET_LAGGING_KEY_GAP: Duration = GUEST_KEY_GAP;
 pub(crate) const LAG_FORGIVEN: Duration = Duration::from_secs(10);
+/// Pictures queued for a Play Room viewer before it skips to the next keyframe. Deeper than a
+/// player's (join.rs `PLAYER_QUEUE`, 6): a viewer's skip waits for a keyframe nobody asks for on
+/// its behalf, so a short burst should fit (half a second at 60 fps); a viewer may be that far
+/// behind, a player may not.
+pub(crate) const VIEWER_QUEUE: usize = 30;
+/// A viewer never asks the console for a keyframe (each one costs everyone's picture some
+/// quality for a moment): it starts, or starts again after falling behind, at the next keyframe
+/// that comes anyway (a player's or the host page's ask, instant replay's). Only when none came
+/// for this long is one asked for, for every waiting viewer together. Three seconds: the asks of
+/// players and the host's page are answered within a second, so one that is on its way is never
+/// doubled, and a viewer looks at a waiting picture for about as long as a page takes to load.
+pub(crate) const VIEWER_KEY_WAIT: Duration = Duration::from_secs(3);
+/// …and all viewers together cause at most one keyframe in this long, however many wait, come,
+/// go or fall behind.
+pub(crate) const VIEWER_KEY_GAP: Duration = Duration::from_secs(10);
 
 /// How often a page's or phone's socket hears a WebSocket ping. The browser answers it itself,
 /// without the page's timers, which a hidden tab has hardly any of.
@@ -551,22 +738,38 @@ pub(crate) fn diag_summary() -> serde_json::Value {
             .lock()
             .map(|g| g.iter().filter(|s| s.video.is_some()).count())
             .unwrap_or(0);
+        // Play Room viewers among them (they have a player's queues), and those paused.
+        let (viewers, viewers_paused) = l
+            .spectators
+            .lock()
+            .map(|g| {
+                (
+                    g.iter().filter(|s| s.viewer()).count(),
+                    g.iter().filter(|s| s.paused()).count(),
+                )
+            })
+            .unwrap_or((0, 0));
         serde_json::json!({
             "session": l.session,
             "hevc": l.hevc,
             "playing": l.playing.load(Ordering::Relaxed),
             "page_attached": l.viewer.lock().map(|g| g.is_some()).unwrap_or(false),
             "picture": !l.picture_off(),
+            "seat_passed": l.seat_passed(),
             "alone_s": l.alone_since.lock().ok().and_then(|g| g.map(|t| t.elapsed().as_secs())),
             "keep_alive_s": l.keep_alive.as_secs(),
             "watchers": spectators - players,
-            "players": players,
+            "players": players - viewers,
+            "viewers": viewers,
+            "viewers_paused": viewers_paused,
+            "viewer_key_asks": l.viewer_key_asks.load(Ordering::Relaxed),
             "ws_dropped": l.dropped.load(Ordering::Relaxed),
             "mic_enabled": l.mic_enabled.load(Ordering::Relaxed),
             "mic_on": l.mic_on.load(Ordering::Relaxed),
             "replay_on": l.replay.lock().map(|g| g.is_some()).unwrap_or(false),
             "live_feed_readers": l.feed.readers(),
             "passcode_waiting": l.passcode_ask.lock().map(|g| g.is_some()).unwrap_or(false),
+            "pad_feedback": l.pad_fx.json(),
         })
     });
     serde_json::json!({
@@ -612,6 +815,15 @@ fn live() -> Option<Arc<Live>> {
     LIVE.lock().ok().and_then(|g| g.clone())
 }
 
+/// How long the host has had no page attached to `console`'s session (a phone asleep, the desktop
+/// closed). None: a page is attached, or no session runs for that console. Play Rooms answers an
+/// ask with `host_away` from this.
+pub(crate) fn host_away(console: &str) -> Option<Duration> {
+    live()
+        .filter(|l| same_console(&l.host, console) && !l.stop.load(Ordering::Relaxed))
+        .and_then(|l| l.away_for())
+}
+
 /// A phone's controller changed (pad_link.rs); dropped when no session runs.
 pub(crate) fn push_pad(source: u64, state: Option<ControllerState>) {
     if let Some(l) = live() {
@@ -630,6 +842,108 @@ pub(crate) fn stream_seat_free(host: &str) -> bool {
     live_on(host).is_some_and(|l| l.seat_free())
 }
 
+/// "It's me" (Play Rooms): the stream's controller is free for the host playing from another
+/// device of theirs: free for a guest, or no host page attached at all (nobody drives it), with
+/// no guest and no phone on it.
+pub(crate) fn stream_seat_free_for_owner(host: &str) -> bool {
+    live_on(host).is_some_and(|l| {
+        l.seat_free()
+            || (l.away_for().is_some()
+                && !l.seat_held()
+                && l.sources.is_empty()
+                && !crate::pad_link::phones_playing())
+    })
+}
+
+/// "It's me" keeps the stream's controller: the host's picture is off, or no host page is attached
+/// at all, and no linked phone plays.
+pub(crate) fn stream_seat_kept_for_owner(host: &str) -> bool {
+    live_on(host).is_some_and(|l| {
+        let phones = crate::pad_link::phones_playing();
+        l.seat_kept_given(phones) || (l.away_for().is_some() && !phones)
+    })
+}
+
+/// The engine's round trip to the console of `host`'s running session (Takion), ms, at least 1:
+/// Play Rooms' "host's PS5 link". None until measured, or with no session.
+pub(crate) fn console_rtt_ms(host: &str) -> Option<u32> {
+    let l = live().filter(|l| same_console(&l.host, host))?;
+    let ms = l.stats.lock().ok()?.as_ref()?["console_rtt_ms"].as_f64()?;
+    Some((ms.round() as u32).max(1))
+}
+
+/// The paired PS5 user `host`'s running session signed in, by name (None: no session, or a user
+/// the engine has no name for).
+pub(crate) fn session_user(host: &str) -> Option<String> {
+    live().filter(|l| same_console(&l.host, host))?.user_name()
+}
+
+/// What the last session started on each console asked for: Play Rooms starts it again, with no
+/// page attached, after a friend took the host's user ([`restart_for_friends`]). Never the keys
+/// (the regist key names the paired user; the keys stay in consoles_api's store).
+#[derive(Clone, Debug)]
+struct LastStart {
+    width: Option<u32>,
+    height: Option<u32>,
+    fps: Option<u32>,
+    bitrate_kbps: Option<u32>,
+    codec: Option<String>,
+    regist_hex: String,
+}
+
+static LAST_START: Mutex<Option<std::collections::HashMap<String, LastStart>>> = Mutex::new(None);
+
+/// The consoles a restart was asked for (the tests' record: nothing is started in a test).
+#[cfg(test)]
+pub(crate) static TEST_RESTARTS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// Starts the host's stream on `console` again with no page attached, as the last session there
+/// was (its size, rate, codec and paired user, the keys from the engine's store): a friend's pad
+/// took the host's user and the PS5 ended the stream, and nobody's page started it again. The
+/// session is held while friends play (`held_without_page`), and a host page that comes back
+/// attaches to it. Err: `running` (a session runs), `no_start` (none started here before),
+/// `no_keys` (that user's keys are gone).
+pub(crate) fn restart_for_friends(console: &str) -> Result<u64, &'static str> {
+    let host = crate::vinput_api::host_key(console);
+    if cfg!(test) {
+        #[cfg(test)]
+        TEST_RESTARTS.lock().unwrap().push(host.clone());
+        return Err("test");
+    }
+    let last = LAST_START
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref()?.get(&host).cloned())
+        .ok_or("no_start")?;
+    let (r, k) =
+        crate::consoles_api::rp_keys_by_regist(&host, &last.regist_hex).ok_or("no_keys")?;
+    let creds =
+        ps5upload_core::rp_session::SessionCreds::from_hex(&r, &k).map_err(|_| "no_keys")?;
+    let req: StartReq = serde_json::from_value(serde_json::json!({
+        "host": host,
+        "regist_key": "",
+        "rp_key": "",
+        "width": last.width,
+        "height": last.height,
+        "fps": last.fps,
+        "bitrate_kbps": last.bitrate_kbps,
+        "codec": last.codec,
+        // The paired user's account, for the PS5 user watch (#1041).
+        "account_id": crate::consoles_api::account_by_regist(&host, &last.regist_hex),
+    }))
+    .map_err(|_| "bad_start")?;
+    let mut g = LIVE.lock().map_err(|_| "lock")?;
+    if g.is_some() {
+        return Err("running");
+    }
+    let l = begin(&req, creds);
+    if let Ok(mut a) = l.alone_since.lock() {
+        *a = Some(Instant::now());
+    }
+    *g = Some(l.clone());
+    Ok(l.session)
+}
+
 /// A guest on the stream's controller may keep it: the session runs for `host`, its picture is
 /// still off here and no linked phone plays (else the host's side needs it back, #720).
 pub(crate) fn stream_seat_kept(host: &str) -> bool {
@@ -643,6 +957,19 @@ pub(crate) fn guest_seat(host: &str, guest: Option<u64>) {
     if let Some(l) = live_on(host) {
         l.set_guest_seat(guest);
     }
+}
+
+/// The host passes the stream's controller to guest `guest` and keeps watching (#1076): the page's
+/// controller stops driving it (what it held is let go) and the picture staying on here does not
+/// take it back. False with no session running for `host` or another guest on it already.
+pub(crate) fn pass_seat(host: &str, guest: u64) -> bool {
+    live_on(host).is_some_and(|l| l.pass_seat(guest))
+}
+
+/// The host's side may pass the stream's controller now: a session runs for `host` and no guest
+/// has it.
+pub(crate) fn seat_passable(host: &str) -> bool {
+    live_on(host).is_some_and(|l| !l.seat_held())
 }
 
 /// Guest `guest`'s state on the stream's controller (None: let go). Dropped unless they are the
@@ -682,25 +1009,37 @@ pub(crate) fn add_spectator(id: u64) -> Option<mpsc::Receiver<Message>> {
 /// never far behind: a full queue skips to the next keyframe (counted in `skipped`) instead of
 /// adding delay. None when no session runs for `host`. `internet`: over a WebRTC data channel
 /// (keyframes come sooner after it keeps falling behind, [`INTERNET_LAGGING_KEY_GAP`]).
+/// `video_queue` is a player's depth; while `watch` says viewer the same queue takes
+/// [`VIEWER_QUEUE`] ([`Spectator::over_depth`]).
+/// `timing`: its pictures come as kind 7 (with the engine's time), as a page that asked for it.
+/// `watch`: the guest's role. A viewer (`watch.on`) goes through the very same queue, so one that
+/// stalls only fills its own and is skipped ahead, but it causes no keyframe by joining or by
+/// falling behind ([`VIEWER_KEY_WAIT`]) and gets nothing while paused.
 pub(crate) fn add_player(
     id: u64,
     host: &str,
     video_queue: usize,
     skipped: Arc<AtomicU64>,
     internet: bool,
+    timing: bool,
+    watch: Arc<WatchOnly>,
 ) -> Option<PlayerFeed> {
     let l = live()
         .filter(|l| crate::vinput_api::host_key(&l.host) == crate::vinput_api::host_key(host))?;
     let (tx, other) = mpsc::channel(SPECTATOR_QUEUE);
-    let (vtx, video) = mpsc::channel(video_queue.max(2));
+    let depth = video_queue.max(2);
+    let (vtx, video) = mpsc::channel(depth.max(VIEWER_QUEUE));
     let sp = Spectator {
         video: Some(vtx.clone()),
+        depth: Some(depth),
         skipped: Some(skipped),
         lagging_gap: if internet {
             INTERNET_LAGGING_KEY_GAP
         } else {
             LAGGING_KEY_GAP
         },
+        timing,
+        watch: Some(watch),
         ..Spectator::watcher(id, tx)
     };
     l.add_spectator(sp, Some(&vtx));
@@ -718,6 +1057,22 @@ pub(crate) fn live_session(host: &str) -> Option<u64> {
     live()
         .filter(|l| crate::vinput_api::host_key(&l.host) == key && !l.stop.load(Ordering::Relaxed))
         .map(|l| l.session)
+}
+
+/// The session running for `host`: its codec ("h264", "h265" or "h265_hdr") and the bitrate it
+/// was asked for (kbit/s), or None.
+pub(crate) fn live_video(host: &str) -> Option<(&'static str, u32)> {
+    let key = crate::vinput_api::host_key(host);
+    live()
+        .filter(|l| crate::vinput_api::host_key(&l.host) == key && !l.stop.load(Ordering::Relaxed))
+        .map(|l| {
+            let codec = match (l.hevc, l.hdr.load(Ordering::Relaxed)) {
+                (true, true) => "h265_hdr",
+                (true, false) => "h265",
+                _ => "h264",
+            };
+            (codec, l.bitrate_kbps.load(Ordering::Relaxed))
+        })
 }
 
 /// A Play Together player's picture is waiting for a keyframe (it skipped frames it could not
@@ -847,10 +1202,14 @@ impl Live {
         if let Some(h) = ah {
             let _ = sp.tx.try_send(bin(3, &h));
         }
+        // A viewer starts at the next keyframe that comes anyway (`viewer_wait`).
+        let viewer = sp.viewer();
         if let Ok(mut g) = self.spectators.lock() {
             g.push(sp);
         }
-        self.want_key.store(true, Ordering::Relaxed);
+        if !viewer {
+            self.want_key.store(true, Ordering::Relaxed);
+        }
     }
 
     /// Every watcher gets `kind`'s message; a video access unit only from a keyframe on, and a
@@ -871,13 +1230,42 @@ impl Live {
     }
 
     fn to_spectators_tagged_at(&self, kind: u8, msg: &Bytes, key: bool, now: Instant) {
+        self.to_spectators_timed_at(kind, msg, key, now, None);
+    }
+
+    /// `to_spectators_tagged` for a video access unit the engine had whole at `t_us`: a player
+    /// that takes timed video gets it as kind 7 with that time.
+    fn to_spectators_timed(&self, msg: &Bytes, key: bool, t_us: u64) {
+        self.to_spectators_timed_at(1, msg, key, Instant::now(), Some(t_us));
+    }
+
+    fn to_spectators_timed_at(
+        &self,
+        kind: u8,
+        msg: &Bytes,
+        key: bool,
+        now: Instant,
+        t_us: Option<u64>,
+    ) {
         let Ok(mut g) = self.spectators.lock() else {
             return;
         };
         if g.is_empty() {
             return;
         }
+        // Built once, for the players that take timed video.
+        let mut timed: Option<Message> = None;
         for sp in g.iter_mut() {
+            if sp.paused() {
+                // A paused viewer gets nothing (no picture, no sound): it starts again at a
+                // keyframe once resumed, with the codec header a pause may have passed over.
+                sp.need_key = true;
+                sp.wait_since = None;
+                if kind == 0 {
+                    sp.need_header = true;
+                }
+                continue;
+            }
             if kind > 1 {
                 // Sound and the rest: a full queue just misses it.
                 let _ = sp.tx.try_send(Message::Binary(msg.clone()));
@@ -910,8 +1298,17 @@ impl Live {
                 }
             }
             sp.need_key = false;
-            if let Err(mpsc::error::TrySendError::Full(_)) =
-                q.try_send(Message::Binary(msg.clone()))
+            sp.wait_since = None;
+            let m = if kind == 1 && sp.timing {
+                timed
+                    .get_or_insert_with(|| {
+                        bin_timed(t_us.unwrap_or_else(engine_us), msg.get(1..).unwrap_or(&[]))
+                    })
+                    .clone()
+            } else {
+                Message::Binary(msg.clone())
+            };
+            if sp.over_depth(&q) || matches!(q.try_send(m), Err(mpsc::error::TrySendError::Full(_)))
             {
                 sp.need_key = true;
                 sp.skipped_at(now);
@@ -927,6 +1324,10 @@ impl Live {
     /// watcher and player together get at most one per [`GUEST_KEY_GAP`], and one who keeps
     /// falling behind only one per [`LAGGING_KEY_GAP`]; it still gets any keyframe that comes.
     fn lag_ask(&self, sp: &mut Spectator, now: Instant) {
+        if sp.viewer() {
+            self.viewer_wait(sp, now);
+            return;
+        }
         let own_gap = if sp.lag_skips >= LAG_SKIPS {
             sp.lagging_gap
         } else {
@@ -948,6 +1349,37 @@ impl Live {
         }
     }
 
+    /// A viewer waits for a keyframe: nothing is asked for it. Once it has waited
+    /// [`VIEWER_KEY_WAIT`] with none coming, one is asked for all waiting viewers together, at
+    /// most one per [`VIEWER_KEY_GAP`] for every viewer there is, and never while one a player
+    /// asked for is on its way ([`GUEST_KEY_GAP`]). The ask counts as the guests' last too, so a
+    /// player's ask right after it is not doubled (the keyframe coming serves that player).
+    fn viewer_wait(&self, sp: &mut Spectator, now: Instant) {
+        let since = *sp.wait_since.get_or_insert(now);
+        if now.saturating_duration_since(since) < VIEWER_KEY_WAIT {
+            return;
+        }
+        let ago = |t: Option<Instant>, gap: Duration| {
+            t.is_none_or(|t| now.saturating_duration_since(t) >= gap)
+        };
+        let Ok(mut viewers) = self.viewer_key_asked.lock() else {
+            return;
+        };
+        if !ago(*viewers, VIEWER_KEY_GAP) {
+            return;
+        }
+        let Ok(mut guests) = self.guest_key_asked.lock() else {
+            return;
+        };
+        if !ago(*guests, GUEST_KEY_GAP) {
+            return;
+        }
+        *viewers = Some(now);
+        *guests = Some(now);
+        self.viewer_key_asks.fetch_add(1, Ordering::Relaxed);
+        self.want_key.store(true, Ordering::Relaxed);
+    }
+
     /// The attached page asks for a keyframe. Its frames keep coming meanwhile: a page that
     /// cannot use them skips them itself, and the media player (MSE) asks only to have a
     /// keyframe to cut its buffer at, while its picture plays on. Holding frames back until the
@@ -962,7 +1394,8 @@ impl Live {
     /// Watcher or player `id` itself asks for a keyframe.
     fn guest_key_ask(&self, id: u64, now: Instant) {
         if let Ok(mut g) = self.spectators.lock() {
-            if let Some(sp) = g.iter_mut().find(|s| s.id == id) {
+            // A viewer's own ask is not one: it waits as `viewer_wait` says.
+            if let Some(sp) = g.iter_mut().find(|s| s.id == id && !s.viewer()) {
                 self.lag_ask(sp, now);
             }
         }
@@ -1002,11 +1435,13 @@ impl Live {
             host,
             session: NEXT_SESSION.fetch_add(1, Ordering::Relaxed),
             hevc,
+            hdr: AtomicBool::new(false),
             bitrate_kbps: std::sync::atomic::AtomicU32::new(StreamConfig::default().bitrate_kbps),
             keep_alive,
             pad: Default::default(),
             sources: Default::default(),
             guest_seat: AtomicU64::new(0),
+            passed_to: AtomicU64::new(0),
             stop: AtomicBool::new(false),
             viewer: Mutex::new(None),
             alone_since: Mutex::new(None),
@@ -1018,7 +1453,10 @@ impl Live {
             want_key: AtomicBool::new(false),
             page_off: AtomicBool::new(false),
             guest_key_asked: Mutex::new(None),
+            viewer_key_asked: Mutex::new(None),
+            viewer_key_asks: AtomicU64::new(0),
             dropped: AtomicU64::new(0),
+            behind: AtomicBool::new(false),
             next_viewer: AtomicU64::new(1),
             mic_enabled: AtomicBool::new(false),
             mic: Default::default(),
@@ -1032,6 +1470,7 @@ impl Live {
             auto: Default::default(),
             feed: Arc::new(live_feed::LiveFeed::new(hevc)),
             regist_hex: std::sync::OnceLock::new(),
+            pad_fx: PadFeedback::default(),
         }
     }
 
@@ -1183,7 +1622,7 @@ impl Live {
             }
             // The host's controller plays again at once: a friend on it moves to a pad of
             // their own (join.rs), never sharing Player 1 with the host (#720).
-            if self.seat_held() {
+            if self.seat_held() && !self.seat_passed() {
                 self.set_guest_seat(None);
                 crate::join::seat_needed(&self.host, "the picture is back on");
             }
@@ -1194,6 +1633,7 @@ impl Live {
                 self.send_ctl(bin(3, &h));
             }
             self.need_key.store(true, Ordering::Relaxed);
+            self.behind.store(false, Ordering::Relaxed);
             self.want_key.store(true, Ordering::Relaxed);
         } else if was_on {
             self.push_pad(PAGE_SOURCE, None);
@@ -1225,7 +1665,36 @@ impl Live {
     /// The guest on the stream's controller may keep it: the picture is still off here and no
     /// linked phone plays.
     fn seat_kept_given(&self, phones_playing: bool) -> bool {
-        self.picture_off() && !phones_playing
+        (self.picture_off() || self.seat_passed()) && !phones_playing
+    }
+
+    /// The guest on the stream's controller has it because the host passed it to them while
+    /// watching ([`pass_seat`]).
+    fn seat_passed(&self) -> bool {
+        let to = self.passed_to.load(Ordering::Relaxed);
+        to != 0 && self.guest_seat.load(Ordering::Relaxed) == to
+    }
+
+    /// The host passes the stream's controller to `guest` (see [`pass_seat`]). False: no guest
+    /// id, or another guest has it.
+    fn pass_seat(&self, guest: u64) -> bool {
+        if guest == 0 {
+            return false;
+        }
+        let had = self.guest_seat.load(Ordering::Relaxed);
+        if had != 0 && had != guest {
+            return false;
+        }
+        // Passed first: the seat is never held a moment without it (the picture is on here).
+        self.passed_to.store(guest, Ordering::Relaxed);
+        self.set_guest_seat(Some(guest));
+        crate::log_at!(
+            Info,
+            "rp",
+            "rp_stream: {}: the host passed the stream's controller to a guest and watches",
+            self.host
+        );
+        true
     }
 
     /// A guest has the stream's controller.
@@ -1244,6 +1713,10 @@ impl Live {
     /// Guest `guest` has the stream's controller (None: no guest has it).
     fn set_guest_seat(&self, guest: Option<u64>) {
         let id = guest.unwrap_or(0);
+        if id == 0 {
+            // Taken back (or left): a pass ends with it.
+            self.passed_to.store(0, Ordering::Relaxed);
+        }
         let had = self.guest_seat.swap(id, Ordering::Relaxed);
         let on = id != 0;
         if had != 0 && had != id && on {
@@ -1275,13 +1748,28 @@ impl Live {
     }
 
     /// With no page attached, the session still has a reason to run: the picture is off here on
-    /// purpose, and Go live or Play Together needs the stream.
+    /// purpose, and Go live or Play Together needs the stream; or friends are playing through
+    /// Play Together, picture on or off, for up to [`HOST_AWAY_MAX`] since the host's last page
+    /// left (a phone asleep, the desktop closed: their game goes on).
     fn held_without_page(&self) -> bool {
-        self.picture_off() && self.stream_needed()
+        let friends_in = crate::join::needs_session(&self.host)
+            && !crate::join::friends_playing(&self.host).is_empty();
+        if friends_in && self.away_for().is_none_or(|d| d < HOST_AWAY_MAX) {
+            return true;
+        }
+        // Past the cap, Play Together no longer holds it; Go live still does.
+        self.picture_off()
+            && (crate::rp_golive::run_needs_session()
+                || (!friends_in && crate::join::needs_session(&self.host)))
     }
 
-    fn stream_needed(&self) -> bool {
-        crate::rp_golive::run_needs_session() || crate::join::needs_session(&self.host)
+    /// How long no page has been attached (None: one is).
+    fn away_for(&self) -> Option<Duration> {
+        self.alone_since
+            .lock()
+            .ok()
+            .and_then(|a| *a)
+            .map(|t| t.elapsed())
     }
 
     /// `keep_alive_s` ran out with no page, and nothing holds the session.
@@ -1351,6 +1839,7 @@ impl Live {
         }
         if !off {
             self.need_key.store(true, Ordering::Relaxed);
+            self.behind.store(false, Ordering::Relaxed);
             self.want_key.store(true, Ordering::Relaxed);
         }
         let old = self.viewer.lock().ok().and_then(|mut g| {
@@ -1490,7 +1979,7 @@ impl Sink {
             key,
             msg.slice(1..),
         );
-        live.to_spectators_tagged(1, &msg, key);
+        live.to_spectators_timed(&msg, key, t_us);
         if live.picture_off() {
             return true; // guests and the feed have it; this page asked not to
         }
@@ -1500,9 +1989,13 @@ impl Sink {
         if live.need_key.load(Ordering::Relaxed) {
             if !key {
                 live.want_key.store(true, Ordering::Relaxed);
+                if live.behind.load(Ordering::Relaxed) {
+                    live.dropped.fetch_add(1, Ordering::Relaxed);
+                }
                 return true;
             }
             live.need_key.store(false, Ordering::Relaxed);
+            live.behind.store(false, Ordering::Relaxed);
         }
         let m = if timing {
             bin_timed(t_us, au)
@@ -1512,6 +2005,7 @@ impl Sink {
         if let Err(mpsc::error::TrySendError::Full(_)) = tx.try_send(m) {
             // The page is behind: skip to the next keyframe rather than queue.
             live.dropped.fetch_add(1, Ordering::Relaxed);
+            live.behind.store(true, Ordering::Relaxed);
             live.need_key.store(true, Ordering::Relaxed);
             live.want_key.store(true, Ordering::Relaxed);
         }
@@ -1525,10 +2019,17 @@ impl StreamSink for Sink {
         let v = match p {
             Progress::Waking => serde_json::json!({"stage": "waking", "ms": ms}),
             Progress::Stats(s) => {
+                let st = stats_for_page(&s, self.live.dropped.load(Ordering::Relaxed));
                 if let Ok(mut g) = self.live.stats.lock() {
-                    *g = serde_json::to_value(s).ok();
+                    *g = Some(st.clone());
                 }
-                serde_json::json!({"stage": "stats", "stats": s})
+                let mut v = serde_json::json!({"stage": "stats", "stats": st});
+                // The user in front on the PS5 when the stream started is the one it plays as:
+                // Play warns before that user is picked on the couch (#1041).
+                if crate::rp_user_watch::same_at_start(&self.live.host) == Some(true) {
+                    v["same_user_in_front"] = true.into();
+                }
+                v
             }
             Progress::Nonce => serde_json::json!({"stage": "nonce", "ms": ms}),
             Progress::SessionId => serde_json::json!({"stage": "session", "ms": ms}),
@@ -1594,39 +2095,69 @@ impl StreamSink for Sink {
         true
     }
     fn rumble(&mut self, left: u8, right: u8) {
+        let fx = &self.live.pad_fx;
+        PadFeedback::add(&fx.rumble);
         let v = serde_json::json!({"rumble": [left, right]});
         crate::pad_link::broadcast(&v.to_string());
         crate::join::stream_rumble(&self.live.host, left, right);
-        if !self.live.picture_off() {
-            self.live.send_ctl(text(v));
-        }
+        fx.to_page(&self.live, text(v));
     }
     fn light_bar(&mut self, rgb: [u8; 3]) {
+        let fx = &self.live.pad_fx;
+        PadFeedback::add(&fx.light);
+        fx.light_rgb.store(
+            0x100_0000 | u32::from_be_bytes([0, rgb[0], rgb[1], rgb[2]]),
+            Ordering::Relaxed,
+        );
         let v = serde_json::json!({"light": rgb});
         crate::pad_link::broadcast(&v.to_string());
         self.live.send_ctl(text(v));
     }
+    fn player_index(&mut self, index: u8) {
+        self.live
+            .send_ctl(text(serde_json::json!({ "pad_player": index })));
+    }
     fn trigger_effects(&mut self, left: (u8, [u8; 10]), right: (u8, [u8; 10])) {
+        let fx = &self.live.pad_fx;
+        PadFeedback::add(&fx.triggers);
+        if !trigger_off(left.0) || !trigger_off(right.0) {
+            PadFeedback::add(&fx.triggers_engaged);
+        }
         let side = |(mode, p): (u8, [u8; 10])| {
             let mut v = vec![mode];
             v.extend_from_slice(&p);
             v
         };
-        if !self.live.picture_off() {
-            self.live.send_ctl(text(
-                serde_json::json!({"triggers": {"left": side(left), "right": side(right)}}),
-            ));
-        }
+        fx.to_page(
+            &self.live,
+            text(serde_json::json!({"triggers": {"left": side(left), "right": side(right)}})),
+        );
     }
     fn dualsense_intensity(&mut self, haptics: u8, triggers: u8) {
+        let fx = &self.live.pad_fx;
+        PadFeedback::add(&fx.intensity);
+        fx.intensity_last.store(
+            0x1_0000 | (u32::from(haptics) << 8) | u32::from(triggers),
+            Ordering::Relaxed,
+        );
+        // Rare (once a session, or when changed on the console): the console's own settings
+        // decide whether the pad does anything with the effects that come.
+        crate::log_at!(
+            Info,
+            "rp",
+            "rp_stream: {}: the PS5's controller settings: vibration {}, trigger effects {}",
+            self.live.host,
+            effect_setting(u32::from(haptics)),
+            effect_setting(u32::from(triggers))
+        );
         self.live.send_ctl(text(
             serde_json::json!({"ds_intensity": [haptics, triggers]}),
         ));
     }
     fn haptics(&mut self, pcm: &[u8]) {
-        if !self.live.picture_off() {
-            self.live.send_ctl(bin(KIND_HAPTICS, pcm));
-        }
+        let fx = &self.live.pad_fx;
+        PadFeedback::add(&fx.haptics);
+        fx.to_page(&self.live, bin(KIND_HAPTICS, pcm));
     }
     fn input(&mut self) -> Option<ControllerState> {
         self.live.pad.lock().ok()?.pop_front()
@@ -1698,7 +2229,7 @@ const OURS_FOR: Duration = Duration::from_secs(20 * 60);
 const HELD_AFTER: u32 = 5;
 
 fn slot_file() -> Option<std::path::PathBuf> {
-    crate::remote::store::data_dir().map(|d| d.join(SLOT_FILE))
+    ps5upload_core::state_dir::state_dir().map(|d| d.join(SLOT_FILE))
 }
 
 fn load_session_ended() -> std::collections::HashMap<String, u64> {
@@ -1719,6 +2250,18 @@ fn read_slot_file(p: &std::path::Path) -> std::collections::HashMap<String, u64>
 /// Whether a session that ended with `end` (its last word) had the console's slot, which the
 /// console keeps a while after: one that ended, given the slot (`slot_taken`, not one stopped
 /// during the wake), or one lost mid-stream.
+/// The second's stats for the page, with `page_skips`: pictures the engine skipped (each one,
+/// to the next keyframe) since the start because the page fell behind. Next to `frames` (what the PS5 sent
+/// this second) and the page's own decoded count, it says where a low frame rate comes from: the
+/// console sending few, or this device not keeping up with what arrived (#972).
+fn stats_for_page(s: &LiveStats, page_skips: u64) -> serde_json::Value {
+    let mut v = serde_json::to_value(s).unwrap_or_else(|_| serde_json::json!({}));
+    if let Some(o) = v.as_object_mut() {
+        o.insert("page_skips".into(), page_skips.into());
+    }
+    v
+}
+
 fn ended_holding_the_slot(end: &serde_json::Value, slot_taken: bool) -> bool {
     (end["stage"] == "ended" && slot_taken) || end["code"] == "lost"
 }
@@ -1787,6 +2330,17 @@ fn slot_held_value(
     })
 }
 
+/// Session-init refusal reasons that mean the console does not recognise this app's
+/// registration: 80108b26 (seen after a PS5 reset, #1009) and 80108b02 (the registered
+/// account is not known to the console).
+const PAIRING_UNKNOWN_REASONS: [&str; 2] = ["80108b26", "80108b02"];
+
+/// The console refused session init because it no longer recognises the saved pairing.
+fn pairing_unknown(text: &str) -> bool {
+    let t = text.to_ascii_lowercase();
+    t.contains("session init refused") && PAIRING_UNKNOWN_REASONS.iter().any(|r| t.contains(r))
+}
+
 /// An error as the player shows it: a stable `code` to pick the plain-English
 /// message from, plus the raw text for the details line.
 fn error_status(e: &anyhow::Error) -> serde_json::Value {
@@ -1800,7 +2354,10 @@ fn error_status(e: &anyhow::Error) -> serde_json::Value {
         None if text.contains("refused the control session") => ("keys", None),
         // Session init answers 80108b12 while the console's own Remote Play switch is off.
         None if text.contains("80108b12") => ("rp_off", None),
-        // Any other refusal at session init: a code nobody has explained yet (80108b26, …).
+        // The console no longer knows this app's pairing: after a reset, or after its devices
+        // were removed on the PS5 (#1009). The saved keys are kept; the user pairs again.
+        None if pairing_unknown(&text) => ("pairing_unknown", None),
+        // Any other refusal at session init: a code nobody has explained yet.
         None if text.contains("session init refused") => ("refused", None),
         None if text.contains("did not wake") => ("wake_failed", None),
         None if text.contains(PASSCODE_CANCELLED) => ("passcode_cancelled", None),
@@ -1950,7 +2507,7 @@ fn begin(start: &StartReq, creds: ps5upload_core::rp_session::SessionCreds) -> A
     let mut cfg = StreamConfig::default();
     // PS5 Remote Play streams at most 1080p: asked for 2160p, the Pro (FW
     // 13.60) ends the stream with "Nagare did not init! AvCap failed to
-    // initialize video: [InitResult:-6]", and chiaki-ng has no preset above
+    // initialize video: [InitResult:-6]", and no client preset goes above
     // 1080p. So anything taller is asked for as 1080p.
     if let (Some(w), Some(h)) = (start.width, start.height) {
         let (w, h) = if h > 1080 { (1920, 1080) } else { (w, h) };
@@ -2000,6 +2557,9 @@ fn begin(start: &StartReq, creds: ps5upload_core::rp_session::SessionCreds) -> A
         "rp_stream: {}: starting a session: {asked}",
         start.host
     );
+    // Who is signed in on the PS5 now and while it runs (#1041): one line at the start, one per
+    // change, one at the end.
+    crate::rp_user_watch::begin(&start.host, &creds.regist_key, start.account_id.clone());
     if let Ok(mut g) = SESSIONS.lock() {
         if g.len() >= KEPT_SESSIONS {
             g.pop_front();
@@ -2022,13 +2582,29 @@ fn begin(start: &StartReq, creds: ps5upload_core::rp_session::SessionCreds) -> A
             .min(MAX_KEEP_ALIVE),
     ));
     live.bitrate_kbps.store(cfg.bitrate_kbps, Ordering::Relaxed);
-    let _ = live.regist_hex.set(
-        creds
-            .regist_key
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect(),
+    live.hdr.store(
+        matches!(cfg.codec, ps5upload_core::rp_stream::Codec::H265Hdr),
+        Ordering::Relaxed,
     );
+    let regist_hex: String = creds
+        .regist_key
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    if let Ok(mut g) = LAST_START.lock() {
+        g.get_or_insert_with(std::collections::HashMap::new).insert(
+            crate::vinput_api::host_key(&start.host),
+            LastStart {
+                width: start.width,
+                height: start.height,
+                fps: start.fps,
+                bitrate_kbps: start.bitrate_kbps,
+                codec: start.codec.clone(),
+                regist_hex: regist_hex.clone(),
+            },
+        );
+    }
+    let _ = live.regist_hex.set(regist_hex);
     live.mic_enabled.store(cfg.mic, Ordering::Relaxed);
     live.keyboard.enabled.store(cfg.keyboard, Ordering::Relaxed);
     live.set_replay(start.replay_s);
@@ -2075,6 +2651,8 @@ fn begin(start: &StartReq, creds: ps5upload_core::rp_session::SessionCreds) -> A
                 // Our stop: how long the console took to acknowledge our DISCONNECT (null:
                 // it never did, or the stream ended another way). #720.
                 "bye_acked_ms": rep.disconnect_acked_ms,
+                // The controller effects the console sent, and any the page did not get.
+                "pad_feedback": l.pad_fx.json(),
             }),
             Err(e) => slot_held_status(&l.host, &e).unwrap_or_else(|| error_status(&e)),
         };
@@ -2082,6 +2660,7 @@ fn begin(start: &StartReq, creds: ps5upload_core::rp_session::SessionCreds) -> A
         // host gone.
         let mut end = end;
         note_guest_pick(&l.host, &mut end);
+        note_same_user(&l.host, &mut end, crate::rp_user_watch::end_verdict);
         // A session that reached the console holds its slot for a while after: remembered, so a
         // start refused meanwhile is told apart from another device's session. Only a session
         // that got as far as the console's slot: an end, or one lost mid-stream (an unreachable
@@ -2095,6 +2674,7 @@ fn begin(start: &StartReq, creds: ps5upload_core::rp_session::SessionCreds) -> A
         } else {
             crate::log_at!(Info, "rp", "rp_stream: {}: session ended: {end}", l.host);
         }
+        crate::rp_user_watch::end(&l.host);
         if let Ok(mut w) = l.last_word.lock() {
             *w = Some(end.clone());
         }
@@ -2131,6 +2711,22 @@ fn note_guest_pick(host: &str, end: &mut serde_json::Value) {
     if end["stage"] == "ended" && end["reason"] == TAKEN_OVER {
         if let Some(n) = crate::join::guest_took_host(host) {
             end["guest_picked"] = n.into();
+        }
+    }
+}
+
+/// A session `host` ended as taken over ([`TAKEN_OVER`]) with no Play Together guest to name: when
+/// the PS5's user in front is the stream's own, the end says so (`same_user`: `picked` or
+/// `in_front`), and the page explains that a second PS5 user is the way to play on the couch
+/// (#1041). `verdict` reads the console (rp_user_watch::end_verdict); only called for that end.
+fn note_same_user(
+    host: &str,
+    end: &mut serde_json::Value,
+    verdict: impl FnOnce(&str) -> Option<crate::rp_user_watch::SameUser>,
+) {
+    if end["stage"] == "ended" && end["reason"] == TAKEN_OVER && end["guest_picked"].is_null() {
+        if let Some(v) = verdict(host) {
+            end["same_user"] = v.word().into();
         }
     }
 }
@@ -2239,6 +2835,18 @@ async fn session(mut socket: WebSocket) {
                     return;
                 }
             };
+            // The account this pairing is for, from the engine's list when the page did not say
+            // (#1041). Before LIVE is taken: the list has locks of its own.
+            if start
+                .account_id
+                .as_deref()
+                .is_none_or(|a| a.trim().is_empty())
+            {
+                start.account_id = crate::consoles_api::account_by_regist(
+                    &crate::vinput_api::host_key(&start.host),
+                    &start.regist_key,
+                );
+            }
             // Two pages starting at once: the second joins the first.
             let joined = {
                 let Ok(mut g) = LIVE.lock() else {
@@ -2301,7 +2909,18 @@ async fn session(mut socket: WebSocket) {
     // Pings since the page was last heard from. Counted, not timed: a computer waking from sleep
     // has its clock moved on, not a silent page.
     let mut quiet = 0u32;
+    // The host's side of Play Rooms chat and voice (join_comms.rs): this page talks and hears as
+    // the host. Nothing reaches it until the host accepts the notice and a room is open.
+    let mut comms = crate::join_comms::attach(
+        &live.host,
+        crate::join_comms::HOST_PID,
+        &crate::mesh_api::device_name(),
+        None,
+        true,
+    );
     loop {
+        // Pictures waiting: room voice goes in 40 ms bundles (join_comms.rs).
+        let pictures_waiting = !video_rx.is_empty();
         tokio::select! {
             // Audio and status first: a big keyframe must not hold up sound.
             biased;
@@ -2328,8 +2947,16 @@ async fn session(mut socket: WebSocket) {
                 }
                 None => break,
             },
+            // Room voice, then chat, after the picture (join_comms.rs).
+            m = comms.next(pictures_waiting) => {
+                if !send_limited(&mut socket, m).await {
+                    reason = "gone";
+                    break;
+                }
+            },
             inc = socket.recv() => { quiet = 0; match inc {
                 Some(Ok(Message::Text(t))) => {
+                    comms.on_text(t.as_str());
                     if let Ok(m) = serde_json::from_str::<ClientMsg>(t.as_str()) {
                         if let Some(p) = pong(&m) {
                             let _ = pong_tx.try_send(p);
@@ -2351,8 +2978,14 @@ async fn session(mut socket: WebSocket) {
                             live.page_key_ask();
                         }
                         if m.stop {
-                            crate::log_at!(Info, "rp", "rp_stream: {}: page {id} stops the session", live.host);
-                            live.stop.store(true, Ordering::Relaxed);
+                            let friends = crate::join::friends_playing(&live.host);
+                            if friends.is_empty() || m.confirm_friends {
+                                crate::log_at!(Info, "rp", "rp_stream: {}: page {id} stops the session", live.host);
+                                live.stop.store(true, Ordering::Relaxed);
+                            } else {
+                                crate::log_at!(Info, "rp", "rp_stream: {}: page {id} asks to stop with {} friend(s) playing: asked to confirm", live.host, friends.len());
+                                let _ = pong_tx.try_send(text(crate::together_guard::socket_ask(&friends)));
+                            }
                         }
                         if let Some(on) = m.mic {
                             live.set_mic(id, on);
@@ -2382,6 +3015,10 @@ async fn session(mut socket: WebSocket) {
                             note_decoder(&live.host, id, d);
                         }
                     }
+                }
+                // The host's room voice (join_voice.rs).
+                Some(Ok(Message::Binary(b))) if b.first() == Some(&crate::join_voice::KIND_VOICE_UP) => {
+                    comms.on_binary(&b);
                 }
                 Some(Ok(Message::Binary(b))) if b.first() == Some(&KIND_MIC) => {
                     live.mic_frame(id, &b[1..]);
@@ -2430,6 +3067,96 @@ pub async fn player() -> impl IntoResponse {
     Html(include_str!("rp_player.html"))
 }
 
+/// A recorded session played as the running one (rp_dev_replay.rs: a test engine started with
+/// `PS5UPLOAD_DEV_REPLAY_HOST`, never the app): its pictures, sound and rumble go through the
+/// same [`Sink`] the console's stream feeds, so Play Together guests, watchers and the page get
+/// exactly what a live session gives them.
+pub(crate) struct DevSession {
+    sink: Sink,
+}
+
+impl DevSession {
+    /// Becomes the running session for `host`, unless one runs already. `picture_off`: as a host
+    /// with the picture off on their device (a guest may get the stream's controller).
+    pub(crate) fn start(host: &str, hevc: bool, hdr: bool, picture_off: bool) -> Option<Self> {
+        let mut g = LIVE.lock().ok()?;
+        if g.as_ref().is_some_and(|l| !l.stop.load(Ordering::Relaxed)) {
+            return None;
+        }
+        let live = Arc::new(Live::new(host.into(), hevc, DEFAULT_KEEP_ALIVE));
+        live.hdr.store(hdr, Ordering::Relaxed);
+        live.page_off.store(picture_off, Ordering::Relaxed);
+        live.playing.store(true, Ordering::Relaxed);
+        *g = Some(live.clone());
+        Some(DevSession {
+            sink: Sink {
+                live,
+                t0: Instant::now(),
+            },
+        })
+    }
+
+    /// This session's id.
+    pub(crate) fn session(&self) -> u64 {
+        self.sink.live.session
+    }
+
+    /// The codec header.
+    pub(crate) fn video_header(&mut self, header: &[u8]) {
+        self.sink.video(header, true);
+    }
+
+    /// An access unit, and whether the recording called it a keyframe.
+    pub(crate) fn picture(&mut self, au: &[u8], key: bool) {
+        self.sink.video_known(au, false, Some(key));
+    }
+
+    /// The audio header (`header`) or one frame as the session carries it (`[u16 BE index][Opus]`).
+    pub(crate) fn audio(&mut self, frame: &[u8], header: bool) {
+        self.sink.audio(frame, header);
+    }
+
+    /// The game's rumble on the stream's controller.
+    pub(crate) fn rumble(&mut self, left: u8, right: u8) {
+        self.sink.rumble(left, right);
+    }
+
+    /// Someone (a page, a watcher, a player, instant replay) waits for a keyframe.
+    pub(crate) fn wants_keyframe(&mut self) -> bool {
+        self.sink.wants_keyframe()
+    }
+
+    /// The next controller state for the console (the page's, phones', a guest's on the stream's
+    /// controller), merged.
+    pub(crate) fn input(&mut self) -> Option<ControllerState> {
+        self.sink.input()
+    }
+
+    /// Stopped (`POST /api/ps5/rp/stop`), or another session took its place.
+    pub(crate) fn ended(&self) -> bool {
+        self.sink.live.stop.load(Ordering::Relaxed)
+            || !live().is_some_and(|l| Arc::ptr_eq(&l, &self.sink.live))
+    }
+}
+
+/// Ends the running session as `POST /api/ps5/rp/stop` would (tests).
+#[cfg(test)]
+pub(crate) fn stop_running() {
+    if let Some(l) = live() {
+        l.stop.store(true, Ordering::Relaxed);
+    }
+}
+
+impl Drop for DevSession {
+    fn drop(&mut self) {
+        if let Ok(mut g) = LIVE.lock() {
+            if g.as_ref().is_some_and(|l| Arc::ptr_eq(l, &self.sink.live)) {
+                *g = None;
+            }
+        }
+    }
+}
+
 /// A session in [`LIVE`] for other modules' tests (hold [`LIVE_TEST_LOCK`]).
 #[cfg(test)]
 pub(crate) mod test_live {
@@ -2458,6 +3185,31 @@ pub(crate) mod test_live {
         /// Any kind of the stream's messages (0: the codec header, 1: a picture).
         pub(crate) fn send(&self, kind: u8, data: &[u8], key: bool) {
             self.0.to_spectators(kind, data, key);
+        }
+
+        /// Whether a keyframe was asked of the console since the last look (and forgets it).
+        pub(crate) fn took_key_ask(&self) -> bool {
+            self.0.want_key.swap(false, Ordering::Relaxed)
+        }
+
+        /// The first picture came (the console streams).
+        pub(crate) fn set_playing(&self) {
+            self.0.playing.store(true, Ordering::Relaxed);
+        }
+
+        /// Whether its picture is off on this device.
+        pub(crate) fn picture_off(&self) -> bool {
+            self.0.picture_off()
+        }
+
+        /// The host's page left (no page attached since now).
+        pub(crate) fn page_left(&self) {
+            *self.0.alone_since.lock().unwrap() = Some(Instant::now());
+        }
+
+        /// The engine's round trip to the console, as the session's stats would say it.
+        pub(crate) fn console_rtt(&self, ms: f64) {
+            *self.0.stats.lock().unwrap() = Some(serde_json::json!({"console_rtt_ms": ms}));
         }
     }
 
@@ -2510,6 +3262,19 @@ mod slot_held_tests {
 
     /// A Start stopped while the PS5 was still waking never had its slot: another device's
     /// session found afterwards is "in use", not ours being let go.
+    #[test]
+    fn the_pages_stats_say_how_many_pictures_were_skipped_for_it() {
+        let s = LiveStats {
+            frames: 60,
+            video_bytes: 1000,
+            ..LiveStats::default()
+        };
+        let v = stats_for_page(&s, 7);
+        assert_eq!(v["frames"], 60);
+        assert_eq!(v["video_bytes"], 1000);
+        assert_eq!(v["page_skips"], 7);
+    }
+
     #[test]
     fn a_stop_during_the_wake_is_not_remembered_as_our_session() {
         let ended = serde_json::json!({"stage": "ended", "frames": 0});
@@ -2780,6 +3545,53 @@ mod tests {
     }
 
     #[test]
+    fn a_passed_controller_keeps_the_page_off_it_with_the_picture_on() {
+        let l = Live::new("10.0.0.8".into(), false, Duration::from_secs(60));
+        l.playing.store(true, Ordering::Relaxed);
+        let pressed = |b: u32| ControllerState {
+            buttons: b,
+            ..Default::default()
+        };
+        let last = |l: &Live| l.pad.lock().unwrap().back().map(|p| p.buttons);
+        // The host plays and holds a button, then passes the controller and keeps watching.
+        l.push_pad(PAGE_SOURCE, Some(pressed(2)));
+        assert!(!l.pass_seat(0), "nobody to pass it to");
+        assert!(l.pass_seat(7));
+        assert!(l.seat_passed());
+        assert_eq!(last(&l), Some(0), "what the host held is let go");
+        assert!(
+            !l.page_pad_open(),
+            "the host's controller no longer drives it"
+        );
+        assert!(
+            l.seat_kept_given(false),
+            "the picture is on, and it stays theirs"
+        );
+        assert!(!l.seat_kept_given(true), "a phone playing takes it back");
+        l.push_guest_pad(7, Some(pressed(1)));
+        assert_eq!(last(&l), Some(1), "the friend plays");
+        // The picture on again (the page asks it at any time) does not take it back.
+        l.set_picture(true);
+        assert!(l.seat_held() && l.seat_passed());
+        assert!(!l.pass_seat(8), "one at a time");
+
+        // Take back: the host's controller plays at once.
+        l.set_guest_seat(None);
+        assert!(!l.seat_passed() && !l.seat_held());
+        assert!(l.page_pad_open());
+        assert_eq!(last(&l), Some(0), "what the friend held is let go");
+        // A plain hand-over later (picture off) is not a pass.
+        l.set_picture(false);
+        l.set_guest_seat(Some(9));
+        assert!(!l.seat_passed());
+        l.set_picture(true);
+        assert!(
+            !l.seat_held(),
+            "the picture on takes a plain hand-over back"
+        );
+    }
+
+    #[test]
     fn a_kicked_guests_late_input_never_lands_on_the_stream_controller() {
         let l = Live::new("ps5-test".into(), false, Duration::from_secs(60));
         l.playing.store(true, Ordering::Relaxed);
@@ -2974,6 +3786,35 @@ mod tests {
         assert!(!crate::join::needs_session("10.0.77.1"));
     }
 
+    /// Friends playing hold a page-less session, picture on or off, for up to HOST_AWAY_MAX since
+    /// the host's last page left; then it ends as any page-less session does.
+    #[test]
+    fn friends_playing_hold_the_session_for_up_to_four_hours() {
+        let host = "10.0.77.3";
+        let live = Arc::new(Live::new(host.into(), false, Duration::from_millis(0)));
+        *live.alone_since.lock().unwrap() = Some(Instant::now() - Duration::from_secs(5));
+        assert!(live.alone_too_long(), "nobody in: ends as ever");
+        crate::join::test_party_with_guest(host, "Mia");
+        assert!(crate::join::needs_session(host));
+        // Picture on (the host's device was showing it), and off: held either way.
+        assert!(!live.picture_off());
+        assert!(live.held_without_page());
+        assert!(!live.alone_too_long());
+        live.set_picture(false);
+        assert!(!live.alone_too_long());
+        live.set_picture(true);
+        // Just under the cap: still held. Past it: ends, picture on or off.
+        *live.alone_since.lock().unwrap() =
+            Some(Instant::now() - (HOST_AWAY_MAX - Duration::from_secs(60)));
+        assert!(!live.alone_too_long());
+        *live.alone_since.lock().unwrap() =
+            Some(Instant::now() - (HOST_AWAY_MAX + Duration::from_secs(1)));
+        assert!(live.alone_too_long());
+        live.set_picture(false);
+        assert!(live.alone_too_long());
+        crate::join::test_close_party(host);
+    }
+
     /// "Server shutting down" while a Play Together guest was being asked who is using their pad:
     /// the end names their player for the page. Any other end, or no guest picking, names nobody.
     #[test]
@@ -2991,6 +3832,47 @@ mod tests {
         note_guest_pick(host, &mut e);
         assert_eq!(e["guest_picked"], 2);
         crate::join::test_close_party(host);
+    }
+
+    /// A takeover with no guest picking asks who is in front; any other end, or one a guest
+    /// explains, does not ask at all.
+    #[test]
+    fn a_takeover_names_the_streams_own_user_when_it_is_in_front() {
+        use crate::rp_user_watch::SameUser;
+        let host = "10.0.77.10";
+        let ended = |reason: &str| serde_json::json!({"stage": "ended", "reason": reason});
+        let mut e = ended(TAKEN_OVER);
+        note_same_user(host, &mut e, |_| Some(SameUser::Picked));
+        assert_eq!(e["same_user"], "picked");
+        let mut e = ended(TAKEN_OVER);
+        note_same_user(host, &mut e, |_| Some(SameUser::InFront));
+        assert_eq!(e["same_user"], "in_front");
+        let mut e = ended(TAKEN_OVER);
+        note_same_user(host, &mut e, |_| None);
+        assert!(e["same_user"].is_null(), "another user in front: nothing");
+        let mut other = ended("Remote Play ended");
+        note_same_user(host, &mut other, |_| panic!("asked for another end"));
+        assert!(other["same_user"].is_null());
+        let mut guest = ended(TAKEN_OVER);
+        guest["guest_picked"] = 2.into();
+        note_same_user(host, &mut guest, |_| {
+            panic!("asked although a guest explains it")
+        });
+        assert!(guest["same_user"].is_null());
+        let mut err = serde_json::json!({"stage": "error", "reason": TAKEN_OVER});
+        note_same_user(host, &mut err, |_| panic!("asked for an error"));
+    }
+
+    #[test]
+    fn the_start_carries_the_paired_account_when_the_page_sends_it() {
+        let s: StartReq = serde_json::from_str(
+            r#"{"host":"h","regist_key":"","rp_key":"","account_id":"AAAAAAAAAAE="}"#,
+        )
+        .unwrap();
+        assert_eq!(s.account_id.as_deref(), Some("AAAAAAAAAAE="));
+        let s: StartReq =
+            serde_json::from_str(r#"{"host":"h","regist_key":"","rp_key":""}"#).unwrap();
+        assert_eq!(s.account_id, None);
     }
 
     #[test]
@@ -3111,6 +3993,326 @@ mod tests {
         *live.video_header.lock().unwrap() = Some(b"hdr2".to_vec());
         live.to_spectators(1, b"key2", true);
         assert_eq!(kinds(&mut video), vec!["bin0", "bin1"]);
+    }
+
+    /// A Play Room guest's feed as `add_player` makes it (a viewer when `watch.on`): its video
+    /// queue of `depth`, its other queue, its skip count.
+    fn room_guest(
+        live: &Live,
+        id: u64,
+        depth: usize,
+        watch: &Arc<WatchOnly>,
+    ) -> (
+        mpsc::Receiver<Message>,
+        mpsc::Receiver<Message>,
+        Arc<AtomicU64>,
+    ) {
+        let (tx, other) = mpsc::channel(SPECTATOR_QUEUE);
+        let (vtx, video) = mpsc::channel(depth);
+        let skipped = Arc::new(AtomicU64::new(0));
+        live.add_spectator(
+            Spectator {
+                video: Some(vtx.clone()),
+                skipped: Some(skipped.clone()),
+                watch: Some(watch.clone()),
+                ..Spectator::watcher(id, tx)
+            },
+            Some(&vtx),
+        );
+        (video, other, skipped)
+    }
+
+    fn viewer_role() -> Arc<WatchOnly> {
+        let w = Arc::new(WatchOnly::default());
+        w.on.store(true, Ordering::Relaxed);
+        w
+    }
+
+    /// Rule 2: a viewer never causes a keyframe by joining, by asking or by falling behind. Only
+    /// when none came for VIEWER_KEY_WAIT is one asked for, for all waiting viewers together,
+    /// and never more than one per VIEWER_KEY_GAP for every viewer there is.
+    #[test]
+    fn a_viewer_waits_for_a_keyframe_and_all_viewers_share_one_rare_ask() {
+        let live = Live::new("10.0.0.9".into(), false, Duration::from_secs(60));
+        *live.video_header.lock().unwrap() = Some(b"hdr".to_vec());
+        let t0 = Instant::now();
+        let asked = |live: &Live| live.want_key.swap(false, Ordering::Relaxed);
+
+        // A player joining asks (as before); a viewer joining does not.
+        let player_role = Arc::new(WatchOnly::default());
+        let (mut pv, _po, _) = room_guest(&live, 1, 6, &player_role);
+        assert!(asked(&live), "a player starts with a keyframe ask");
+        let a_role = viewer_role();
+        let (mut av, _ao, _) = room_guest(&live, 2, 6, &a_role);
+        assert!(!asked(&live), "a viewer joining asks for nothing");
+        // The keyframe the player asked for comes: the viewer starts at it too.
+        live.to_spectators_at(1, b"key", true, t0);
+        assert_eq!(kinds(&mut pv), vec!["bin0", "bin1"]);
+        assert_eq!(kinds(&mut av), vec!["bin0", "bin1"]);
+
+        // Two more viewers join later; pictures go on with no keyframe. Neither their joining,
+        // nor their own asks, nor waiting under the bound asks the console for anything.
+        let b_role = viewer_role();
+        let (mut bv, _bo, _) = room_guest(&live, 3, 6, &b_role);
+        let c_role = viewer_role();
+        let (mut cv, _co, _) = room_guest(&live, 4, 6, &c_role);
+        let t1 = t0 + Duration::from_secs(20);
+        live.to_spectators_at(1, b"d", false, t1);
+        live.guest_key_ask(3, t1);
+        live.guest_key_ask(4, t1 + Duration::from_millis(10));
+        live.to_spectators_at(
+            1,
+            b"d",
+            false,
+            t1 + VIEWER_KEY_WAIT - Duration::from_millis(1),
+        );
+        assert!(!asked(&live), "nothing asked while the wait runs");
+        assert_eq!(live.viewer_key_asks.load(Ordering::Relaxed), 0);
+        // The bound passed with no keyframe: one ask, for both of them.
+        live.to_spectators_at(1, b"d", false, t1 + VIEWER_KEY_WAIT);
+        assert!(asked(&live), "one shared ask after the wait");
+        assert_eq!(live.viewer_key_asks.load(Ordering::Relaxed), 1);
+        // It has not come yet: nothing more is asked, whoever waits and however long under the gap.
+        for ms in [100u64, 1000, 5000, 9000] {
+            live.to_spectators_at(
+                1,
+                b"d",
+                false,
+                t1 + VIEWER_KEY_WAIT + Duration::from_millis(ms),
+            );
+            live.guest_key_ask(3, t1 + VIEWER_KEY_WAIT + Duration::from_millis(ms));
+            let _ = (kinds(&mut pv), kinds(&mut av)); // those two keep up
+        }
+        assert!(
+            !asked(&live),
+            "at most one per VIEWER_KEY_GAP for all viewers"
+        );
+        assert_eq!(live.viewer_key_asks.load(Ordering::Relaxed), 1);
+        // Still none after the whole gap: one more, and only one.
+        live.to_spectators_at(1, b"d", false, t1 + VIEWER_KEY_WAIT + VIEWER_KEY_GAP);
+        assert!(asked(&live));
+        assert_eq!(live.viewer_key_asks.load(Ordering::Relaxed), 2);
+        // The keyframe: both start at it (their header first), and the wait is over.
+        let t2 = t1 + VIEWER_KEY_WAIT + VIEWER_KEY_GAP + Duration::from_millis(200);
+        let _ = (kinds(&mut pv), kinds(&mut av));
+        live.to_spectators_at(1, b"key2", true, t2);
+        assert_eq!(kinds(&mut bv), vec!["bin0", "bin1"]);
+        assert_eq!(kinds(&mut cv), vec!["bin0", "bin1"]);
+        live.to_spectators_at(1, b"d", false, t2 + Duration::from_secs(60));
+        assert!(!asked(&live), "nobody waits: nothing is asked");
+
+        // A viewer that falls behind is skipped ahead and waits like a new one: no ask at the
+        // skip (a player's skip asks at once), then the shared ask after the bound.
+        let t3 = t2 + Duration::from_secs(120);
+        let _ = (
+            kinds(&mut pv),
+            kinds(&mut av),
+            kinds(&mut bv),
+            kinds(&mut cv),
+        );
+        for i in 0..7u64 {
+            live.to_spectators_at(1, b"d", false, t3 + Duration::from_millis(i));
+            let _ = (kinds(&mut pv), kinds(&mut av), kinds(&mut cv)); // b's queue is not read
+        }
+        assert!(live.spectators.lock().unwrap()[2].need_key, "b was skipped");
+        assert!(!asked(&live), "a viewer's skip asks for nothing");
+        live.to_spectators_at(
+            1,
+            b"d",
+            false,
+            t3 + VIEWER_KEY_WAIT + Duration::from_millis(10),
+        );
+        assert!(asked(&live));
+        assert_eq!(live.viewer_key_asks.load(Ordering::Relaxed), 3);
+        // A player's own ask right after is the same keyframe, not a second one…
+        live.guest_key_ask(1, t3 + VIEWER_KEY_WAIT + Duration::from_millis(500));
+        assert!(
+            !asked(&live),
+            "the keyframe on its way serves the player too"
+        );
+        // …and a player who needs one later is asked for as ever (viewers never hold that up).
+        live.guest_key_ask(1, t3 + VIEWER_KEY_WAIT + GUEST_KEY_GAP * 2);
+        assert!(asked(&live));
+        // (The stalled viewer leaves and the keyframe comes: nobody waits any more.)
+        live.spectators.lock().unwrap().retain(|s| s.id != 3);
+        live.to_spectators_at(1, b"key3", true, t3 + Duration::from_secs(10));
+        let _ = (kinds(&mut pv), kinds(&mut av), kinds(&mut cv));
+        live.want_key.store(false, Ordering::Relaxed);
+        // A viewer does not wait for one a player just asked for.
+        let t4 = t3 + Duration::from_secs(300);
+        let d_role = viewer_role();
+        let (_dv, _do, _) = room_guest(&live, 5, 6, &d_role);
+        live.to_spectators_at(1, b"d", false, t4);
+        live.guest_key_ask(1, t4 + VIEWER_KEY_WAIT - Duration::from_millis(500));
+        assert!(asked(&live), "the player's ask");
+        live.to_spectators_at(1, b"d", false, t4 + VIEWER_KEY_WAIT);
+        assert!(!asked(&live), "a keyframe is already on its way");
+        assert_eq!(live.viewer_key_asks.load(Ordering::Relaxed), 3);
+    }
+
+    /// Rule 1: a viewer whose connection stalls fills only its own queue. Every player's picture
+    /// still goes out the moment it comes, in order, and nothing is asked of the console.
+    #[test]
+    fn a_stalled_viewer_never_holds_up_a_player() {
+        let live = Live::new("10.0.0.9".into(), false, Duration::from_secs(60));
+        *live.video_header.lock().unwrap() = Some(b"hdr".to_vec());
+        let player_role = Arc::new(WatchOnly::default());
+        let (mut pv, mut po, p_skipped) = room_guest(&live, 1, 6, &player_role);
+        let stalled = viewer_role();
+        // Never read from: a viewer on a dead link.
+        let (_sv, _so, s_skipped) = room_guest(&live, 2, VIEWER_QUEUE, &stalled);
+        let t0 = Instant::now();
+        live.to_spectators_at(1, b"key", true, t0);
+        assert_eq!(kinds(&mut pv), vec!["bin0", "bin1"]);
+        live.want_key.store(false, Ordering::Relaxed);
+        let started = Instant::now();
+        let mut slowest = Duration::ZERO;
+        // Ten seconds of a 60 fps stream, with sound; within the viewers' wait, so that not even
+        // their shared ask is due.
+        for i in 0..600u64 {
+            let at = t0 + Duration::from_millis(i * 4);
+            let one = Instant::now();
+            live.to_spectators_at(1, &i.to_le_bytes(), false, at);
+            live.to_spectators_at(4, b"opus", false, at);
+            slowest = slowest.max(one.elapsed());
+            // The player's picture and sound are there at once, this very one.
+            match pv.try_recv() {
+                Ok(Message::Binary(b)) => assert_eq!(&b[1..], i.to_le_bytes(), "in order"),
+                other => panic!("picture {i} did not reach the player: {other:?}"),
+            }
+            assert!(po.try_recv().is_ok(), "sound {i} reached the player");
+        }
+        assert_eq!(
+            p_skipped.load(Ordering::Relaxed),
+            0,
+            "the player skipped none"
+        );
+        assert!(
+            s_skipped.load(Ordering::Relaxed) >= 1,
+            "the stalled viewer was skipped ahead"
+        );
+        assert!(
+            !live.want_key.load(Ordering::Relaxed),
+            "nothing asked of the console for it"
+        );
+        // Handing a picture to everyone never waits on anyone (try_send only): 1,200 sends with a
+        // full viewer queue take well under a second in all, and no single one stands out.
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "{:?}",
+            started.elapsed()
+        );
+        assert!(slowest < Duration::from_millis(250), "{slowest:?}");
+    }
+
+    /// Rule 3's lever: a paused viewer gets no picture and no sound; resumed, it starts at the
+    /// next keyframe with the codec header again, as a new viewer would (and asks for nothing).
+    #[test]
+    fn a_paused_viewer_gets_nothing_and_starts_again_at_a_keyframe() {
+        let live = Live::new("10.0.0.9".into(), false, Duration::from_secs(60));
+        *live.video_header.lock().unwrap() = Some(b"hdr".to_vec());
+        let role = viewer_role();
+        let (mut v, mut o, skipped) = room_guest(&live, 2, 6, &role);
+        let t0 = Instant::now();
+        live.to_spectators_at(1, b"key", true, t0);
+        assert_eq!(kinds(&mut v), vec!["bin0", "bin1"]);
+        let _ = kinds(&mut o);
+        live.want_key.store(false, Ordering::Relaxed);
+        role.paused.store(true, Ordering::Relaxed);
+        for i in 0..50u64 {
+            let at = t0 + Duration::from_millis(100 * i);
+            live.to_spectators_at(1, b"d", false, at);
+            live.to_spectators_at(1, b"key", true, at);
+            live.to_spectators_at(4, b"opus", false, at);
+        }
+        // A new codec header passes while it is paused.
+        live.to_spectators_at(0, b"hdr2", false, t0 + Duration::from_secs(6));
+        *live.video_header.lock().unwrap() = Some(b"hdr2".to_vec());
+        assert!(kinds(&mut v).is_empty() && kinds(&mut o).is_empty());
+        assert_eq!(
+            skipped.load(Ordering::Relaxed),
+            0,
+            "paused is not falling behind"
+        );
+        assert!(!live.want_key.load(Ordering::Relaxed));
+        // Resumed: nothing until a keyframe, then the header and the keyframe; sound at once.
+        role.paused.store(false, Ordering::Relaxed);
+        let t1 = t0 + Duration::from_secs(7);
+        live.to_spectators_at(1, b"d", false, t1);
+        live.to_spectators_at(4, b"opus", false, t1);
+        assert!(kinds(&mut v).is_empty());
+        assert_eq!(kinds(&mut o), vec!["bin4"]);
+        assert!(
+            !live.want_key.load(Ordering::Relaxed),
+            "a resume asks for nothing"
+        );
+        live.to_spectators_at(1, b"key", true, t1 + Duration::from_millis(500));
+        assert_eq!(kinds(&mut v), vec!["bin0", "bin1"]);
+        // A player's role never pauses, whatever the flag says (only a viewer can be paused).
+        let p = Arc::new(WatchOnly::default());
+        p.paused.store(true, Ordering::Relaxed);
+        let (mut pv, _po, _) = room_guest(&live, 3, 6, &p);
+        live.to_spectators_at(1, b"key", true, t1 + Duration::from_secs(1));
+        assert_eq!(kinds(&mut pv), vec!["bin0", "bin1"]);
+    }
+
+    /// The host moves someone between a seat and watching without a reconnect: the same queue
+    /// follows the role as it is now, in what it asks for and in how far behind it may be.
+    #[test]
+    fn a_role_change_takes_effect_on_the_same_feed() {
+        let live = Live::new("10.0.0.9".into(), false, Duration::from_secs(60));
+        *live.video_header.lock().unwrap() = Some(b"hdr".to_vec());
+        let role = Arc::new(WatchOnly::default());
+        // As `add_player` makes it: a channel deep enough for a viewer, a player's depth of 2.
+        let (mut v, _o, skipped) = room_guest(&live, 1, VIEWER_QUEUE, &role);
+        live.spectators.lock().unwrap()[0].depth = Some(2);
+        let _ = kinds(&mut v); // (the codec header it starts with)
+        let t0 = Instant::now();
+        live.want_key.store(false, Ordering::Relaxed);
+        // A player: two pictures may wait; the third is skipped and a keyframe asked for.
+        let t1 = t0 + GUEST_KEY_GAP * 3;
+        live.to_spectators_at(1, b"key", true, t1);
+        live.to_spectators_at(1, b"d", false, t1);
+        assert_eq!(skipped.load(Ordering::Relaxed), 0);
+        live.to_spectators_at(1, b"d", false, t1);
+        assert_eq!(skipped.load(Ordering::Relaxed), 1);
+        assert!(
+            live.want_key.swap(false, Ordering::Relaxed),
+            "a player's skip asks"
+        );
+        // Moved to watching: the same feed lets a viewer's worth wait, and asks for nothing.
+        role.on.store(true, Ordering::Relaxed);
+        let _ = kinds(&mut v);
+        let t2 = t0 + Duration::from_secs(60);
+        live.to_spectators_at(1, b"key", true, t2);
+        for i in 0..(VIEWER_QUEUE as u64 - 1) {
+            live.to_spectators_at(1, b"d", false, t2 + Duration::from_millis(i));
+        }
+        assert_eq!(
+            skipped.load(Ordering::Relaxed),
+            1,
+            "a viewer's queue is deeper"
+        );
+        live.to_spectators_at(1, b"d", false, t2 + Duration::from_millis(100));
+        assert_eq!(
+            skipped.load(Ordering::Relaxed),
+            2,
+            "and no deeper than that"
+        );
+        live.guest_key_ask(1, t2 + Duration::from_millis(200));
+        assert!(
+            !live.want_key.load(Ordering::Relaxed),
+            "a viewer's skip asks for nothing"
+        );
+        // Given a seat again: a player's depth and a player's ask, at once.
+        let _ = kinds(&mut v);
+        let t3 = t0 + Duration::from_secs(120);
+        live.to_spectators_at(1, b"key", true, t3);
+        live.to_spectators_at(1, b"d", false, t3);
+        role.on.store(false, Ordering::Relaxed);
+        live.to_spectators_at(1, b"d", false, t3 + Duration::from_millis(1));
+        assert_eq!(skipped.load(Ordering::Relaxed), 3);
+        assert!(live.want_key.load(Ordering::Relaxed));
     }
 
     /// How many keyframes the console is asked for over `secs` of pictures with `live`'s
@@ -3334,6 +4536,56 @@ mod tests {
             drop(c);
         }
 
+        /// `{"stop": true}` with friends playing asks the page first; with `"confirm_friends":
+        /// true` it stops. `host_away` says how long no page has been attached.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_page_stop_with_friends_in_asks_first() {
+            let _turn = LIVE_TEST_LOCK.lock().await;
+            let s = Session::start();
+            crate::join::test_party_with_guest("10.0.77.2", "Mia");
+            assert_eq!(host_away("10.0.77.2"), None, "never attached, never left");
+            *s.0.alone_since.lock().unwrap() = Some(Instant::now() - Duration::from_secs(90));
+            assert!(host_away("10.0.77.2").unwrap() >= Duration::from_secs(90));
+            assert_eq!(host_away("10.0.77.9"), None, "another console");
+            let url = serve().await;
+            let (mut c, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
+            c.send(TMsg::Text(ATTACH.into())).await.unwrap();
+            c.send(TMsg::Text(r#"{"stop":true}"#.into())).await.unwrap();
+            let asked = async {
+                loop {
+                    match c.next().await {
+                        Some(Ok(TMsg::Text(t))) => {
+                            let v: serde_json::Value = serde_json::from_str(t.as_str()).unwrap();
+                            if v["stage"] == "confirm_friends" {
+                                return v;
+                            }
+                        }
+                        Some(Ok(_)) => {}
+                        other => panic!("closed: {other:?}"),
+                    }
+                }
+            };
+            let v = tokio::time::timeout(Duration::from_secs(3), asked)
+                .await
+                .expect("asked");
+            assert_eq!(v["friends"], serde_json::json!(["Mia"]));
+            assert!(!s.0.stop.load(Ordering::Relaxed));
+            assert_eq!(host_away("10.0.77.2"), None, "a page is attached");
+            c.send(TMsg::Text(r#"{"stop":true,"confirm_friends":true}"#.into()))
+                .await
+                .unwrap();
+            let stopped = async {
+                while !s.0.stop.load(Ordering::Relaxed) {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(3), stopped)
+                .await
+                .expect("stopped");
+            crate::join::test_close_party("10.0.77.2");
+            drop(c);
+        }
+
         /// A session told to stop is not joined: a start hears "busy, look again", a page coming
         /// back that it has gone. Attaching used to end with it, a minute later, with no word.
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -3500,8 +4752,23 @@ mod tests {
     fn remote_play_switched_off_has_its_own_code() {
         let e = anyhow::anyhow!("session init refused (HTTP 403): 80108b12");
         assert_eq!(error_status(&e)["code"], "rp_off");
-        let e = anyhow::anyhow!("session init refused (HTTP 403): 80108b26");
+        let e = anyhow::anyhow!("session init refused (HTTP 403): 80108b99");
         assert_eq!(error_status(&e)["code"], "refused");
+    }
+
+    #[test]
+    fn a_pairing_the_console_forgot_has_its_own_code() {
+        // #1009: after a PS5 reset, session init answers 403 with 80108b26.
+        for reason in ["80108b26", "80108B26", "80108b02"] {
+            let e = anyhow::anyhow!("session init refused (HTTP 403): {reason}");
+            assert_eq!(error_status(&e)["code"], "pairing_unknown", "{reason}");
+        }
+        // The same numbers outside session init (a pairing attempt) are not this.
+        let e = anyhow::anyhow!("registration failed (HTTP 403): x (reason 80108b02)");
+        assert_ne!(error_status(&e)["code"], "pairing_unknown");
+        // Other refusals stay as they were.
+        let e = anyhow::anyhow!("session init refused (HTTP 403): 80108b12");
+        assert_eq!(error_status(&e)["code"], "rp_off");
     }
 
     #[test]
@@ -3546,6 +4813,58 @@ mod tests {
         live.need_key.store(false, Ordering::Relaxed);
         assert!(sink.video(KEY, false));
         assert_eq!(kinds(&mut vr), ["bin1"]);
+    }
+
+    #[test]
+    fn a_player_whose_app_asks_for_timing_gets_kind_7_and_other_players_kind_1() {
+        let live = Arc::new(Live::new("h".into(), false, DEFAULT_KEEP_ALIVE));
+        let mut sink = Sink {
+            live: live.clone(),
+            t0: Instant::now(),
+        };
+        let player = |id: u64, timing: bool| {
+            let (tx, other) = mpsc::channel(SPECTATOR_QUEUE);
+            let (vtx, video) = mpsc::channel(4);
+            live.add_spectator(
+                Spectator {
+                    video: Some(vtx.clone()),
+                    need_key: false,
+                    timing,
+                    ..Spectator::watcher(id, tx)
+                },
+                Some(&vtx),
+            );
+            (video, other)
+        };
+        let (mut timed, _o1) = player(1, true);
+        let (mut plain, _o2) = player(2, false);
+        let before = engine_us();
+        assert!(sink.video(KEY, false));
+        let after = engine_us();
+        let Ok(Message::Binary(b)) = timed.try_recv() else {
+            panic!("no timed video");
+        };
+        assert_eq!(b[0], KIND_VIDEO_TIMED);
+        let t = u64::from_be_bytes(b[1..9].try_into().unwrap());
+        assert!((before..=after).contains(&t));
+        assert_eq!(&b[9..], KEY);
+        let Ok(Message::Binary(w)) = plain.try_recv() else {
+            panic!("no plain video");
+        };
+        assert_eq!(w[0], 1);
+        assert_eq!(&w[1..], KEY);
+    }
+
+    #[test]
+    fn the_codec_a_player_is_told_says_hdr() {
+        let _g = LIVE_TEST_LOCK.blocking_lock();
+        let live = Arc::new(Live::new("10.0.0.41".into(), true, DEFAULT_KEEP_ALIVE));
+        live.hdr.store(true, Ordering::Relaxed);
+        live.bitrate_kbps.store(20_000, Ordering::Relaxed);
+        *LIVE.lock().unwrap() = Some(live);
+        assert_eq!(live_video("10.0.0.41"), Some(("h265_hdr", 20_000)));
+        assert_eq!(live_video("10.0.0.42"), None);
+        *LIVE.lock().unwrap() = None;
     }
 
     #[test]
@@ -3614,6 +4933,57 @@ mod tests {
         )
         .unwrap();
         assert!(s.dualsense);
+    }
+
+    /// #1009, #1013: what the console sent for the controller, the strengths its settings ask
+    /// for, and every effect that did not go to the page, by why.
+    #[test]
+    fn the_session_counts_the_controller_effects_the_console_sent() {
+        let live = Arc::new(Live::new("h".into(), false, Duration::from_secs(60)));
+        let mut sink = Sink {
+            live: live.clone(),
+            t0: Instant::now(),
+        };
+        // No page yet: the effects go nowhere.
+        sink.haptics(&[0u8; 120]);
+        let (vt, _vr) = mpsc::channel(8);
+        let (ct, mut cr) = mpsc::channel(3);
+        live.attach(vt, ct, false);
+        let _ = take_all(&mut cr);
+        sink.trigger_effects((0x21, [1; 10]), (0x05, [0; 10]));
+        sink.trigger_effects((0x05, [0; 10]), (0x00, [0; 10]));
+        sink.dualsense_intensity(1, 0);
+        sink.light_bar([0, 0, 64]);
+        sink.rumble(10, 20);
+        // The page's queue (3) is full by now: these are dropped.
+        sink.haptics(&[0u8; 120]);
+        sink.haptics(&[0u8; 120]);
+        let _ = take_all(&mut cr);
+        live.page_off.store(true, Ordering::Relaxed);
+        sink.haptics(&[0u8; 120]);
+        sink.trigger_effects((0x26, [2; 10]), (0x26, [2; 10]));
+        let v = live.pad_fx.json();
+        assert_eq!(v["triggers"], 3);
+        assert_eq!(v["triggers_engaged"], 2);
+        assert_eq!(v["haptics"], 4);
+        assert_eq!(v["rumble"], 1);
+        assert_eq!(v["light"], 1);
+        assert_eq!(v["light_last"], serde_json::json!([0, 0, 64]));
+        assert_eq!(v["intensity"], 1);
+        assert_eq!(v["haptics_setting"], "strong");
+        assert_eq!(v["triggers_setting"], "off");
+        assert_eq!(v["not_sent_no_page"], 1);
+        // Two triggers and the strengths filled the queue of 3; rumble and two haptics found it
+        // full (the light bar too, which is not counted: it is no effect on the pad's own).
+        assert_eq!(v["not_sent_queue_full"], 3);
+        assert_eq!(v["not_sent_picture_off"], 2);
+        // A fresh session says nothing came: no settings, no colour.
+        let fresh = Live::new("h".into(), false, Duration::from_secs(60))
+            .pad_fx
+            .json();
+        assert_eq!(fresh["triggers"], 0);
+        assert!(fresh["triggers_setting"].is_null());
+        assert!(fresh["light_last"].is_null());
     }
 
     #[test]
@@ -3766,6 +5136,8 @@ mod tests {
         let (vt, mut vr, ct, _cr) = page();
         live.attach(vt, ct, false);
         sink.wants_keyframe();
+        // Waiting for its first keyframe is no skip.
+        sink.video(DELTA, false);
         sink.video(KEY, false);
         for _ in 0..VIDEO_QUEUE + 3 {
             sink.video(DELTA, false);
@@ -3776,6 +5148,13 @@ mod tests {
         assert!(kinds(&mut vr).is_empty(), "deltas wait for the keyframe");
         sink.video(KEY, false);
         assert_eq!(kinds(&mut vr).len(), 1);
+        // `page_skips` counts every picture skipped: the four that did not fit (the keyframe and
+        // VIDEO_QUEUE - 1 deltas did; the first of the four finds the queue full, the other three
+        // wait for the keyframe), then the one more delta.
+        assert_eq!(live.dropped.load(Ordering::Relaxed), 5);
+        // Caught up: a delta now goes through and counts nothing.
+        sink.video(DELTA, false);
+        assert_eq!(live.dropped.load(Ordering::Relaxed), 5);
     }
 
     #[test]

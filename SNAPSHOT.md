@@ -1,6 +1,6 @@
 # SNAPSHOT
 
-Last updated: 2026-11-27. Upstream phantomptr/ps5upload v12.6.42 / c35ad94f.
+Last updated: 2026-12-06. Upstream phantomptr/ps5upload v13.1.10 / 44dcf7be.
 
 The Rust engine and React client retain this fork's PKG output folder and installer.
 Convert Games now opens the Zstd NAS converter; Workshop remains alongside it.
@@ -23,7 +23,7 @@ standalone converter worker. engine/compose.yaml documents the mounts.
 
 Docker is the only automatic build workflow. The old LZ4-only watcher has been removed.
 Local checks: TypeScript, Vite, Python codec/default/source-retention tests, UI script
-syntax. The cloud sandbox can run the Rust tests: BearSSL from the crates.io bearssl-sys crate (lib/BearSSL) copied into third_party/bearssl, never committed. Fork routes sit sorted in mcp/catalog_routes.rs; api/openapi.json comes from ps5upload-apidoc.
+syntax. The cloud sandbox can run the Rust tests (BearSSL is vendored in third_party/bearssl since upstream 13.x; build ps5upload-unrar first for the RAR tests; IPv6 and hub tests fail only for lack of IPv6 there). Fork routes sit sorted in mcp/catalog_routes.rs; api/openapi.json comes from ps5upload-apidoc.
 
 Trail-code 0.29.0: refreshed local code map (3555 files), with current Zstd-only
 learnings in .trail/learnings. The generated map stays in ignored .trail/cache/.

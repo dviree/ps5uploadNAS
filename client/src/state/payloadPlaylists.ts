@@ -24,7 +24,7 @@ import { useConnectionsStore } from "./connections";
 import { payloadSendRefusalText } from "../lib/payloadSendRefusal";
 import { log } from "./logs";
 import { trStatic } from "../lib/trStatic";
-import { importedPlaylists, type PlaylistExport } from "../lib/playlistShare";
+import { importedPlaylists, withOwnTargetsOnly, type PlaylistExport } from "../lib/playlistShare";
 import {
   appendStep,
   consolePathOf,
@@ -129,7 +129,10 @@ interface PlaylistState {
   setAutoLoader: (patch: Partial<AutoLoaderConfig>) => void;
   /** Add an exported set's playlists beside these (new ids, names kept apart). Its auto-loader
    *  choice is taken only when none is set here. Returns how many playlists were added. */
-  importPlaylists: (doc: PlaylistExport) => number;
+  /** Adds the file's playlists. `ownHosts` are this user's consoles: a step address that is not
+   *  one of them is left out, and the file never turns the auto-loader on. Answers how many
+   *  playlists came in and how many steps lost an address. */
+  importPlaylists: (doc: PlaylistExport, ownHosts: readonly string[]) => { added: number; dropped: number };
 }
 
 const SAVE_DEBOUNCE_MS = 300;
@@ -153,6 +156,9 @@ export function runStatusForHost(
 function newId(): string {
   return randomHexId();
 }
+
+/** The saved document being read (see `hydrate`). */
+let hydrating: Promise<void> | null = null;
 
 export const usePayloadPlaylistsStore = create<PlaylistState>((set, get) => {
   // Per-console generation counters (shared lib/runGen). Lazily created per
@@ -213,22 +219,30 @@ export const usePayloadPlaylistsStore = create<PlaylistState>((set, get) => {
         set({ loaded: true });
         return;
       }
-      try {
-        const doc = await payloadPlaylistsLoad<Partial<PlaylistDocument>>();
-        set({
-          playlists: doc.playlists ?? [],
-          autoLoader: { ...DEFAULT_AUTO_LOADER, ...(doc.autoLoader ?? {}) },
-          loaded: true,
-        });
-      } catch (e) {
-        // load_json_or_default returns {} for missing file, so a
-        // throw here means real corruption. Log + fall through to
-        // empty state so the user can rebuild — the alternative
-        // (blocking the screen with an error) hides every other
-        // payload feature behind a recoverable issue.
-        log.error("playlist", `hydrate failed: ${e instanceof Error ? e.message : String(e)}`);
-        set({ loaded: true });
-      }
+      // Once: the app loads it at startup and Payloads › Send asks again when it opens, and a
+      // second read finishing later would put the file back over a change made in between.
+      if (get().loaded) return;
+      hydrating ??= (async () => {
+        try {
+          const doc = await payloadPlaylistsLoad<Partial<PlaylistDocument>>();
+          set({
+            playlists: doc.playlists ?? [],
+            autoLoader: { ...DEFAULT_AUTO_LOADER, ...(doc.autoLoader ?? {}) },
+            loaded: true,
+          });
+        } catch (e) {
+          // load_json_or_default returns {} for missing file, so a
+          // throw here means real corruption. Log + fall through to
+          // empty state so the user can rebuild — the alternative
+          // (blocking the screen with an error) hides every other
+          // payload feature behind a recoverable issue.
+          log.error("playlist", `hydrate failed: ${e instanceof Error ? e.message : String(e)}`);
+          set({ loaded: true });
+        } finally {
+          hydrating = null;
+        }
+      })();
+      await hydrating;
     },
 
     createPlaylist(name) {
@@ -409,8 +423,13 @@ export const usePayloadPlaylistsStore = create<PlaylistState>((set, get) => {
                   p.id === id
                     ? {
                         ...p,
+                        // Only the step this was resolved for: steps removed or moved while the
+                        // run was going (it may run on another console than the one on screen)
+                        // would put this file on a different step, for good.
                         steps: p.steps.map((st, idx) =>
-                          idx === i ? { ...st, path: sendPath } : st,
+                          idx === i && st.payloadId === step.payloadId && st.path === step.path
+                            ? { ...st, path: sendPath }
+                            : st,
                         ),
                       }
                     : p,
@@ -510,9 +529,10 @@ export const usePayloadPlaylistsStore = create<PlaylistState>((set, get) => {
       scheduleSave();
     },
 
-    importPlaylists(doc) {
+    importPlaylists(doc, ownHosts) {
       const s = get();
-      const { playlists, idMap } = importedPlaylists(s.playlists, doc.playlists, newId, Date.now());
+      const mine = withOwnTargetsOnly(doc.playlists, ownHosts);
+      const { playlists, idMap } = importedPlaylists(s.playlists, mine.playlists, newId, Date.now());
       const here = s.autoLoader;
       const there = doc.autoLoader;
       const adopt = !!there && here.playlistId === null && here.bringUpPlaylistId === null;
@@ -520,7 +540,9 @@ export const usePayloadPlaylistsStore = create<PlaylistState>((set, get) => {
         playlists: s.playlists.concat(playlists),
         autoLoader: adopt
           ? {
-              enabled: there.enabled,
+              // Never on because a file said so (and not left on to run the file's playlist
+              // unattended): the user turns it on after looking at what came in.
+              enabled: false,
               playlistId: there.playlistId ? (idMap.get(there.playlistId) ?? null) : null,
               bringUpPlaylistId: there.bringUpPlaylistId ? (idMap.get(there.bringUpPlaylistId) ?? null) : null,
               // Each console's choice is this device's (its consoles, its playlist ids).
@@ -529,7 +551,7 @@ export const usePayloadPlaylistsStore = create<PlaylistState>((set, get) => {
           : here,
       });
       scheduleSave();
-      return playlists.length;
+      return { added: playlists.length, dropped: mine.dropped };
     },
   };
 });

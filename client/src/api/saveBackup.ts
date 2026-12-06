@@ -13,6 +13,10 @@ export interface SaveBackupSettings {
   interval_minutes?: number;
   /** Consoles to back up (bare IPs). */
   hosts: string[];
+  /** Consoles the person left out of the automatic backups (#1047): sending the console list
+   *  again never puts one back. An engine before 13.0.17 leaves it out (it backs up every
+   *  console it is given). */
+  skipped_hosts?: string[];
   /** Backup folders used before `dir`: their backups still list and restore. */
   old_dirs?: string[];
   /** A drive in the PS5 itself (`/mnt/ext0` M.2, `/mnt/usb0` USB) that also gets a copy of each
@@ -54,12 +58,22 @@ export interface ConsoleCopyStatus {
   note: string | null;
 }
 
+/** A Back up now still open on the engine: `saving` (into the backup folder), then, with a PS5
+ *  drive chosen for copies, `copying` and `checking` on that `drive` (#1039). */
+export interface NowStep {
+  title_id: string;
+  user_id: number;
+  step: string;
+  drive?: string | null;
+}
+
 /** A PS5 drive a copy of each backup can go to (never the internal storage). */
 export interface ConsoleDrive {
-  /** `/mnt/ext0`, `/mnt/usb1` … */
+  /** `/data`, `/mnt/ext0`, `/mnt/usb1` … */
   path: string;
-  /** `ext`: M.2 / extended storage; `usb`: a USB drive. */
-  kind: "ext" | "usb";
+  /** `internal`: the PS5's own storage; `ext`: M.2 / extended storage; `usb`: a USB drive. An
+   *  engine before 12.6.44 offers no `internal`. */
+  kind: "internal" | "ext" | "usb";
   total_bytes: number;
   free_bytes: number;
 }
@@ -91,6 +105,9 @@ export interface SaveBackupFile {
   size: number;
   /** `snap`: taken while the game ran (Play › Game › Snapshot). */
   tag?: string;
+  /** The PS5 it was made on (its id), when it is kept in that console's own folder. Left out for
+   *  one made before backups were kept per PS5, or by a PS5 that did not say which it is. */
+  made_on?: string;
 }
 
 /** Takes or restores a backup before it answers. */
@@ -122,13 +139,18 @@ export interface ServerBackupSettings {
   /** `remote://<connection-id>/<folder>`; "" when none is chosen. */
   target: string;
   every_hours: number;
+  /** Minutes between passes (10 to 10080); 0: `every_hours`. Absent from an older engine. */
+  every_minutes?: number;
   keep: number;
   /** Consoles to back up (bare IPs); empty: every console. */
   hosts: string[];
   /** Console users to back up; empty: every user. */
   users: number[];
-  /** A drive in the PS5 itself (`/mnt/ext0` M.2, `/mnt/usb0` USB) that also gets a copy of each
-   *  backup (#885); "" for none. An engine before 12.6.16 leaves it out (it can't). */
+  /** Console users left out, whatever `users` says: "every user but these" without a list of
+   *  everyone else on every console. An engine before 13.0.3 leaves it out. */
+  users_skip?: number[];
+  /** A drive in the PS5 itself (`/data` internal, `/mnt/ext0` M.2, `/mnt/usb0` USB) that also
+   *  gets a copy of each backup (#885); "" for none. An engine before 12.6.16 leaves it out. */
   console_drive?: string;
   /** Versions of each save kept on that drive; 0: as many as `keep`. */
   console_keep?: number;
@@ -358,8 +380,16 @@ export interface Ps2Save {
 export const saveBackupApi = {
   view: () => call<SaveBackupView>(""),
   /** `add_hosts`/`remove_hosts` change the console list by what this client knows of its own
-   *  roster: several clients can share one engine. */
-  set: (patch: Partial<SaveBackupSettings> & { add_hosts?: string[]; remove_hosts?: string[] }) =>
+   *  roster: several clients can share one engine. `include_hosts`/`skip_hosts` are the person
+   *  turning a console on or off (#1047); only turning one on starts a backup at once. */
+  set: (
+    patch: Partial<SaveBackupSettings> & {
+      add_hosts?: string[];
+      remove_hosts?: string[];
+      include_hosts?: string[];
+      skip_hosts?: string[];
+    },
+  ) =>
     call<SaveBackupView>("", { method: "PUT", body: JSON.stringify(patch) }),
   runNow: () => call<SaveBackupView>("/run", { ...LONG, method: "POST" }),
   list: async (titleId: string) =>
@@ -368,7 +398,16 @@ export const saveBackupApi = {
     call<{ ok: boolean }>("/restore", { ...LONG, method: "POST", body: JSON.stringify(req) }),
   /** Put a backup `.zip` on this computer back, with the same refusals, backup first and putting
    *  back on failure as `restore`. */
-  restoreFile: (req: { addr: string; title_id: string; zip: string; save_path: string; user_id: number }) =>
+  restoreFile: (req: {
+    addr: string;
+    title_id: string;
+    zip: string;
+    save_path: string;
+    user_id: number;
+    /** Whose save the backup is, when its USB folder says: one of another user (a factory reset
+     *  makes new ones), or any going to a user with no save of the game, is made theirs. */
+    from_user?: number;
+  }) =>
     call<{ ok: boolean }>("/restore-file", { ...LONG, method: "POST", body: JSON.stringify(req) }),
   /** What to write in a backup zip the app makes itself, so a restore can tell which PS5 and user
    *  it came from. "" when that can't be said: a backup is never held up for it. */
@@ -398,15 +437,21 @@ export const saveBackupApi = {
     (await call<{ drives: ConsoleDrive[] }>(`/console/drives?addr=${encodeURIComponent(addr)}`)).drives,
   /** A game's backup copies on the chosen PS5 drive of the console `addr` (bare IP). */
   consoleList: (addr: string, titleId: string) =>
-    call<{ drive: string; kind: "ext" | "usb" | ""; backups: SaveBackupFile[] }>(
+    call<{ drive: string; kind: "internal" | "ext" | "usb" | ""; backups: SaveBackupFile[] }>(
       `/console/list?addr=${encodeURIComponent(addr)}&title_id=${encodeURIComponent(titleId)}`,
     ),
   /** Put a backup copy on the PS5 drive back, as `restore` does (the save there now kept first). */
   consoleRestore: (req: { addr: string; title_id: string; file: string; save_path: string; user_id: number }) =>
     call<{ ok: boolean }>("/console/restore", { ...LONG, method: "POST", body: JSON.stringify(req) }),
-  /** The newest backup of each game and user in the backup folder. */
-  latest: async () =>
-    (await call<{ latest: Array<{ title_id: string; user_id: number; stamp: string }> }>("/latest")).latest,
+  /** The newest backup of each game and user in the backup folder, and what each Back up now
+   *  still open on the engine is doing (none from an older engine). */
+  latest: async () => {
+    const r = await call<{
+      latest: Array<{ title_id: string; user_id: number; stamp: string }>;
+      busy?: NowStep[];
+    }>("/latest");
+    return { latest: r.latest, busy: r.busy ?? [] };
+  },
   /** Switch emulators' saves on a console (bare IP): none when neither has saved. */
   switchSaves: (addr: string) =>
     call<{ saves: SwitchSave[]; running: boolean | null }>(`/switch?addr=${encodeURIComponent(addr)}`),

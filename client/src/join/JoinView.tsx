@@ -1,8 +1,8 @@
-import { useEffect, useRef, useState } from "react";
-import { Expand, EyeOff, Gamepad2, LogOut, Minimize, MoreHorizontal, RotateCw, Users, Volume2, VolumeX } from "lucide-react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { Expand, Eye, EyeOff, Gamepad2, LogOut, Minimize, MoreHorizontal, RotateCw, Users, Volume2, VolumeX } from "lucide-react";
 
 import type { JoinStage } from "../lib/joinClient";
-import { delayTone, playerColor, type JoinStatus } from "../lib/joinProtocol";
+import { playerColor, type JoinStatus } from "../lib/joinProtocol";
 import { safeGetItem, safeSetItem } from "../lib/safeStorage";
 import {
   HomeScreenTip,
@@ -20,13 +20,17 @@ import { isWeak8BitDo, padPlatform, type PadKind } from "../lib/padMappings";
 import { padKind } from "../lib/padProfiles";
 import { EightBitDoHint } from "../screens/Play/PadHint";
 import { TouchControls } from "../screens/Play/TouchControls";
+import { PsButton } from "../screens/Play/PsButton";
+import { PS_GLYPH } from "../lib/psButton";
 import { useTr } from "../state/lang";
-import { devicePad, useJoinSession, type JoinSession } from "./session";
+import { devicePad, useJoinSession, type JoinSession, type JoinSnapshot } from "./session";
 import { useAutoHide, usePickHint } from "./autoHide";
 import { PadCheck } from "./PadCheck";
 import { OpenOnWifi } from "./OpenOnWifi";
 import type { NetPath } from "./netPath";
+import { tierLabel, tierOfMs, toneOfTier } from "./routeTier";
 import { clock } from "../lib/clockText";
+import { ROOM_STRIP_W } from "./roomStrip";
 
 type Tr = ReturnType<typeof useTr>;
 
@@ -41,6 +45,17 @@ export function showsGuide(o: { player: number; guided: boolean; movedOff: boole
   return o.player !== STREAM_SEAT && (!o.guided || o.movedOff) && !o.reconnecting;
 }
 
+/** A guest from the Rooms list or a room code, let in with no controller until the host chooses
+ *  the profile they play as (13.1.10): a calm wait, not an error; null otherwise. */
+export function waitProfileText(tr: Tr, s: Pick<JoinStatus, "waitProfile"> | null, viewer = false): string | null {
+  if (viewer || !s?.waitProfile) return null;
+  return tr(
+    "join_wait_profile",
+    undefined,
+    "Waiting for the host to pick a profile for you. You'll be able to play as soon as they do.",
+  );
+}
+
 /** 42 → "0:42". */
 export { clock };
 
@@ -49,10 +64,10 @@ export { clock };
  *  instead, said more firmly once it happened; null when nothing is being picked. */
 export function pickWarning(
   tr: Tr,
-  s: Pick<JoinStatus, "state" | "moveFirst" | "hostUser" | "tookHost"> | null,
+  s: (Pick<JoinStatus, "state" | "moveFirst" | "hostUser" | "tookHost"> & { waitProfile?: boolean }) | null,
   host: string,
 ): string | null {
-  if (!s || !(s.state === "picking_user" || s.moveFirst)) return null;
+  if (!s || s.waitProfile || !(s.state === "picking_user" || s.moveFirst)) return null;
   if (s.tookHost)
     return tr(
       "join_took_host",
@@ -95,29 +110,42 @@ function seatTakenText(tr: Tr, host: string): string {
 
 /** The message for a guest who is not (or no longer) in the game. `internet`: an internet invite
  *  (WebRTC), where "the same network" is not the advice. */
-export function endText(tr: Tr, stage: JoinStage, host: string, internet = false): string {
+export function endText(tr: Tr, stage: JoinStage, host: string, internet = false, watch = false, room = false): string {
   if (stage.kind === "refused") {
+    // Asked to watch: "full" is about the viewers' places.
+    if (watch && stage.why === "full") return tr("join_watch_full", undefined, "No more viewers fit in this room right now.");
     switch (stage.why) {
+      case "no_viewers":
+        return tr("join_no_viewers", undefined, "This room doesn't take viewers.");
       case "key":
         return tr("join_refused_key", { host }, `This invite has expired. Ask ${host} for a new link.`);
       case "expired":
         return tr("join_refused_expired", { host }, `Your place in the game was lost. Ask ${host} to let you in again.`);
       case "full":
-        return tr("join_refused_full", undefined, "The game is full: four players already.");
+        // The room's own size, when the engine says it (a room can take 2 to 4).
+        return stage.allowed && stage.allowed > 1
+          ? tr("join_refused_full_n", { n: stage.allowed }, `The game is full: ${stage.allowed} players already.`)
+          : tr("join_refused_full_now", undefined, "The game is full.");
       case "denied":
         return tr("join_refused_denied", { host }, `${host} didn't let you in this time.`);
       case "no_answer":
         return tr("join_refused_no_answer", { host }, `${host} didn't answer in time. Tell ${host}, then try again.`);
       case "closed":
-        return tr("join_refused_closed", { host }, `${host} isn't hosting Play Together right now.`);
+        return tr("join_refused_closed", { host }, `${host} isn't hosting a Play Room right now.`);
       case "old_helper":
-        return tr("join_refused_old_helper", { host }, `${host}'s PS5 needs an updated helper for Play Together.`);
+        return tr("join_refused_old_helper", { host }, `${host}'s PS5 needs an updated helper for Play Rooms.`);
       case "not_playing":
         return tr("join_refused_not_playing", { host }, `${host} isn't playing right now. Ask ${host} to start Play first.`);
       case "unreachable":
         return tr("join_refused_unreachable", { host }, `${host}'s computer couldn't reach their PS5. Try again in a moment.`);
       case "slow_down":
-        return tr("join_refused_slow_down", undefined, "Too many wrong codes. Wait a minute, then try again.");
+        return tr("join_refused_slow_down", undefined, "Too many wrong room codes. Wait a minute, then try again.");
+      case "busy":
+        return tr("join_refused_busy", undefined, "Too many people are asking to join this room right now. Try again in a moment.");
+      case "already_asking":
+        return tr("join_refused_already_asking", { host }, `You're already asking ${host} from this device. Wait for their answer.`);
+      case "code":
+        return tr("room_no_code", undefined, "That room code didn't work.");
       case "address":
         return tr(
           "join_refused_address",
@@ -126,6 +154,25 @@ export function endText(tr: Tr, stage: JoinStage, host: string, internet = false
         );
       case "seat_taken":
         return seatTakenText(tr, host);
+      // Play Rooms (design 8): the same words on every surface.
+      case "locked":
+        return tr("room_no_locked", undefined, "The room isn't taking players right now.");
+      case "host_away":
+        return tr("room_no_host_away", undefined, "Your host isn't there to answer right now.");
+      case "password":
+        return stage.triesLeft != null
+          ? tr("room_no_password_left", { n: stage.triesLeft }, `Wrong password. ${stage.triesLeft} tries left.`)
+          : tr("room_no_password", undefined, "Wrong password.");
+      case "locked_out":
+        return tr("room_no_locked_out", undefined, "Too many tries. Try again in 10 minutes.");
+      case "not_listed":
+        return tr("room_no_closed", undefined, "This room is closed.");
+      case "old":
+        return tr("room_no_old", undefined, "Update to join (needs PS5Upload 13.0.0 or newer).");
+      case "name_taken":
+        return stage.suggest
+          ? tr("room_name_taken_suggest", { name: stage.suggest }, `Someone in this room already has your name. Join as ${stage.suggest}?`)
+          : tr("room_no_name_taken", undefined, "Someone in this room already has that name.");
       default:
         return tr("join_refused_other", { host }, `${host} didn't let you in.`);
     }
@@ -135,7 +182,9 @@ export function endText(tr: Tr, stage: JoinStage, host: string, internet = false
       case "kicked":
         return tr("join_ended_kicked", { host }, `${host} took you out of the game.`);
       case "closed":
-        return tr("join_ended_closed", { host }, `${host} closed Play Together.`);
+        return tr("room_ended_closed", { host }, `${host} closed the room.`);
+      case "removed":
+        return tr("room_ended_removed", { host }, `${host} removed you from the room.`);
       case "host_stopped":
         return tr("join_ended_host_stopped", undefined, "The host stopped playing.");
       case "replaced":
@@ -161,10 +210,61 @@ export function endText(tr: Tr, stage: JoinStage, host: string, internet = false
           undefined,
           "A direct connection isn't possible from this network (both sides' routers are strict). Try Wi-Fi instead of mobile data, or ask the host to turn on UPnP.",
         );
+      // The same, with the reason both ends worked out (lib/room/netWhy).
+      case "nd_guest_udp":
+        return tr(
+          "join_net_nd_guest_udp",
+          undefined,
+          "This network blocks the kind of connection games need (UDP). Office, school, hotel and some mobile networks do. Try another Wi-Fi, or mobile data.",
+        );
+      case "nd_host_udp":
+        return tr(
+          "join_net_nd_host_udp",
+          { host },
+          `${host}'s network blocks the kind of connection games need (UDP). Ask them to try another network.`,
+        );
+      case "nd_both_strict":
+        return tr(
+          "join_net_nd_both_strict",
+          { host },
+          `Your router and ${host}'s are both strict, so they can't reach each other. One side needs an open port: turn on UPnP on either router, or ask ${host} to forward their port. Tailscale on both sides works too.`,
+        );
+      case "nd_host_firewall":
+        return tr(
+          "join_net_nd_host_firewall",
+          { host },
+          `${host}'s router is open, but nothing reached their computer. Its firewall or security software is probably blocking PS5Upload. Ask ${host} to allow it.`,
+        );
+      case "nd_guest_firewall":
+        return tr(
+          "join_net_nd_guest_firewall",
+          undefined,
+          "Your router is open, but nothing reached this device. A firewall or security software here is probably blocking PS5Upload. Allow it, then try again.",
+        );
+      case "nd_host_strict":
+        return tr(
+          "join_net_nd_host_strict",
+          { host },
+          `${host}'s router is strict, so friends can't get through unless one side has an open port. Ask ${host} to turn on UPnP on their router or forward their port. Tailscale on both sides works too.`,
+        );
+      case "nd_guest_strict":
+        return tr(
+          "join_net_nd_guest_strict",
+          { host },
+          `Your router is strict, so you can only join a host with an open port. Ask ${host} to turn on UPnP on their router or forward their port, or try another network. Tailscale on both sides works too.`,
+        );
       case "no_room":
+        // A room knocked on (no invite): there is no link to ask for; the room closed.
+        if (room) return tr("room_no_closed", undefined, "This room is closed.");
         return tr("join_net_no_room", { host }, `This invite isn't open any more. Ask ${host} for a new link.`);
       case "net_full":
         return tr("join_net_full", { host }, `${host}'s game has no room for another friend right now. Try again in a moment.`);
+      case "too_many_seats":
+        return tr(
+          "join_too_many_seats",
+          undefined,
+          "Too many people from your network are already in this room. Ask one of them to leave, or join from another network.",
+        );
       case "no_hub":
         return tr("join_net_no_hub", undefined, "Couldn't reach the PS5Upload invite service. Check your internet connection, then try again.");
       case "offer":
@@ -175,6 +275,88 @@ export function endText(tr: Tr, stage: JoinStage, host: string, internet = false
   }
   return "";
 }
+
+/** A room's refusal that one more try can fix (design 3.5, 4.3): the suggested name, or the
+ *  password typed again. */
+function AgainWith({
+  stage,
+  onAgainWith,
+}: {
+  stage: Extract<JoinStage, { kind: "refused" }>;
+  onAgainWith: (o: { name?: string; password?: string }) => void;
+}) {
+  const tr = useTr();
+  const [pw, setPw] = useState("");
+  if (stage.why === "name_taken" && stage.suggest) {
+    return (
+      <button
+        type="button"
+        onClick={() => onAgainWith({ name: stage.suggest ?? undefined })}
+        className="rounded-full bg-white px-4 py-2 text-sm font-medium text-black"
+        data-testid="join-as-suggested"
+      >
+        {tr("room_join_as", { name: stage.suggest }, `Join as ${stage.suggest}`)}
+      </button>
+    );
+  }
+  if (stage.why === "password") {
+    return (
+      <form
+        className="flex gap-2"
+        onSubmit={(e) => {
+          e.preventDefault();
+          if (pw.length >= 4) onAgainWith({ password: pw });
+        }}
+      >
+        <input
+          type="password"
+          value={pw}
+          maxLength={64}
+          autoComplete="current-password"
+          onChange={(e) => setPw(e.target.value)}
+          aria-label={tr("room_password", undefined, "Password")}
+          placeholder={tr("room_password", undefined, "Password")}
+          className="rounded-lg border border-white/15 bg-black px-3 py-2 text-sm text-white outline-none focus:border-white/50"
+          data-testid="join-password-again"
+        />
+        <button
+          type="submit"
+          disabled={pw.length < 4}
+          className="rounded-full bg-white px-4 py-2 text-sm font-medium text-black disabled:opacity-40"
+          data-testid="join-password-again-go"
+        >
+          {tr("room_ask_again", undefined, "Ask again")}
+        </button>
+      </form>
+    );
+  }
+  return null;
+}
+
+/** What a viewer or a moved guest is told in a line, read out by a screen reader: the host gave
+ *  them a seat or moved them to watching, and what became of their ask for a seat. The newest of
+ *  the two; null: nothing to say. */
+export function roleNote(tr: Tr, snap: Pick<JoinSnapshot, "moved" | "seatAsk">): string | null {
+  const { moved, seatAsk: ask } = snap;
+  if (moved && (!ask || moved.n > ask.n)) {
+    return moved.player > 0
+      ? tr("join_seat_now", { n: moved.player }, `You have a seat now: Player ${moved.player}`)
+      : tr("join_watch_now", undefined, "You're watching now. Your controller is off.");
+  }
+  if (!ask) return null;
+  if (ask.ok) return tr("join_seat_asked_short", undefined, "Asked for a seat");
+  if (ask.why === "full") return tr("join_seat_full", undefined, "No seat is free right now.");
+  // The host's "not now": the ask is over; another may be made after a while (slow_down says when).
+  if (ask.why === "not_now") return tr("join_seat_not_now", undefined, "The host said not now.");
+  if (ask.why === "slow_down") {
+    const s = Math.max(1, ask.s ?? 1);
+    return tr("room_refused_slow", { s }, `Slow down. Try again in ${s} s.`);
+  }
+  return tr("room_err_engine", undefined, "That didn't work. Try again.");
+}
+
+/** How long a line of [`roleNote`] stays on show. */
+export const ROLE_NOTE_MS = 6000;
 
 /** A ticking clock while `on` (for countdowns). */
 function useNow(on: boolean): number {
@@ -197,10 +379,12 @@ interface PadReady {
   weak8BitDo: boolean;
 }
 
-/** A controller connected to this device, and whether a button is held (the test press). */
-function usePadReady(): PadReady {
-  const [state, setState] = useState<PadReady>({ ready: false, pressed: false, id: null, kind: null, weak8BitDo: false });
+/** A controller connected to this device, and whether a button is held (the test press). Not
+ *  while `on` is false (a viewer): no controller is looked for or read. */
+function usePadReady(on: boolean): PadReady {
+  const [state, setState] = useState<PadReady>(NO_PAD);
   useEffect(() => {
+    if (!on) return setState(NO_PAD);
     const read = () => {
       const first = gamepadsOf(typeof navigator === "undefined" ? undefined : navigator).find((g): g is Gamepad => !!g?.connected);
       const ready = !!first;
@@ -224,9 +408,11 @@ function usePadReady(): PadReady {
       window.removeEventListener("gamepadconnected", read);
       window.removeEventListener("gamepaddisconnected", read);
     };
-  }, []);
+  }, [on]);
   return state;
 }
+
+const NO_PAD: PadReady = { ready: false, pressed: false, id: null, kind: null, weak8BitDo: false };
 
 /** A press on the on-screen controller (its buttons, sticks, touchpad, menu), not the picture. */
 function onController(t: EventTarget | null): boolean {
@@ -318,9 +504,11 @@ export function JoinView({
   inApp = false,
   onLeave,
   onAgain,
+  onAgainWith,
   onFullscreen,
   lanUrl = null,
   hubDown = false,
+  roomExtras = null,
 }: {
   session: JoinSession;
   inApp?: boolean;
@@ -333,6 +521,10 @@ export function JoinView({
   onLeave: () => void;
   /** Ask to join again (a new ask, no saved place). */
   onAgain: () => void;
+  /** Play Rooms: ask again with another name (the room's suggestion) or a password typed again. */
+  onAgainWith?: (o: { name?: string; password?: string }) => void;
+  /** Play Rooms: the room strip, chat and voice drawn over the game (RoomOverlay), or null. */
+  roomExtras?: React.ReactNode;
   /** Full screen on or off; the page asks the browser, the app its window. */
   onFullscreen?: (on: boolean) => Promise<void> | void;
 }) {
@@ -348,12 +540,35 @@ export function JoinView({
   const homeTip = useHomeScreenTip();
   const [guided, setGuided] = useState(() => safeGetItem(GUIDED_KEY) === "1");
   const [portrait, setPortrait] = useState(() => typeof window !== "undefined" && window.innerHeight > window.innerWidth);
-  const pad = usePadReady();
+  // Watching (no seat): no controller of any kind, here or on the screen.
+  const viewer = snap.viewer;
+  const pad = usePadReady(!viewer);
   const [checking, setChecking] = useState(false);
+  useEffect(() => {
+    if (viewer) setChecking(false);
+  }, [viewer]);
+  // A viewer may wait a few seconds for the first picture (the next keyframe).
+  const [pictured, setPictured] = useState(false);
+  useEffect(() => {
+    if (!viewer || pictured) return;
+    const t = window.setInterval(() => session.pictured && setPictured(true), 300);
+    return () => window.clearInterval(t);
+  }, [viewer, pictured, session]);
+  // The host moved them, or their ask for a seat was answered: said for a few seconds.
+  const noteText = roleNote(tr, snap);
+  const noteKey = Math.max(snap.moved?.n ?? 0, snap.seatAsk?.n ?? 0);
+  const [noteShown, setNoteShown] = useState(0);
+  useEffect(() => {
+    if (!noteKey) return;
+    setNoteShown(noteKey);
+    const t = window.setTimeout(() => setNoteShown(0), ROLE_NOTE_MS);
+    return () => window.clearTimeout(t);
+  }, [noteKey]);
   const reconnecting = stage.kind === "reconnecting";
   const now = useNow(reconnecting);
   const live = stage.kind === "joined" || reconnecting;
-  const picking = status?.state === "picking_user";
+  // Waiting for the host to choose their profile: no controller yet, nothing to pick on the TV.
+  const picking = status?.state === "picking_user" && !status.waitProfile;
   // Player 1 is the host's stream's own controller (#687): signed in as the host's PS5 user, so
   // there is no user to pick. Moved off it (the host needed it back, #720), the guide comes back.
   const livePlayer = stage.kind === "joined" || stage.kind === "reconnecting" ? stage.player : 0;
@@ -380,7 +595,10 @@ export function JoinView({
   // Only for a while (#916): when the console never tells us the pick happened (a pick made
   // some other way than PS then ✕), the hint would otherwise sit over the game for good.
   const pickHint = usePickHint(picking);
-  const chrome = useAutoHide(autoHide, reconnecting || (pickHint && !touch) || barHover || barFocus, touch);
+  // A viewer's touch screen has no controller on it: a tap shows the buttons, a quiet moment
+  // hides them, as with a mouse.
+  const touchPlay = touch && !viewer;
+  const chrome = useAutoHide(autoHide, reconnecting || (pickHint && !touch) || barHover || barFocus, touchPlay);
   const { poke } = chrome;
   const hold = useRef<{ id: number; x: number; y: number; timer: ReturnType<typeof setTimeout> } | null>(null);
   const endHold = () => {
@@ -393,12 +611,17 @@ export function JoinView({
   const hinted = useRef(false);
   useEffect(() => {
     // After the first-time guide card, which sits over the same spot.
-    if (!autoHide || !touch || chrome.shown || !guided || hinted.current) return;
+    if (!autoHide || !touchPlay || chrome.shown || !guided || hinted.current) return;
     hinted.current = true;
     setHoldHint(true);
+  }, [autoHide, touchPlay, chrome.shown, guided]);
+  // Its own timer: the buttons shown within the 6 s (a long press, as the hint says) must not
+  // cancel it, or the hint came back every time they were hidden, for the rest of the game.
+  useEffect(() => {
+    if (!holdHint) return;
     const t = setTimeout(() => setHoldHint(false), 6000);
     return () => clearTimeout(t);
-  }, [autoHide, touch, chrome.shown, guided]);
+  }, [holdHint]);
 
   useEffect(() => {
     if (!live) return;
@@ -426,11 +649,37 @@ export function JoinView({
     return () => window.removeEventListener("resize", update);
   }, []);
 
+  // The window's full screen, one ask at a time. Leaving it is not instant: Back and then OK on a
+  // TV's remote asked for it again while leaving was still under way, the ask was skipped (the
+  // page was still full screen), and the late fullscreenchange of leaving turned the game's full
+  // screen off again (below). An ask waits for the one before it; one with nothing before it goes
+  // at once, inside the key press or tap that a browser wants for full screen.
+  const fsAsks = useRef<{ busy: number; last: Promise<void> }>({ busy: 0, last: Promise.resolve() });
+  const askFullscreen = useCallback(
+    (next: boolean): Promise<void> => {
+      const q = fsAsks.current;
+      const ask = async () => {
+        try {
+          await onFullscreen?.(next);
+        } catch {
+          // Not allowed here: the picture still fills the window.
+        }
+      };
+      const run = (q.busy === 0 ? ask() : q.last.then(ask)).finally(() => {
+        q.busy--;
+      });
+      q.busy++;
+      q.last = run;
+      return run;
+    },
+    [onFullscreen],
+  );
+
   // Leaving the view leaves full screen.
   useEffect(() => {
     if (!full) return;
-    return () => void onFullscreen?.(false);
-  }, [full, onFullscreen]);
+    return () => void askFullscreen(false);
+  }, [full, askFullscreen]);
 
   // A phone in the app turned sideways (or already sideways when the game starts): full screen,
   // as the host's player. Only on a turn: leaving full screen sideways stays left.
@@ -444,12 +693,12 @@ export function JoinView({
     const turn = () => {
       if (!mq.matches || fullNow.current) return;
       setFull(true);
-      void onFullscreen?.(true);
+      void askFullscreen(true);
     };
     turn();
     mq.addEventListener?.("change", turn);
     return () => mq.removeEventListener?.("change", turn);
-  }, [inApp, live, onFullscreen]);
+  }, [inApp, live, askFullscreen]);
 
   // A phone in a browser turned sideways: the page's full layout, and the real full screen where
   // the browser has one (Android Chrome lets the page ask inside the turn itself); upright again
@@ -461,7 +710,7 @@ export function JoinView({
     const next = step === "enter";
     fullNow.current = next;
     setFull(next);
-    void onFullscreen?.(next);
+    void askFullscreen(next);
   });
   useCollapseBars(!inApp && live && full && touch && !hasFullscreenApi());
 
@@ -470,8 +719,8 @@ export function JoinView({
   useEffect(() => {
     if (!inApp || !live || !tvNavActive() || fullNow.current) return;
     setFull(true);
-    void onFullscreen?.(true);
-  }, [inApp, live, onFullscreen]);
+    void askFullscreen(true);
+  }, [inApp, live, askFullscreen]);
 
   // Esc shows the buttons and leaves full screen (the desktop app's window has no Esc of its
   // own; a browser that kept Esc for the page gets it here). A guest's Esc is never the pad's.
@@ -513,10 +762,12 @@ export function JoinView({
 
   // The browser left full screen itself (Esc): back to the picture's place. Not on a touch
   // screen, where Android drops it on a system gesture mid-game and the picture keeps filling.
+  // Not while the page's own ask is under way: that change is the page's (leaving, then asking
+  // again), not the browser's.
   useEffect(() => {
     if (!full || typeof document === "undefined") return;
     const onChange = () => {
-      if (document.fullscreenElement || coarsePointer()) return;
+      if (document.fullscreenElement || coarsePointer() || fsAsks.current.busy > 0) return;
       setFull(false);
     };
     document.addEventListener("fullscreenchange", onChange);
@@ -528,10 +779,10 @@ export function JoinView({
   // nothing focused, the arrows and Enter play. Back (the remote's, the app's system Back, the
   // browser's) works through backStep; Esc as before, and between the game and its buttons.
   const tv = tvNavActive();
-  const guideOpen = live && showsGuide({ player: livePlayer, guided, movedOff, reconnecting }) && !status?.playsAs;
+  const guideOpen = live && !viewer && showsGuide({ player: livePlayer, guided, movedOff, reconnecting }) && !status?.playsAs;
   const setFullscreen = async (next: boolean) => {
     setFull(next);
-    await onFullscreen?.(next);
+    await askFullscreen(next);
   };
   const focusGame = () => game.current?.focus({ preventScroll: true });
   const dismissGuide = () => {
@@ -645,7 +896,7 @@ export function JoinView({
   if (stage.kind === "connecting" || stage.kind === "asking") {
     return (
       <div
-        className={inApp ? "rounded-[var(--radius-card)] bg-neutral-900 text-white" : "flex min-h-[100dvh] flex-col items-center justify-center gap-4 bg-black text-white"}
+        className={inApp ? "rounded-[var(--radius-card)] bg-neutral-900 text-white" : "flex min-h-[100dvh] flex-col items-center justify-center gap-4 bg-black py-6 text-white"}
         data-join-ui=""
       >
         {stage.kind === "connecting" && hubDown && lanUrl && <OpenOnWifi href={lanUrl} />}
@@ -653,9 +904,11 @@ export function JoinView({
           text={
             stage.kind === "connecting"
               ? tr("join_connecting", { host }, `Connecting to ${host}…`)
-              : tr("join_waiting", { host }, `Waiting for ${host} to let you in`)
+              : session.opts.role
+                ? tr("join_watch_waiting", { host }, `You asked to watch. Waiting for ${host} to let you in`)
+                : tr("join_waiting", { host }, `Waiting for ${host} to let you in`)
           }
-          body={stage.kind === "asking" ? tr("join_waiting_body", { host }, `${host} sees your name on their screen and taps Allow.`) : undefined}
+          body={stage.kind === "asking" ? tr("room_waiting_body", { host }, `${host} sees your name on their screen and taps Let in.`) : undefined}
           onCancel={leave}
         />
       </div>
@@ -670,7 +923,7 @@ export function JoinView({
         className={
           inApp
             ? "flex flex-col items-center gap-4 rounded-[var(--radius-card)] bg-neutral-900 px-6 py-10 text-center text-white"
-            : "flex min-h-[100dvh] flex-col items-center justify-center gap-4 bg-black px-6 text-center text-white"
+            : "flex min-h-[100dvh] flex-col items-center justify-center gap-4 bg-black px-6 py-6 text-center text-white"
         }
         data-testid="join-ended"
         data-why={stage.why}
@@ -678,10 +931,11 @@ export function JoinView({
       >
         <Users size={28} className="text-white/60" />
         <p className="max-w-sm text-base" data-testid="join-ended-text">
-          {endText(tr, stage, host, session.opts.internet ?? !!session.opts.transport)}
+          {endText(tr, stage, host, session.opts.internet ?? !!session.opts.transport, !!session.opts.role, !session.opts.invite && !!session.opts.internet)}
         </p>
         {/* The invite service can't be reached: on the host's Wi-Fi, their own page still works. */}
         {lanUrl && stage.why === "no_hub" && <OpenOnWifi href={lanUrl} />}
+        {stage.kind === "refused" && onAgainWith && <AgainWith stage={stage} onAgainWith={onAgainWith} />}
         <div className="flex flex-wrap justify-center gap-2">
           {again && (
             <button
@@ -693,7 +947,9 @@ export function JoinView({
             >
               {stage.kind === "refused" && stage.why === "not_playing"
                 ? tr("join_retry", undefined, "Try again")
-                : tr("join_again", undefined, "Ask to join again")}
+                : session.opts.role
+                  ? tr("rooms_watch_ask", undefined, "Ask to watch")
+                  : tr("join_again", undefined, "Ask to join again")}
             </button>
           )}
           <button
@@ -713,15 +969,22 @@ export function JoinView({
   const player = stage.player;
   const light = snap.light ?? playerColor(player);
   const delay = snap.rttMs ?? status?.rttMs ?? null;
-  const tone = delayTone(delay);
+  const tone = toneOfTier(snap.tier ?? tierOfMs(delay));
   const coarse = coarsePointer();
-  const showTouch = live && !reconnecting && !pad.ready && coarse && (!inApp || full);
-  const showGuide = showsGuide({ player, guided, movedOff, reconnecting });
-  const onSeat = player === STREAM_SEAT;
+  const showTouch = live && !viewer && !reconnecting && !pad.ready && coarse && (!inApp || full);
+  const showGuide = !viewer && showsGuide({ player, guided, movedOff, reconnecting });
+  const onSeat = !viewer && player === STREAM_SEAT;
   // Seated in the profile the host chose: nothing to pick on the TV.
   const playsAs = status?.playsAs ?? null;
   // Picking a user on the TV: never the host's own (it ends their game).
-  const warn = !onSeat && !playsAs ? pickWarning(tr, status, host) : null;
+  // The PS5 keeps refusing their controller (#1079): never "ready", and nothing to pick.
+  const padRefused = !viewer && !!status?.padRefused;
+  const waiting = waitProfileText(tr, status, !!viewer);
+  const warn = !viewer && !onSeat && !playsAs && !padRefused ? pickWarning(tr, status, host) : null;
+  // The page's own PS button: players only (a viewer sends nothing), and not once the host took PS
+  // from them (they keep it while they pick a user on the TV, which needs it).
+  const canPs = !viewer && !reconnecting && !(status?.blockSystem && status.state === "playing");
+  const askedSeat = !!viewer && (viewer.askedSeat || !!snap.seatAsk?.ok);
   const leftS = reconnecting ? (stage.deadline - now) / 1000 : 0;
   const toggleFull = () => setFullscreen(!full);
   // A phone in the app, the game in its small box: the buttons go in a bar under the picture
@@ -731,19 +994,30 @@ export function JoinView({
 
   const info = (
     <>
-      <span
-        className="flex items-center gap-1.5 rounded-full bg-black/60 px-2.5 py-1 font-medium"
-        data-testid="join-player"
-      >
-        <span className="inline-block h-2.5 w-2.5 rounded-full" style={{ background: `rgb(${light[0]},${light[1]},${light[2]})` }} />
-        {inApp && (
-          <span className="text-white/80">
-            {tr("join_playing_at", { host }, `Playing at ${host}'s`)}
-            {" · "}
+      {viewer ? (
+        // No player number, no colour: a clear word for what this is.
+        <span className="flex items-center gap-1.5 rounded-full bg-black/60 px-2.5 py-1 font-medium" data-testid="join-watching">
+          <Eye size={13} aria-hidden />
+          {tr("join_watching", undefined, "Watching")}
+          {inApp && <span className="text-white/80"> · {host}</span>}
+        </span>
+      ) : (
+        <span
+          className="flex min-w-0 max-w-full items-center gap-1.5 rounded-full bg-black/60 px-2.5 py-1 font-medium"
+          data-testid="join-player"
+        >
+          <span className="inline-block h-2.5 w-2.5 shrink-0 rounded-full" style={{ background: `rgb(${light[0]},${light[1]},${light[2]})` }} />
+          <span className="min-w-0 truncate">
+            {inApp && (
+              <span className="text-white/80">
+                {tr("join_playing_at", { host }, `Playing at ${host}'s`)}
+                {" · "}
+              </span>
+            )}
+            {tr("join_you_are", { n: player }, `You are Player ${player}`)}
           </span>
-        )}
-        {tr("join_you_are", { n: player }, `You are Player ${player}`)}
-      </span>
+        </span>
+      )}
       {delay != null && (
         <span
           className="rounded-full bg-black/60 px-2 py-1 tabular-nums"
@@ -753,6 +1027,11 @@ export function JoinView({
           data-path={snap.path ?? undefined}
         >
           {snap.path && <span className="text-white/80">{pathLabel(tr, snap.path)} · </span>}
+          {snap.tier && (
+            <span className="text-white/80" data-testid="join-tier" data-tier={snap.tier}>
+              {tierLabel(tr, snap.tier)} ·{" "}
+            </span>
+          )}
           {Math.round(delay)} ms
         </span>
       )}
@@ -766,12 +1045,17 @@ export function JoinView({
           {tr("join_plays_as", { profile: playsAs }, `You're playing as ${playsAs}. No need to pick one.`)}
         </span>
       )}
-      {picking && !onSeat && status?.seatNote && (
+      {waiting && (
+        <span className="rounded-2xl bg-black/60 px-2.5 py-1 text-white/85" role="status" data-testid="join-wait-profile">
+          {waiting}
+        </span>
+      )}
+      {picking && !viewer && !onSeat && status?.seatNote && (
         <span className="rounded-full bg-black/60 px-2.5 py-1 text-white/85" data-testid="join-seat-note">
           {tr("join_seat_tv_asks", { host }, `${host} chose a profile for you, but it couldn't be used. The TV will ask who you are.`)}
         </span>
       )}
-      {picking && !onSeat && (
+      {picking && !viewer && !onSeat && !padRefused && (
         <span className="rounded-full bg-white/90 px-2.5 py-1 font-medium text-black" data-testid="join-picking">
           {tr("join_picking", undefined, "Press PS, then pick Quick Play on the TV")}
         </span>
@@ -781,11 +1065,20 @@ export function JoinView({
           {warn}
         </span>
       )}
+      {padRefused && (
+        <span className="rounded-2xl bg-amber-300 px-2.5 py-1 font-medium text-black" role="alert" data-testid="join-pad-refused">
+          {tr(
+            "join_pad_refused",
+            { host },
+            `${host}'s PS5 isn't taking your controller: nothing you press reaches the TV. Older PS5 firmware may not support extra controllers.`,
+          )}
+        </span>
+      )}
     </>
   );
   const actions = (
     <>
-      {autoHide && touch && chrome.shown && !reconnecting && (
+      {autoHide && touchPlay && chrome.shown && !reconnecting && (
         <button
           type="button"
           onClick={chrome.hide}
@@ -840,16 +1133,40 @@ export function JoinView({
           {full ? <Minimize size={13} /> : <Expand size={13} />}
         </button>
       )}
-      <button
-        type="button"
-        onClick={() => setChecking(true)}
-        aria-label={tr("join_check_title", undefined, "Check your controller")}
-        title={tr("join_check_title", undefined, "Check your controller")}
-        className="flex items-center gap-1 rounded-full bg-white/15 px-2.5 py-1 hover:bg-white/25"
-        data-testid="join-check-open"
-      >
-        <Gamepad2 size={13} />
-      </button>
+      {canPs && (
+        <PsButton
+          send={() => session.sendPad()}
+          label={tr("rp_ps_what", undefined, "PS button. Tap: control center. Hold: home screen.") + " (H)"}
+          testId="join-ps"
+          className="flex items-center gap-1 rounded-full bg-white/15 px-2.5 py-1 font-bold hover:bg-white/25"
+        >
+          {PS_GLYPH}
+        </PsButton>
+      )}
+      {viewer ? (
+        // The one thing a viewer may ask of the host: a seat. The host answers by giving one.
+        <button
+          type="button"
+          onClick={() => session.askSeat()}
+          disabled={askedSeat}
+          className="flex items-center gap-1 rounded-full bg-white/15 px-2.5 py-1 hover:bg-white/25 disabled:opacity-60"
+          data-testid="join-seat-ask"
+        >
+          <Gamepad2 size={13} aria-hidden />
+          {askedSeat ? tr("join_seat_asked_short", undefined, "Asked for a seat") : tr("join_seat_ask", undefined, "Ask for a seat")}
+        </button>
+      ) : (
+        <button
+          type="button"
+          onClick={() => setChecking(true)}
+          aria-label={tr("join_check_title", undefined, "Check your controller")}
+          title={tr("join_check_title", undefined, "Check your controller")}
+          className="flex items-center gap-1 rounded-full bg-white/15 px-2.5 py-1 hover:bg-white/25"
+          data-testid="join-check-open"
+        >
+          <Gamepad2 size={13} />
+        </button>
+      )}
       <button
         type="button"
         onClick={leave}
@@ -905,7 +1222,7 @@ export function JoinView({
         }}
         onPointerDown={(e) => {
           if (onController(e.target)) return;
-          if (e.pointerType === "mouse" || !touch) return poke();
+          if (e.pointerType === "mouse" || !touchPlay) return poke();
           // A press on a button (the bar's, the guide's, Tap for sound) is that button's.
           if ((e.target as Element).closest?.('[data-testid="join-bar"], button, a, input, [role="button"]')) return;
           endHold();
@@ -925,8 +1242,12 @@ export function JoinView({
         onPointerCancel={endHold}
         onPointerLeave={endHold}
         data-testid="join-stage-view"
+        data-room-strip-host=""
+        data-role={viewer ? "viewer" : "player"}
       >
         <div ref={screen} className="pointer-events-none absolute inset-0 z-0 flex items-center justify-center" aria-hidden />
+        {/* Play Rooms: pings, chat and voice over the game (never over the touch controls). */}
+        {live && roomExtras}
 
         {/* The buttons are hidden, and the delay with them: a small reading stays in the corner. */}
         {autoHide && !chrome.shown && !reconnecting && delay != null && (
@@ -935,7 +1256,7 @@ export function JoinView({
             style={{
               color: TONE_COLOR[tone],
               top: "max(0.5rem, env(safe-area-inset-top))",
-              right: "max(0.5rem, env(safe-area-inset-right))",
+              right: `calc(max(0.5rem, env(safe-area-inset-right)) + var(${ROOM_STRIP_W}, 0px))`,
             }}
             data-testid="join-delay-corner"
           >
@@ -955,7 +1276,8 @@ export function JoinView({
           </div>
         ) : below ? null : (
           <div
-            className={`absolute inset-x-0 top-0 z-20 flex flex-wrap items-center gap-2 bg-gradient-to-b from-black/70 to-transparent px-3 pb-5 pt-[max(8px,env(safe-area-inset-top))] text-xs transition-opacity duration-300 ${fade}`}
+            className={`absolute inset-x-0 top-0 z-20 flex flex-wrap items-center gap-2 bg-gradient-to-b from-black/70 to-transparent ps-3 pb-5 pt-[max(8px,env(safe-area-inset-top))] text-xs transition-opacity duration-300 ${fade}`}
+            style={{ paddingInlineEnd: `calc(0.75rem + var(${ROOM_STRIP_W}, 0px))` }}
             {...barProps}
           >
             {info}
@@ -981,7 +1303,7 @@ export function JoinView({
           </button>
         )}
 
-        {holdHint && !chrome.shown && (
+        {holdHint && touchPlay && !chrome.shown && (
           <p
             className="pointer-events-none absolute left-1/2 top-[max(10px,env(safe-area-inset-top))] z-20 -translate-x-1/2 rounded-full bg-black/60 px-3 py-1 text-xs text-white/85"
             data-testid="join-hold-hint"
@@ -989,6 +1311,35 @@ export function JoinView({
             {tr("join_hold_hint", undefined, "Press and hold the picture to show the buttons")}
           </p>
         )}
+
+        {/* A viewer's picture is held back: the last one stays, dimmed, under the reason. */}
+        {viewer?.paused && !reconnecting && (
+          <div className="pointer-events-none absolute inset-0 z-10 flex items-center justify-center bg-black/65 px-6 text-center" data-testid="join-watch-paused" data-why={viewer.why ?? ""}>
+            <p className="max-w-sm text-sm font-medium" role="status">
+              {viewer.why === "host"
+                ? tr("join_watch_paused_host", { host }, `${host} paused your picture.`)
+                : tr("join_watch_paused", undefined, "Paused to keep the game smooth for the players. It resumes by itself.")}
+            </p>
+          </div>
+        )}
+        {viewer && !viewer.paused && !pictured && !snap.problem && !reconnecting && (
+          <p className="pointer-events-none absolute inset-x-4 top-1/2 z-10 -translate-y-1/2 text-center text-sm text-white/85" role="status" data-testid="join-watch-wait">
+            {tr("join_watch_wait", undefined, "Waiting for the picture…")}
+          </p>
+        )}
+        {/* Always in the page while in the game, so a screen reader says a line when it comes. */}
+        <p
+          role="status"
+          aria-live="polite"
+          className={
+            noteShown && noteText
+              ? "pointer-events-none absolute left-1/2 top-14 z-30 w-max max-w-[calc(100%-2rem)] -translate-x-1/2 rounded-2xl bg-white/90 px-3 py-1.5 text-center text-sm font-medium text-black"
+              : "sr-only"
+          }
+          data-testid="join-role-note"
+        >
+          {noteShown ? noteText : ""}
+        </p>
 
         {snap.problem && (
           <p className="absolute inset-x-4 top-1/2 z-10 -translate-y-1/2 text-center text-sm text-white/85" data-testid="join-problem">
@@ -998,17 +1349,19 @@ export function JoinView({
           </p>
         )}
 
-        {checking && <PadCheck onClose={closeCheck} />}
+        {checking && !viewer && <PadCheck onClose={closeCheck} />}
 
         {showTouch && <TouchControls stream={session} layout="overlay" onMenu={() => (chrome.shown ? chrome.hide() : poke())} />}
 
-        {!showTouch && !reconnecting && (
+        {!showTouch && !reconnecting && !viewer && (
           <div
             className={`absolute bottom-3 left-3 z-20 flex items-center gap-2 rounded-2xl bg-black/70 px-3 py-1.5 text-xs transition-opacity duration-300 ${fade}`}
             data-testid="join-pad"
           >
             <Gamepad2 size={14} style={{ color: pad.pressed ? `rgb(${light[0]},${light[1]},${light[2]})` : undefined }} />
-            {pad.ready
+            {padRefused && pad.ready
+              ? <span data-testid="join-pad-not-taken">{tr("join_pad_not_taken", undefined, "Connected here, but the PS5 isn't taking it")}</span>
+              : pad.ready
               ? (
                 <span className="flex flex-col items-start gap-1">
                   <span>{tr("join_pad_ready", undefined, "Your controller is ready")}</span>
@@ -1073,10 +1426,17 @@ export function JoinView({
           </p>
         )}
 
-        {showGuide && !playsAs && (
+        {showGuide && !playsAs && !waiting && (
           <div
-            className="absolute bottom-14 left-1/2 z-30 w-[min(22rem,calc(100%-2rem))] -translate-x-1/2 rounded-2xl border border-white/10 bg-neutral-900/90 p-4 text-sm shadow-2xl backdrop-blur-md"
+            className={`absolute left-1/2 z-30 -translate-x-1/2 rounded-2xl border border-white/10 bg-neutral-900/90 shadow-2xl backdrop-blur-md ${
+              showTouch
+                ? // Between the D-pad and the face buttons, under the touchpad strip, above PS and the
+                  // menu button: the controller stays usable while it shows.
+                  "top-[4.5rem] max-h-[calc(100%-11rem)] w-[min(20rem,calc(100%-24rem),calc(100%-2rem))] min-w-[min(14rem,calc(100%-2rem))] touch-pan-y overflow-y-auto p-3 text-xs"
+                : "bottom-14 w-[min(22rem,calc(100%-2rem))] p-4 text-sm"
+            }`}
             data-testid="join-guide"
+            data-place={showTouch ? "middle" : "bottom"}
           >
             <p className="font-semibold">{tr("join_guide_title", undefined, "One more step on the TV")}</p>
             <p className="mt-1 text-white/75">
@@ -1087,6 +1447,30 @@ export function JoinView({
               )}
             </p>
             {warn && <p className="mt-1 font-medium text-amber-300">{warn}</p>}
+            <div className="my-3 flex flex-wrap items-center gap-2">
+              {/* PS right here: whatever this device does with a controller's own home button. */}
+              {canPs && (
+                <PsButton
+                  send={() => session.sendPad()}
+                  label={tr("join_press_ps", undefined, "Press PS")}
+                  testId="join-guide-ps"
+                  className="rounded-full bg-white/15 px-3 py-1 text-xs font-bold hover:bg-white/25"
+                >
+                  {tr("join_press_ps", undefined, "Press PS")}
+                </PsButton>
+              )}
+              <button
+                type="button"
+                onClick={() => {
+                  dismissGuide();
+                  focusGame();
+                }}
+                className="rounded-full bg-white px-3 py-1 text-xs font-medium text-black"
+                data-testid="join-guide-ok"
+              >
+                {tr("join_guide_ok", undefined, "Got it")}
+              </button>
+            </div>
             <p className="mt-1 text-white/60">
               {tr(
                 "join_guide_menus",
@@ -1094,17 +1478,13 @@ export function JoinView({
                 "On the PS5's home screen only the host controls the menus; your controller plays inside games.",
               )}
             </p>
-            <button
-              type="button"
-              onClick={() => {
-                dismissGuide();
-                focusGame();
-              }}
-              className="mt-3 rounded-full bg-white px-3 py-1 text-xs font-medium text-black"
-              data-testid="join-guide-ok"
-            >
-              {tr("join_guide_ok", undefined, "Got it")}
-            </button>
+            <p className="mt-1 text-white/60" data-testid="join-guide-stuck">
+              {tr(
+                "join_guide_stuck",
+                undefined,
+                "Nothing moves on that screen? Ask the host to send a bug report from PS5Upload: it shows whether their PS5 takes your controller.",
+              )}
+            </p>
           </div>
         )}
 

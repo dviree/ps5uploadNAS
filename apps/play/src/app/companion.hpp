@@ -1,0 +1,341 @@
+// PS5Upload Play - the host's side: the app channel to PS5Upload (/api/play/app, play_app.rs).
+// The app dials out, pairs once with a code typed into PS5Upload, then shows the live status
+// (Play Together, asks, guests, switches, Remote Play) and sends what the person chooses.
+// SPDX-License-Identifier: GPL-3.0-or-later
+#pragma once
+#include "../core/quiet.hpp"
+#include "../core/worker.hpp"
+#include "../net/net.hpp"
+
+#include <atomic>
+#include <cstdint>
+#include <pthread.h>
+
+namespace play
+{
+struct CompanionDoc
+{
+    std::uint32_t rev = 0; // bumps on every doc received (for redraws)
+    bool paired = false;
+    // Not paired, and PS5Upload can't tell this PS5 by its address (it runs in a container such as
+    // Docker): it pairs only through the helper's grant, never with a code (13.0.15).
+    bool address_hidden = false;
+    char engine_name[65] = {};
+    char engine_version[24] = {};
+    char console_name[65] = {};
+    char console_addr[48] = {};
+    // session
+    bool playing = false;
+    char codec[12] = {};
+    int bitrate_kbps = 0;
+    // Play Together
+    bool together_open = false, together_playing = false;
+    bool has_invite = false;
+    char code[8] = {}, code_display[9] = {};
+    char url[256] = {};
+    char works[12] = {}; // "anywhere" or "wifi"
+    int invite_left_s = 0;
+    struct Ask
+    {
+        long long id = 0;
+        char name[48] = {};
+        char client_kind[12] = {};
+        char codec_warning[12] = {};
+        // Play Rooms: where the ask came from (invite, again, nearby, friends, rooms, group), the
+        // password's check (-1 none, 0 wrong, 1 right), the asking device's tag, a round trip hint,
+        // and how many players a PS5's group asks for (many controllers)
+        char via[12] = {};
+        int password_ok = -1;
+        char tag[8] = {};
+        int rtt_hint = -1;
+        int group_size = 0;
+        bool own = false; // the host's own device: "It's me" (`decide` allow "me") gives Player 1
+        // Who it is, as far as PS5Upload checked: their device showed the friend pass it was given
+        // (`friend` is an object only then), or it showed none and their name reads like this
+        // friend's (`like_friend`). A name or a word in the ask never sets `friend_ok`.
+        bool friend_ok = false;
+        char like_friend[48] = {};
+        // They ask to watch, not to play (13.0.8, `role: "viewer"`): "wants to watch".
+        bool viewer = false;
+    } asks[4];
+    int n_asks = 0;
+    struct Guest
+    {
+        long long id = 0;
+        int player = 0;
+        char name[48] = {};
+        char state[16] = {};
+        int rtt_ms = -1;
+        char via[12] = {};  // "lan" or "internet": how they connect
+        char came[12] = {}; // how they found the room (invite, again, nearby, friends, rooms, group)
+        char client_kind[12] = {};
+        // the way they play over ("lan", "tailscale", "internet") and its tier word (docs/ROUTES.md)
+        char route[12] = {};
+        char tier[12] = {};
+        // Play Rooms
+        char tag[8] = {};
+        bool from_rooms = false;
+        bool muted_voice = false, muted_chat = false;
+        long long group = 0; // the guest id of the first player from the same PS5 (0 none)
+        bool ready = false;  // said ready in the ready check shown now
+        // The host may move them to watching (`can_watch`: their app knows viewers, they are not
+        // one of a PS5's controllers). A PS5Upload that does not say: true, as before.
+        bool can_watch = true;
+    } guests[4];
+    // Viewers (13.0.8): who watches, apart from the players (never in `guests`). A viewer has no
+    // player number: everything done to one names them by `id`. `viewers_max`: how many may
+    // watch (0 nobody); -1: this PS5Upload says nothing about viewers (older than 13.0.8), and
+    // then nothing about them is shown or sent.
+    struct Viewer
+    {
+        long long id = 0;
+        char name[48] = {};
+        char state[16] = {}; // watching, paused, reconnecting
+        int rtt_ms = -1;
+        char route[12] = {};
+        char tier[12] = {};
+        char tag[8] = {};
+        bool from_rooms = false;
+        bool muted_voice = false, muted_chat = false;
+        bool paused = false;
+        char pause[8] = {};    // why: "players" (to keep the game smooth) or "host"
+        bool talk = false;     // the host lets them talk
+        bool can_play = false; // their app can take a seat when the host gives one
+        // They asked the host for a seat (shown for 120 s; any move ends it): the host gives one
+        // or says "not now". Seconds since the ask, -1 none.
+        bool asks_seat = false;
+        int asks_seat_s = -1;
+    } viewers[4];
+    int n_viewers = 0;
+    int viewers_max = -1;
+    // Play Rooms (docs/ROOMS.md): the room block (GET /api/join `room`)
+    struct Room
+    {
+        bool known = false;
+        char name[40] = {};
+        char vis[10] = {};       // private / friends / public
+        int size = 0;
+        bool password = false;
+        bool approve_friends = true, approve_password = false;
+        bool locked = false;
+        char chat[8] = {};       // off / quick / on
+        char voice[8] = {};      // off / ptt / open
+        bool start_muted = false;
+        char listed[12] = {};    // off / listing / listed / refused / old_hub
+        char listed_why[16] = {};
+        char lang[8] = {}, region[16] = {};
+        bool nearby = true;
+        char game[72] = {};
+        int link_rtt = -1;
+        char link_tier[12] = {};
+        // the ready check: seconds left (-1 none), how many were asked and said ready, all ready
+        int ready_left_s = -1, ready_asked = 0, ready_n = 0;
+        bool ready_all = false;
+        struct Block
+        {
+            char name[40] = {};
+            char tag[8] = {};
+        } blocked[8];
+        int n_blocked = 0;
+    } room;
+    // Who may end or loosen the room from this TV (scenario audit): the stream's PS5 user and the
+    // console's owner, when the engine says them ("" = not said: anyone here).
+    char stream_user[48] = {};
+    char console_owner[48] = {};
+    int n_guests = 0;
+    // switches
+    bool block_system_buttons = true;
+    int max_players = 3;
+    bool stream_seat = false;
+    char invites[16] = {}; // "anywhere" / "wifi"
+    long long settings_rev = 0;
+    int max_guests = 3;
+    // around
+    bool rp_paired = false;
+    // The PS5 users Remote Play is paired as on that PS5Upload (names only; `chosen`: the one a
+    // start uses), and whether it takes the `host` intent (13.0.10: Remote Play and the room
+    // started from the TV). An older PS5Upload says neither.
+    struct RpUser
+    {
+        char name[48] = {};
+        bool chosen = false;
+    } rp_users[4];
+    int n_rp_users = 0;
+    bool can_host = false;
+    int helper_present = -1; // -1 unknown, 0 no, 1 yes
+    char keep_awake[16] = {};
+};
+
+struct CompanionView
+{
+    enum Phase : std::uint8_t
+    {
+        idle,
+        connecting,
+        unpaired,  // connected; the engine wants a pairing
+        pairing,   // a code is on screen
+        paired,    // full status in doc
+        retrying,  // the socket dropped: coming back
+        failed,    // why
+    } phase = idle;
+    char why[24] = {};
+    char pair_code[8] = {}, pair_display[9] = {};
+    int pair_left_s = 0;
+    std::uint64_t pair_until_us = 0;
+    char auth[16] = {}; // "invalid", "other_console", "revoked" (the token stopped working)
+    char last_error[32] = {}; // the last intent's error
+    std::uint64_t last_error_us = 0; // when it came (the TV says it for a few seconds)
+    // Hosting from the couch (the `host` intent): how far it got. `stage`: "" nothing asked,
+    // "asked" (sent), "starting" (Remote Play), "passcode" (the PS5 user's passcode, typed in
+    // PS5Upload), "room" (opening it), "open", or "failed" with `error` (the engine's word).
+    struct Hosting
+    {
+        std::uint32_t req = 0;
+        char stage[12] = {};
+        char error[32] = {};
+    } hosting;
+    CompanionDoc doc;
+};
+
+class Companion
+{
+  public:
+    // on_token: a new pairing token for addr:port ("" when it stopped working): keep it.
+    using TokenFn = void (*)(const char *addr, std::uint16_t port, const char *token, void *ctx);
+    Companion(std::uint8_t *msg_buf, std::size_t msg_cap) noexcept;
+    ~Companion();
+    // The owner's thread never waits for the channel's (core/worker.hpp): start() and stop() only
+    // say what is wanted, and pump() - called often, each frame - ends and starts the thread.
+    // A start() is a new session: a thread still busy with the last one (another computer, an
+    // older token) ends itself and never shows or sends anything for the new one.
+    bool start(const char *addr, std::uint16_t port, const char *token, const char *version, TokenFn fn,
+               void *ctx) noexcept;
+    // Leaves within about 100 ms even from a dial; the thread says "app closed" itself on its way out.
+    void stop() noexcept;
+    void pump() noexcept;
+    // For tests and a tidy exit only: stop() and wait for the thread.
+    void stop_and_wait() noexcept;
+    bool running() const noexcept
+    {
+        return work_.wanted();
+    }
+    // A thread is still on its way out (or in): for tests.
+    bool busy() const noexcept
+    {
+        return work_.busy();
+    }
+    CompanionView view() noexcept;
+    // PS5Upload says something at least every 10 s (the status, its pings, the answers to this
+    // app's pings). Nothing at all for this long: the computer is off, asleep or unplugged, and
+    // the socket is let go (the screen says it is coming back instead of showing an old room).
+    static constexpr unsigned kQuietMs = 35000;
+    // Tests: a shorter wait.
+    void set_quiet_ms(unsigned ms) noexcept
+    {
+        quiet_ms_.store(ms);
+    }
+    // For the next start(): a one-time grant from the helper (pairs without a code), and this
+    // app's install id (the engine binds the pairing to it: an address change is no re-pair).
+    void set_hello(const char *grant, const char *app_id) noexcept;
+
+    // Intents (any thread). Each returns false when the socket is not up.
+    bool pair() noexcept;
+    bool decide(long long ask, bool allow) noexcept;
+    bool kick(int player) noexcept;
+    bool invite(bool fresh) noexcept;
+    bool close_together() noexcept;
+    bool set_switch(const char *key, const char *json_value) noexcept;
+    // Play Rooms host controls (the design's 5 / 10.1), token-scoped to this console like decide.
+    bool room_set(const char *key, const char *json_value) noexcept; // {"room": {key: value}}
+    bool kick_block(int player, const char *block) noexcept;         // block: "room", "always" or null
+    bool unblock(const char *tag) noexcept;
+    bool mute(int player, bool voice, bool chat) noexcept;
+    bool mute_all(bool on) noexcept;
+    bool allow_group(long long ask) noexcept;                        // "Let all from that PS5 in"
+    bool its_me(long long ask) noexcept;                             // the host's own device: Player 1
+    bool seat(int player, int to) noexcept;                          // move to `to`; 1 give Player 1; 0 take it back
+    bool ready_check() noexcept;                                     // "Ready?" for everyone in
+    bool chat_quick(int id, int notice = 0) noexcept;
+    bool keep_awake(const char *mode) noexcept;
+    bool app_state(bool foreground) noexcept;
+    // Viewers (13.0.8; the words are intents:: below). Each is sent only to a PS5Upload that
+    // said it has viewers (the doc's `viewers_max`): an older one is sent nothing of these.
+    bool to_watch(long long guest) noexcept;              // a player to watching
+    bool give_seat(long long viewer, int to) noexcept;    // a viewer to Player `to` (2-4)
+    bool viewer_pause(long long viewer, bool pause) noexcept;
+    bool viewers_pause_all(bool pause) noexcept;
+    bool viewer_talk(long long viewer, bool talk) noexcept;
+    bool kick_viewer(long long viewer, const char *block) noexcept; // block: "room", "always" or null
+    bool mute_viewer(long long viewer, bool voice, bool chat) noexcept;
+    bool seat_ask_no(long long viewer) noexcept; // "not now" to their ask for a seat
+    // Host a room from the couch (13.0.10): `body` from host_start::intent. Sent only to a
+    // PS5Upload that takes it (the doc's `can_host`); the view's `hosting` follows it.
+    bool host_start(const char *body, std::size_t len) noexcept;
+    void host_forget() noexcept; // the view's `hosting` back to nothing asked
+
+  private:
+    // What one start() asked for. `next_` is the owner's (under lock_); the thread works on its
+    // own copy (`cur_`), so a start() for another computer changes nothing under a running thread.
+    struct Session
+    {
+        char addr[64] = {};
+        std::uint16_t port = 0;
+        char token[80] = {};
+        char grant[72] = {};
+        char app_id[40] = {};
+        char version[24] = {};
+        TokenFn token_fn = nullptr;
+        void *ctx = nullptr;
+    };
+    static void *entry(void *self) noexcept;
+    static bool cancelled(void *self) noexcept;
+    void run() noexcept;
+    void handle(const char *t, std::size_t n) noexcept;
+    bool intent(const char *body) noexcept;
+    bool viewer_intent(const char *body, std::size_t len) noexcept;
+    bool send_intent(const char *body, std::uint32_t req = 0) noexcept; // req 0: the next one
+    bool send_app_state(bool foreground, const char *version) noexcept;
+    // The thread's: wanted, and still the session it was started for.
+    bool live() const noexcept
+    {
+        return work_.keep() && gen_.load() == my_gen_;
+    }
+    // The thread's, before it writes view_: takes lock_ (the caller always unlocks); false when a
+    // newer session owns the view.
+    bool lock_mine() noexcept
+    {
+        pthread_mutex_lock(&lock_);
+        return gen_.load() == my_gen_;
+    }
+
+    net::WsClient ws_;
+    Worker work_;
+    pthread_mutex_t lock_;
+    CompanionView view_;
+    Session next_;                        // under lock_
+    Session cur_;                         // the thread's only
+    std::uint32_t my_gen_ = 0;            // the thread's only: the session it runs
+    std::atomic<std::uint32_t> gen_{0};   // bumps on every start()
+    std::atomic<std::uint32_t> open_gen_{0}; // the session whose socket is up (0 none)
+    char version_[24] = {};               // the owner's (app_state)
+    std::atomic<std::uint32_t> req_{1};
+    std::atomic<unsigned> quiet_ms_{kQuietMs};
+};
+
+bool parse_companion_doc(const char *text, std::size_t len, CompanionDoc &doc) noexcept;
+
+// The viewer intents as PS5Upload takes them (play_app.rs; a viewer is named by `id`, having no
+// player number). Each writes the intent's body (what goes between the message's braces, before
+// `req`) and returns its length; 0 when it did not fit.
+namespace intents
+{
+std::size_t seat_watch(char *out, std::size_t cap, long long guest) noexcept;         // "seat":{"id":7,"to":"watch"}
+std::size_t seat_viewer(char *out, std::size_t cap, long long viewer, int to) noexcept; // "seat":{"id":7,"to":2}
+std::size_t viewer_pause(char *out, std::size_t cap, long long viewer, bool pause) noexcept;
+std::size_t viewers_pause_all(char *out, std::size_t cap, bool pause) noexcept;       // "viewer":{"all":true,"pause":true}
+std::size_t viewer_talk(char *out, std::size_t cap, long long viewer, bool talk) noexcept;
+std::size_t kick_id(char *out, std::size_t cap, long long viewer, const char *block) noexcept;
+std::size_t mute_id(char *out, std::size_t cap, long long viewer, bool voice, bool chat) noexcept;
+std::size_t seat_ask_no(char *out, std::size_t cap, long long viewer) noexcept; // "viewer":{"id":9,"seat_ask":false}
+} // namespace intents
+} // namespace play

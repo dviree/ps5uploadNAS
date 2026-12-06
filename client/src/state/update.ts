@@ -473,7 +473,10 @@ export const useUpdateStore = create<UpdateStore>((set, get) => {
     const prior = get().phase;
     // Don't stomp an active download with a check result.
     if (prior.kind === "downloading") return;
-    set({ phase: { kind: "checking" } });
+    // A downloaded update stays "downloaded" while the check runs: "checking" would switch off
+    // install-on-quit, and a failed or "up to date" answer would then forget the download.
+    const held = prior.kind === "downloaded" ? prior : null;
+    if (!held) set({ phase: { kind: "checking" } });
     // The channel this check answers for: changed meanwhile, its answer is dropped (the
     // channel change started its own check).
     const channel = get().channel;
@@ -484,12 +487,8 @@ export const useUpdateStore = create<UpdateStore>((set, get) => {
       // "Check for updates" with an update already downloaded, and the answer is that same
       // version: the download stands. Going back to "available" forgot it (Download again, and
       // "installs when you quit" was off until then).
-      if (
-        prior.kind === "downloaded" &&
-        result.available &&
-        result.latest_version === prior.result.latest_version
-      ) {
-        set({ phase: prior, lastCheckedMs: Date.now() });
+      if (held && (!result.available || result.latest_version === held.result.latest_version)) {
+        if (get().phase === held) set({ lastCheckedMs: Date.now() });
         return;
       }
       set({
@@ -510,6 +509,11 @@ export const useUpdateStore = create<UpdateStore>((set, get) => {
       }
     } catch (e) {
       if (get().channel !== channel) return;
+      // The downloaded update is still there and still installs: a failed check changes nothing.
+      if (held) {
+        if (get().phase === held) set({ lastCheckedMs: Date.now() });
+        return;
+      }
       // Stamped, so the automatic check waits before trying again; `ensureChecked` makes that
       // wait CHECK_RETRY_MS for a failure, not the day a real answer is good for.
       set({
@@ -736,6 +740,14 @@ export const useUpdateStore = create<UpdateStore>((set, get) => {
     async install() {
       const phase = get().phase;
       if (phase.kind !== "downloaded" || !phase.download.can_install || get().installing) return;
+      // Installing quits the app, and with it friends' Play Room: asked first while they play.
+      // (Loaded here: the engine store reads the page's address when it loads.)
+      try {
+        const [{ okToEndFriendsGame }, { getEngineUrl }] = await Promise.all([import("../lib/friendsGuard"), import("./engine")]);
+        if (!(await okToEndFriendsGame(getEngineUrl()))) return;
+      } catch {
+        // Nobody to ask (no engine here): install as before.
+      }
       set({ installing: true, installFallback: null });
       try {
         await updateInstall(phase.download.path, phase.result.latest_version);
@@ -966,12 +978,42 @@ let watchingTransfers = false;
 async function watchTransfers() {
   if (watchingTransfers) return;
   watchingTransfers = true;
-  const [{ useUploadQueueStore }, { useTransferStore }] = await Promise.all([
+  const [
+    { useUploadQueueStore },
+    { useTransferStore },
+    { useTaskStore },
+    { useRemotePlayStore },
+    { useJoinStore },
+    { useGoLiveStore },
+    { isLive },
+  ] = await Promise.all([
     import("./uploadQueue"),
     import("./transfer"),
+    import("./tasks"),
+    import("./remotePlay"),
+    import("./joinSession"),
+    import("./goLive"),
+    import("../lib/goLive"),
   ]);
   useUploadQueueStore.subscribe(() => void syncInstallOnQuit());
   useTransferStore.subscribe(() => void syncInstallOnQuit());
+  // Everything else `appIdle` asks about. Without these, an update downloaded while a stream, a
+  // friend's game, a broadcast or a task was going stayed unarmed after it ended: quitting did
+  // not install it. Only when the answer may have changed: these stores change many times a
+  // second while something runs.
+  useTaskStore.subscribe((s, prev) => {
+    if (s.tasks !== prev.tasks && busyTasks(s.tasks) !== busyTasks(prev.tasks)) void syncInstallOnQuit();
+  });
+  useRemotePlayStore.subscribe((s, prev) => {
+    if (!s.stream !== !prev.stream) void syncInstallOnQuit();
+  });
+  useJoinStore.subscribe((s, prev) => {
+    if (s.session !== prev.session || s.session?.snapshot.stage.kind !== prev.session?.snapshot.stage.kind)
+      void syncInstallOnQuit();
+  });
+  useGoLiveStore.subscribe((s, prev) => {
+    if (isLive(s.status?.live) !== isLive(prev.status?.live)) void syncInstallOnQuit();
+  });
 }
 
 async function syncInstallOnQuit(): Promise<void> {

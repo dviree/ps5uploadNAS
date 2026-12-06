@@ -28,6 +28,12 @@
  * read (webui_settings_load returned 0). Call once, before webui_start. */
 void webui_api_settings_init(const webui_settings_t *s, int saved);
 
+/* One of the page's routes called from inside the helper (the queue runner, webui_queue.h), as
+ * the page would call it: the same checks, the same jobs. `body` is the JSON request; the reply's
+ * body goes into `reply` (cut to cap - 1, NUL-terminated). The HTTP status, or -1 (no such route,
+ * or the call could not be made). */
+int webui_api_call(const char *path, const char *body, char *reply, size_t cap);
+
 /* Starts the :9180 server with the saved LAN setting (call after webui_api_settings_init). 0 when
  * it runs, -1 when it could not start (logged). */
 int webui_api_server_start(void);
@@ -68,5 +74,13 @@ int webui_api_route(const webui_req_t *r, const uint8_t *body, size_t body_len, 
  * webui_api_route. None of them reaches a helper method. */
 int webui_api_stream_for(const webui_req_t *r);
 int webui_api_stream(const webui_req_t *r, const uint8_t *pre, size_t pre_len, int fd);
+
+/* Library care (webui_care.c): 1 when the request this worker thread serves came from another device
+ * (not the PS5's own browser, not the helper itself) while Minion's LAN access is off. */
+int webui_api_remote_refused(void);
+
+/* Library care: unmount the disk image mounted at `path` (webui_image_unmount_refusal decides), answering
+ * the page on fd. The caller holds the lease. */
+void webui_api_unmount_image(const char *path, uint8_t *out, int fd);
 
 #endif

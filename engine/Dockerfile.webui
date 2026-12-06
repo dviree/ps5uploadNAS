@@ -108,7 +108,7 @@ CMD ["/usr/local/bin/ps5lz4-entrypoint"]
 
 # ── Stage 1: build the React frontend ────────────────────────────────────────
 # Pinned to a release with the October 2026 Node security fixes (Brotli, TLS hostname checks).
-FROM node:26.13.1-alpine@sha256:6bd9ab43c0ec0190ca7b2d193906cb8b7edf6e7f4afa43ddeccd6452710bffb5 AS frontend
+FROM node:26.14.0-alpine@sha256:0b8e30cad39525bc7475b098af04fae90f37a981945a51bc129288087ec9129f AS frontend
 
 # The client at its repo-relative place: the FAQ and Changelog screens bundle
 # ../FAQ.md and ../CHANGELOG.md from the repo root.
@@ -127,7 +127,7 @@ ENV VITE_BASE_URL=$PS5UPLOAD_BASE_URL
 RUN npm run build:vite
 
 # ── Stage 2: build the Rust engine with embedded web UI ──────────────────────
-FROM rust:1.99.1-alpine3.24@sha256:44819b27be4c97b0e4d7203bd2e02c4820f97700211b6a37fb4c246a2de59383 AS builder
+FROM rust:1.100.1-alpine3.24@sha256:18f976945a72e7862f00f6aa3b3c96e4abb0db4316dbb098498b0eb1b936c915 AS builder
 
 # g++ compiles unrar's bundled C++ (for the ps5upload-unrar helper) against
 # musl; musl target links static.
@@ -149,6 +149,8 @@ COPY AUTOMATION.md API.md MCP.md ./
 COPY payload/ ./payload/
 # The built-in Play Together hub serves the website's Share page (src/builtin_hub.rs).
 COPY site/share/index.html ./site/share/index.html
+# The Support & Thanks API embeds the same lists as the desktop Thanks page (src/support_api.rs).
+COPY client/src/data/supporters.json client/src/data/support.json ./client/src/data/
 WORKDIR /build/engine
 
 # Populate the webui/ embed directory from the frontend build output.
@@ -191,11 +193,18 @@ COPY --from=builder /build/engine/target/release/ps5upload-unrar /ps5upload-unra
 COPY --from=builder /rootfs/ /
 COPY --from=builder --chown=65532:65532 /rootfs-data/ /
 ENV HOME=/data TMPDIR=/tmp PS5UPLOAD_DOCKER=1 PS5UPLOAD_BASE_URL=$PS5UPLOAD_BASE_URL
+# The web UI over HTTPS too, on the engine port + 1 (19114; PS5UPLOAD_HTTPS_PORT moves it), with a
+# self-signed certificate kept in /data/.ps5upload/https. A browser on another device needs it for
+# controllers, the microphone and video decoding. PS5UPLOAD_HTTPS=0 turns it off.
+ENV PS5UPLOAD_HTTPS=1
 # Saved servers (with their encrypted credentials), install history, the
 # artwork cache and the backport library live here. Mount a volume on it so
 # they survive a container upgrade: `-v ps5upload-data:/data`.
 VOLUME ["/data"]
 EXPOSE 19113
+EXPOSE 19114
+# PS5Upload Play finds the engine on the LAN (UDP probe; reaches the container with host networking).
+EXPOSE 19261/udp
 # Run as an unprivileged user (65532 = nobody in distroless convention).
 # scratch has no /etc/passwd, so we use a raw numeric UID — the kernel
 # doesn't need a passwd entry to run a process. Port 19113 > 1024 so

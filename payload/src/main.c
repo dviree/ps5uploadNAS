@@ -11,6 +11,7 @@
 #include <pthread.h>
 #include <dlfcn.h>
 #include <ps5/kernel.h>
+#include "console_download.h"
 #include "helper_uninstall.h"
 #include "app_dump.h"
 #include "activity.h"
@@ -27,6 +28,9 @@
 #include "sigpipe_guard.h"
 #include "wake_watchdog.h"
 #include "tailnet_node.h"
+#include "stream_relay.h"
+#include "usbnet.h"
+#include "app_api.h"
 #include "icon_keeper.h"
 #include "fakelib_overlay.h"
 #include "vinput.h"
@@ -44,9 +48,11 @@
 
 #include "proc_identity.h"
 #include "webui_api.h"
+#include "webui_queue.h"
 #include "webui_server.h"
 #include "webui_settings.h"
 #include "webui_tile.h"
+#include "folder_rebind.h"
 /* Sony "debugger" / system-process authid. Setting our process's
  * ucred authid to this value grants the credentials Sony's kernel
  * stubs check before allowing sensor reads / launches / installs
@@ -444,8 +450,13 @@ static void startup_trace(const char *stage) { start_trace(stage); }
  *
  * Uses dup2 (async-safe, robust): if an open fails the corresponding
  * descriptor is left untouched. Unbuffered so a crash can't lose the tail.
- * One .old generation is kept so it can't grow without bound. */
-static void redirect_stdio_to_file(void) {
+ * One .old generation is kept so it can't grow without bound.
+ *
+ * Returns 0, or the open's errno when stderr is still the launcher's: then nothing this helper
+ * prints reaches the file, and startup.log says so (#1027: a start whose startup.log stages
+ * stopped early had no stderr.log section at all, and nothing told a failed open from a lost
+ * file). */
+static int redirect_stdio_to_file(void) {
     const char *path = PS5UPLOAD2_RUNTIME_ROOT "/stderr.log";
     struct stat st;
     if (stat(path, &st) == 0 && st.st_size > 512 * 1024) {
@@ -461,7 +472,7 @@ static void redirect_stdio_to_file(void) {
     }
 
     int fd = open(path, O_WRONLY | O_CREAT | O_APPEND, 0644);
-    if (fd < 0) return;
+    if (fd < 0) return errno ? errno : -1;
     dup2(fd, STDOUT_FILENO);
     dup2(fd, STDERR_FILENO);
     if (fd != STDOUT_FILENO && fd != STDERR_FILENO) close(fd);
@@ -490,6 +501,7 @@ static void redirect_stdio_to_file(void) {
     }
     fprintf(stderr, "=== ps5upload payload v%s stdio — session start %lld ===\n",
             PS5UPLOAD2_VERSION, (long long)ts.tv_sec);
+    return 0;
 }
 
 /* This helper's version where the app finds it in the ELF (12.6.15): the app and the engine read
@@ -638,8 +650,11 @@ int main(void) {
     /* Now that the runtime root exists, capture stdout+stderr to a fetchable
      * file and detach stdin so the helper's own error diagnostics survive for
      * bug reports. */
-    redirect_stdio_to_file();
-    startup_trace("STDIO_REDIRECTED");
+    int stdio_err = redirect_stdio_to_file();
+    if (stdio_err == 0)
+        startup_trace("STDIO_REDIRECTED");
+    else
+        start_tracef("STDIO_REDIRECT_FAILED errno=%d", stdio_err);
     /* Logged here, not at the lock: before the redirect stderr is the sender's socket, gone by now. */
     if (start_info.waited)
         fprintf(stderr, "[payload2] start lock: helper pid %d was starting; waited %lld ms for it\n",
@@ -935,6 +950,8 @@ int main(void) {
         if (plan.serve) (void)webui_api_server_start();
         else fprintf(stderr, "webui: PS5Upload Minion is off (%s enabled:false); the page is not served\n",
                      WEBUI_SETTINGS_PATH);
+        /* The page's queue (#982) goes on whether or not the page is served. */
+        webui_queue_start();
         startup_trace("WEBUI_STARTED");
         /* Every start with the tile on: the tile thread registers PSUP00001 again whenever app.db
          * does not list it, and logs "webui tile: ensure ok/FAILED"; a failure reaches the page and
@@ -944,16 +961,36 @@ int main(void) {
             webui_tile_request(1, WEBUI_PORT);
         }
     }
+    /* Registered folder games: their binds at /system_ex/app/<id> are gone after a restart of the
+     * PS5, and nothing else puts them back unless a mount payload runs (#1084, folder_rebind.h).
+     * Its own thread, after AVA1 is up; failure is logged, never fatal. */
+    folder_rebind_start();
+    startup_trace("FOLDER_REBIND_STARTED");
 
     /* "Put this PS5 on Tailscale": join the tailnet if the user turned it on (tailnet_node.h).
      * After AVA1 is up, since the tailnet serves its port. Failure is logged, never fatal. */
     if (tailnet_node_boot() != 0) fprintf(stderr, "[tailnet] not started\n");
     startup_trace("TAILNET_STARTED");
 
+    /* A USB Ethernet adapter, experimental (usbnet.h): the watcher runs whether or not one is plugged
+     * in, and starts the adapter daemon only while one is and the setting is on. After AVA1 and the
+     * page, whose ports the daemon serves on the adapter. Failure is logged, never fatal. */
+    if (usbnet_boot() != 0) fprintf(stderr, "[usbnet] not started\n");
+    startup_trace("USBNET_STARTED");
+
+    /* PS5Upload Play's loopback API (app_api.h): 127.0.0.1:9181, on whatever the Minion switch says.
+     * After AVA1 (its requests run inside the local-RPC gate). A bind failure is retried by its own
+     * thread (an old helper may still hold the port for a moment); a start failure is logged. */
+    if (app_api_start() != 0) fprintf(stderr, "[appapi] not started\n");
+    startup_trace("APPAPI_STARTED");
+
     /* The AVA1 server runs on its own threads; this thread has nothing left to serve. It waits for
      * node.shutdown or the takeover flag (runtime_request_shutdown), then tears down. */
     runtime_wait_for_shutdown(&state);
     startup_trace("SHUTDOWN_REQUESTED");
+    /* Before the AVA1 server stops (which cancels running operations): a download stopped by
+     * this keeps its pieces to be continued by the next helper. */
+    console_download_stopping();
     /* Say who is leaving before anything else: the record of this instance goes away at the end of
      * the stop, and a helper started meanwhile (the app stops this one first, then sends the new
      * one) must still find this process and wait for it to be gone (runtime_reap_prior_instance). */
@@ -968,6 +1005,10 @@ int main(void) {
     /* Leave the tailnet first: the next instance wants the same UDP port (41641). */
     tailnet_node_shutdown();
     startup_trace("STOP_TAILNET_DONE");
+    /* The adapter daemon stops cleanly (its MAC stopped, the adapter put back) and is waited for. */
+    stream_relay_shutdown();
+    usbnet_shutdown();
+    startup_trace("STOP_USBNET_DONE");
 
     /* Persist tracked play time before we go. The watcher only saves every
      * 60s, so a payload swap in between would otherwise drop the current
@@ -989,6 +1030,7 @@ int main(void) {
      * (this does NOT return while one runs: only the exit watchdog armed above (8 s, or up to 60 s while a Sony call runs) can end the
      * process then), then stop the data layer so journals are closed and durable jobs resume. */
     webui_stop(); /* bounded: joins its workers within 2 s, detaches a stuck one */
+    app_api_stop(); /* never waits: its thread closes the listener within a slice */
     startup_trace("STOP_WEBUI_DONE");
 
     {
@@ -1005,12 +1047,21 @@ int main(void) {
      * note makes the next helper wait instead of killing this one). Then the kernel R/W lock, for a
      * moment at most, so no multi-step kernel write is half done when the process goes. */
     runtime_exit_barrier();
+#ifdef PS5UPLOAD_REAP_TRACE
+    startup_trace("EXIT_BARRIER_DONE");
+#endif
 
     (void)runtime_clear_ownership(&state);
     /* Only ours: a newer helper's record stays. */
     serving_record_clear(PS5UPLOAD2_RUNTIME_DIR, (int)getpid());
+#ifdef PS5UPLOAD_REAP_TRACE
+    startup_trace("OWNERSHIP_CLEARED");
+#endif
     /* A dump stopped mid-decrypt may have left the kernel's vnode pager swapped: put it back. */
     app_dump_pager_emergency_restore();
+#ifdef PS5UPLOAD_REAP_TRACE
+    startup_trace("PAGER_RESTORE_DONE");
+#endif
     /* The last line: the record of the exit this helper made itself. (After the wipe below nothing
      * may be written: it would make the folders again.) */
     startup_trace(hu_requested() ? "EXIT_UNINSTALL" : "EXIT");

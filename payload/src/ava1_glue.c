@@ -6,8 +6,10 @@
 #include "app_dump.h"
 #include "archive_extract.h"
 #include "console_convert.h"
+#include "console_download.h"
 
 #include <errno.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -15,9 +17,11 @@
 #include <sys/sysctl.h>
 #include <sys/types.h>
 #include <time.h>
+#include <unistd.h>
 
 #include "ava1_aead.h"
 #include "ava1_data.h"
+#include "ava1_ends.h"
 #include "ava1_events.h"
 #include "ava1_app_gen.h"
 #include "ava1_journal.h"
@@ -28,6 +32,10 @@
 #include "ava1_thread.h"
 #include "config.h"
 #include "mesh.h"
+#include "console_events.h"
+#include "lease_runtime.h"
+#include "webui_codec.h"
+#include "leases.h"
 #include "fs_jobs.h"
 #include "webui_pkg.h"
 #include "mgmt_rpc.h"
@@ -39,6 +47,10 @@
 
 #define AVA1_DIR "/data/ps5upload/ava"
 #define AVA1_JOBS AVA1_DIR "/jobs"
+/* The job event log a bug report reads with fs.read, so outside AVA1_DIR: fs.read refuses the
+ * trust store's folder, and the log's old place there (AVA1_DIR "/events.log") could never be
+ * read. ava1_events.c rolls it at 1 MiB into ".old" beside it, like the helper's other logs. */
+#define AVA1_EVENTS_PATH "/data/ps5upload/ava1_events.log"
 
 /* Set once, before the server starts (so before any rpc call): the data layer is running.
  * Without it the data plane's methods are unknown here, matching the missing CAP. */
@@ -46,7 +58,22 @@ static int g_data_on;
 
 /* Data-plane jobs (upload root, download root, job.copy source and destination) walk trees, so they refuse the
  * trust store AND its ancestors (path_policy.h: path_tree_op_refused). */
-static int may_write(const char *p) { return is_path_allowed(p) && !path_tree_op_refused(p); }
+static int may_write(const char *p) {
+    /* ...and no new write where a delete, move or install holds it (leases.h): the upload or copy
+     * would land in a folder that is going away. Checked when a job opens, never per chunk. */
+    const char *why = !is_path_allowed(p)       ? "not a folder the helper writes to"
+                      : path_tree_op_refused(p) ? "the helper's own protected folder"
+                      : !lease_runtime_may_write(p) ? "a delete, move or install is using it"
+                                                    : NULL;
+    if (why) {
+        /* #1101: the refusal used to leave no trace on the PS5; the log names the rule and the
+         * folder's real path (a link or a mount can resolve somewhere the path does not say) */
+        char real[PATH_MAX];
+        fprintf(stderr, "[ava1] write refused: %s (%s, real path %s)\n", p, why,
+                realpath(p, real) ? real : strerror(errno));
+    }
+    return why == NULL;
+}
 
 /* The same rule fs.read uses (runtime.c mgmt_fs_read_allowed): the writable allowlist, the avatar
  * and inserted-disc (#497) read-only carve-outs, or a system partition read when the peer asked for
@@ -56,6 +83,11 @@ static int may_read(const char *p, int unsafe_read) {
     if (path_tree_op_refused(p)) return 0;
     return mgmt_fs_read_allowed(p, unsafe_read);
 }
+
+/* A folder's size (JOB_OP_TREE_SIZE, fs_jobs.c): fs.read's rule as it is. The store and what is in
+ * it are refused there; a folder above the store is sized (the walk skips the store), where
+ * may_read refused /, /user, /data and /data/ps5upload outright. */
+static int may_size(const char *p) { return mgmt_fs_read_allowed(p, 0); }
 
 /* 1 same device, 0 crosses (refuse: a cross-device rename panics this kernel), -1 unknown.
  * Callers treat anything but 1 as a refusal: unknown is never "same" (review 007 #4). */
@@ -73,6 +105,17 @@ static void on_pair_request(const char *peer_name, uint32_t code) {
 }
 
 static void on_log(const char *msg) { fprintf(stderr, "%s\n", msg); }
+
+/* Why a connection the server served ended (#986): every one goes to stderr.log, and the ring a
+ * bug report reads keeps them too, except a lane that ended only because its session already had
+ * (the session's own record, kept, says why). */
+static void on_end(const ava1_end_t *e) {
+    char line[AVA1_ENDS_LINE];
+    (void)ava1_end_format(e, line, sizeof line);
+    fprintf(stderr, "[ava1] connection ended: %s\n", line);
+    if (e->lane != 0 && e->reason == AVA1_END_SESSION_ENDED) return;
+    ava1_ends_add(line);
+}
 
 /* The mesh (mesh.c) answers who may connect and keeps the device list; it reaches the server through
  * these. */
@@ -168,12 +211,33 @@ static void read_firmware(char *out, size_t cap) {
     ps5_firmware_from_kernel(kv, out, cap);
 }
 
+/* A register or unregister that went through: the apps refresh that title (console_events.h). */
+static void titles_event(uint16_t method, const uint8_t *body, uint32_t n) {
+    ava1_mgmt_text_t q;
+    char tid[32];
+    if (ava1_mgmt_text_decode(body, n, &q) != 0) return;
+    if (webui_json_str((const char *)q.body, q.body_len, "title_id", tid, sizeof tid) != 1) tid[0] = 0;
+    cev_titles_changed(tid, method == AVA1_METHOD_APP_REGISTER ? "registered" : "unregistered");
+}
+
 static int rpc(uint16_t method, const uint8_t *body, uint32_t body_len, uint8_t *out, size_t cap,
                size_t *out_len) {
     static const char version[] = PS5UPLOAD2_VERSION;
     ava1_node_info_t ni;
     ava1_w_t w;
     char firmware[64];
+    /* Leases first (leases.h): a delete, rename, move, overwrite, unregister, register or unmount
+     * that would pull something from under another surface's work is refused here, whoever asks
+     * (the page, an app, an old engine), with ERR_BUSY and a cause every app can show. */
+    {
+        int g = lease_guard_rpc(method, body, body_len, ava1_server_rpc_peer(), out, cap, out_len);
+        if (g >= 0) return g;
+    }
+    if (method == AVA1_METHOD_APP_REGISTER || method == AVA1_METHOD_APP_UNREGISTER) {
+        int rc = mgmt_rpc_dispatch(method, body, body_len, out, cap, out_len);
+        if (rc == AVA1_STATUS_OK) titles_event(method, body, body_len);
+        return rc;
+    }
     /* First, so the data plane's methods win over the fallbacks below. */
     if (g_data_on) {
         int rc = ava1_data_rpc(method, body, body_len, out, cap, out_len);
@@ -231,10 +295,14 @@ int ava1_payload_start(void) {
      * blocked it (mesh.c). The launcher stays trusted through its slot below. */
     if (mesh_start(MESH_DIR, &MESH_HOOKS, PS5UPLOAD2_VERSION) != 0)
         on_log("mesh: cannot create " MESH_DIR "; the device list is kept in memory only");
+    /* the lease table, the console journal and the library cache (leases.h): before any call */
+    lease_runtime_start();
     cfg.admit_new = mesh_admit;
     cfg.refused = mesh_refused;
     cfg.rpc = rpc;
     cfg.log = on_log;
+    ava1_ends_open(AVA1_ENDS_PATH);
+    cfg.on_end = on_end;
     {
         ava1_data_cfg_t dc;
         int rc;
@@ -249,7 +317,11 @@ int ava1_payload_start(void) {
             on_log("ava1: cannot create the jobs folder; transfers are unavailable");
         } else {
             /* The human-readable job event log a bug report reads (SPEC section 7.3 / Task 9). */
-            ava1_events_set_path(AVA1_DIR "/events.log");
+            ava1_events_set_path(AVA1_EVENTS_PATH);
+            /* The copies at the old place stopped growing and nothing can read them: removed by
+             * their exact names, nothing else in the trust store's folder is touched. */
+            (void)unlink(AVA1_DIR "/events.log");
+            (void)unlink(AVA1_DIR "/events.log.old");
             ava1_log_event("payload start: data layer up");
             /* Wall time only here: GC compares file mtimes, which are wall-clock. */
             rc = ava1_jobs_gc(AVA1_JOBS, (int64_t)time(NULL), 7 * 86400);
@@ -265,13 +337,16 @@ int ava1_payload_start(void) {
             else {
                 cfg.data = ava1_data_hooks();
                 /* the data layer's own rules (SPEC.md §18.5), and the read-back of large files on request
-                 * (JF_READBACK, SPEC.md §13.5; #783) */
-                cfg.caps = AVA1_CAP_DATA_PLANE | AVA1_CAP_SHARED_JOBS | AVA1_CAP_READBACK;
+                 * (JF_READBACK, SPEC.md §13.5; #783), and the caller's unfinished uploads on request (job.parked,
+                 * job.discard and JF_REVERIFY, SPEC.md §7.1.2; #1120) */
+                cfg.caps = AVA1_CAP_DATA_PLANE | AVA1_CAP_SHARED_JOBS | AVA1_CAP_READBACK | AVA1_CAP_JOB_RECOVERY;
                 g_data_on = 1;
+                __atomic_store_n(&fsj_size_may_read, may_size, __ATOMIC_RELEASE);
                 fsj_register_ops(); /* job.run: delete, chmod -R, hash, crc32 (the table adds the rest) */
                 webui_pkg_register_ops(); /* job.run: the console page's package install */
                 archive_extract_register(); /* job.run: an archive extracted on the console */
                 console_convert_register(); /* job.run: a game inspected or converted on the console */
+                console_download_register(); /* job.run: a link downloaded by the console (Download to PS5) */
                 app_dump_register(); /* job.run: a running title dumped to a drive */
             }
         }

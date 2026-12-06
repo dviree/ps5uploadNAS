@@ -247,6 +247,11 @@ pub struct LiveNotes {
     /// went through this computer when it did.
     pub route: std::sync::atomic::AtomicU8,
     pub route_reason: std::sync::Mutex<Option<String>>,
+    /// Which of the console's links the job's session went through (`LIVE_LINK_*`; 0 = nothing
+    /// to say: the console never reported a USB adapter), and the adapter link's speed (Mb/s,
+    /// with `LIVE_LINK_USB` only). Written each time the job gets a session.
+    pub link: std::sync::atomic::AtomicU8,
+    pub link_mbps: std::sync::atomic::AtomicU32,
     /// The job's telemetry (where its time went, the console's own end-of-job line), as the
     /// transport last reported it. The engine writes it into the per-job record when the job
     /// ends (review 009 #4).
@@ -261,6 +266,25 @@ pub const LIVE_PHASE_MEASURING: u8 = 2;
 pub const LIVE_PHASE_LISTING: u8 = 3;
 pub const LIVE_ROUTE_DIRECT: u8 = 1;
 pub const LIVE_ROUTE_RELAY: u8 = 2;
+/// The console's own network address.
+pub const LIVE_LINK_CONSOLE: u8 = 1;
+/// The console's USB Ethernet adapter (`crate::usbnet`).
+pub const LIVE_LINK_USB: u8 = 2;
+
+impl LiveNotes {
+    /// The link a session went through (`crate::route::link_of`; None leaves nothing to say).
+    pub fn note_link(&self, link: Option<crate::route::Link>) {
+        use crate::route::Link;
+        use std::sync::atomic::Ordering::Relaxed;
+        let (code, mbps) = match link {
+            None => (0, 0),
+            Some(Link::Console) => (LIVE_LINK_CONSOLE, 0),
+            Some(Link::Usb { mbps }) => (LIVE_LINK_USB, mbps),
+        };
+        self.link_mbps.store(mbps, Relaxed);
+        self.link.store(code, Relaxed);
+    }
+}
 
 /// [`zip_entry_name`] from the raw bytes alone: UTF-8 when they are, else CP437 (the
 /// `zip` crate's own fallback), so the central-directory parser, the inspector and the
@@ -559,7 +583,7 @@ pub fn zip_plan_preview_with_progress(
     if let Some(pair) = files.windows(2).find(|w| w[0].0 == w[1].0) {
         bail!("{}: two zip entries name the same file", pair[0].0);
     }
-    let total = files.iter().map(|(_, s)| *s).sum();
+    let total = files.iter().fold(0u64, |a, (_, s)| a.saturating_add(*s));
     Ok((total, files))
 }
 
@@ -661,7 +685,7 @@ pub fn inspect_7z_with_progress(
             continue;
         }
         file_count += 1;
-        total_uncompressed += e.size();
+        total_uncompressed = total_uncompressed.saturating_add(e.size());
         if let Some(rel) = sanitize_7z_entry(e.name()) {
             names.push(&rel);
         } else {
@@ -730,7 +754,7 @@ pub fn sevenz_plan_preview_with_progress(
         if !excludes.is_empty() && crate::excludes::is_excluded_strings(Path::new(&rel), excludes) {
             continue;
         }
-        total += e.size();
+        total = total.saturating_add(e.size());
         files.push((rel, e.size()));
         seen += 1;
         if seen.is_multiple_of(1000) {
@@ -1340,8 +1364,12 @@ mod rar_support {
         }
         // An allow-list ("!*.pkg") picks files out of folders; the folders that hold none
         // of them must not be created on the console as empty shells.
-        if excludes.iter().any(|e| e.starts_with('!')) {
-            dirs.retain(|d: &String| files.iter().any(|(f, _)| f.starts_with(&format!("{d}/"))));
+        // Chosen entries ("=Game") keep an empty folder inside a chosen one, and only that.
+        if crate::excludes::picks_some(excludes) {
+            dirs.retain(|d: &String| {
+                files.iter().any(|(f, _)| f.starts_with(&format!("{d}/")))
+                    || crate::excludes::keeps_empty_dir(d, excludes)
+            });
         }
         if files.iter().any(|(_, s)| rar_size_unknown(*s)) {
             measure_unknown_sizes(&path_str, password, solid, &mut files, watch)?;

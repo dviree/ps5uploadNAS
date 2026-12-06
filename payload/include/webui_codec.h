@@ -21,6 +21,9 @@ int webui_json_str(const char *json, size_t n, const char *key, char *out, size_
 int webui_json_u64(const char *json, size_t n, const char *key, uint64_t *out);
 /* true / false: 1 found (*out 1 or 0), 0 absent, -1 any other value. */
 int webui_json_bool(const char *json, size_t n, const char *key, int *out);
+/* A signed integer value: 1 found, 0 absent, -1 present but not an integer (a string, a fraction,
+ * an exponent, more than 18 digits). */
+int webui_json_i64(const char *json, size_t n, const char *key, long long *out);
 
 /* 1 when top-level `key` is present with the value null, else 0. */
 int webui_json_null(const char *json, size_t n, const char *key);
@@ -53,11 +56,16 @@ int webui_list_to_json(const uint8_t *res, size_t n, char *out, size_t cap);
 /* An encoded ava1_job_list_result_t as
  *   {"jobs":[{"job":"<32 hex>","kind":"upload"|"download"|"copy"|"op"|"other",
  *             "state":"running"|"done"|"failed","files_done":N,"files_total":N,
- *             "bytes_done":N,"bytes_total":N,"mine":bool},...]}
- * `mine` (may be NULL: never mine) tells whether a job is the caller's. Returns the number of
- * jobs written or -1 (does not decode, or does not fit). */
-int webui_jobs_to_json(const uint8_t *res, size_t n, int (*mine)(const uint8_t id[16], void *ctx), void *ctx,
-                       char *out, size_t cap);
+ *             "bytes_done":N,"bytes_total":N,"mine":bool[,"elapsed_s":N]},...]}
+ * `mine` (may be NULL: never mine) tells whether a job is the caller's. `elapsed` (may be NULL)
+ * gives the milliseconds since a job started, or < 0 when that is not known: elapsed_s is left out
+ * then (#981). Returns the number of jobs written or -1 (does not decode, or does not fit). */
+int webui_jobs_to_json(const uint8_t *res, size_t n, int (*mine)(const uint8_t id[16], void *ctx),
+                       int64_t (*elapsed)(const uint8_t id[16], void *ctx), void *ctx, char *out, size_t cap);
+/* The same, with "device":"<name>" on a job `device` names (a paired PC's, #1073; NULL or "" = none). */
+int webui_jobs_to_json_dev(const uint8_t *res, size_t n, int (*mine)(const uint8_t id[16], void *ctx),
+                           int64_t (*elapsed)(const uint8_t id[16], void *ctx),
+                           const char *(*device)(const uint8_t id[16], void *ctx), void *ctx, char *out, size_t cap);
 
 /* The longest operation result /api/jobs/status carries (a HASH result is ~2.2 KiB with a long
  * path; CRC32 and FFPFSC_UNPACK far less). A longer one is answered as "result":null. */
@@ -93,6 +101,15 @@ int webui_rename_detour(const char *from, const char *to, unsigned salt, char *t
  * ,"mode":"0777"; may be NULL) and the closing brace. Returns the length, or -1 (no path, or
  * it does not fit; out is then ""). */
 int webui_path_job_args(char *out, size_t cap, const char *path, const char *name, const char *tail);
+
+/* An archive extract's members after the path, as archive_extract.c reads them:
+ * ,"dest":"…"[,"password":"…"],"merge":b,"replace":b[,"list":true][,"free":true][,"top":"…"]. `password`
+ * and `top` NULL (or `top` "") leave theirs out; `top` is the extractor's "from/to/…" (an empty `to`
+ * leaves that top-level entry out: "Choose items", #969). `free_archive`: delete the archive as it is
+ * unpacked (payload/extractor/src/xfree.h); with `list`, only ask how that would go. Returns the
+ * length, or -1 when it does not fit (out is then ""). */
+int webui_extract_tail(char *out, size_t cap, const char *dest, const char *password, int merge, int replace,
+                       int list, const char *top, int free_archive);
 
 /* 16 bytes as 32 lowercase hex characters + NUL. */
 void webui_hex16(const uint8_t id[16], char out[33]);
@@ -131,8 +148,29 @@ int webui_is_game_title_id(const char *tid);
  * offset (`tz_min`: minutes ahead of UTC, without summer time) and its summer-time flag (`summer`:
  * 1 while it is in effect, which moves the clock an hour ahead); tz_ok / summer_ok say whether each
  * could be read. 1 with *out set; 0 when the zone was not read or is no real zone (beyond -12:00 or
- * +14:00), so the page keeps the browser's own. A flag that was not read counts as no summer time. */
+ * +14:00), so the page keeps the browser's own. A flag that was not read counts as no summer time.
+ * A value that can only be seconds (a multiple of 900 past the minutes range, #978) is read as such. */
 int webui_tz_minutes(int tz_ok, int tz_min, int summer_ok, int summer, long *out);
+
+/* Whether `min` is a real zone's offset (-12:00 .. +14:00). */
+int webui_tz_offset_ok(long min);
+/* Whether `min` can be the page's time zone setting: a real offset in whole quarter hours. */
+int webui_tz_setting_ok(long min);
+/* The zone from the console's own clock conversion (#978): `local` is what the console turns the
+ * moment `utc` into (both seconds since 1970). 1 with *out set to local - utc in minutes when that
+ * is a real zone (whole quarter hours, -12:00 .. +14:00); 0 otherwise. */
+int webui_tz_kernel_minutes(long long utc, long long local, long *out);
+
+/* Where the page's time zone came from (/api/status `tz_src`, webui_tz_src_name). */
+enum { WEBUI_TZ_NONE = 0, WEBUI_TZ_SETTING, WEBUI_TZ_KERNEL, WEBUI_TZ_REGISTRY };
+/* The page's time zone (#978): the Minion setting when one is set (set_ok); else the console's own
+ * clock conversion (kern_ok); else the registry (reg_ok). The conversion answering UTC while the
+ * registry names another zone gives the registry's (a clock never given its zone reads UTC).
+ * Values that are no real zone count as not read. Returns the WEBUI_TZ_* source with *out set, or
+ * WEBUI_TZ_NONE with *out untouched. */
+int webui_tz_pick(int set_ok, long set_min, int kern_ok, long kern_min, int reg_ok, long reg_min, long *out);
+/* "setting", "console", "registry" or "none". */
+const char *webui_tz_src_name(int src);
 
 /* From a PROC_FOCUS reply ({"apps":[{"title_id":..,"app_id":..},...],"focus_app_id":N,
  * "big_app_id":N,...}): what Home shows as running (and may close). First the app that owns the
@@ -176,6 +214,14 @@ const char *webui_cheats_toggle_error(const char *cause, size_t n);
  * unmount, so a running game is never asked about: it would lose its image (ruling R20). */
 const char *webui_unmount_refusal(const char *p, int game_running);
 
+/* Library care's unmount of a disk image (Minion's Mount puts one at <drive>/<folder>/<name>, as the app's
+ * Mount does, so webui_unmount_refusal's "a drive's path" rule would refuse it): why `p` is refused, or
+ * NULL. `volumes` is FS_VOLUMES' JSON. "system_volume" for "/" and the drives themselves (/data, /user,
+ * /mnt/usbN, /mnt/extN) and anything under /system*, /preinst*, /dev*; "not_image_mount" unless the
+ * volumes list `p` exactly with a non-empty "source_image" (a drive never has one); then "game_running"
+ * as webui_unmount_refusal. The helper's FS_UNMOUNT still refuses a mount it did not make. */
+const char *webui_image_unmount_refusal(const char *p, const char *volumes, size_t n, int game_running);
+
 /* ---- games and processes (APP_LAUNCH / APP_UNREGISTER / APP_ICON_SET / PROCESS_LIST / PROCESS_KILL) ---- */
 
 /* Why the Games section may not act on `tid`, or NULL: "bad_title_id" (not 4-15 ASCII letters and
@@ -192,9 +238,19 @@ const char *webui_app_refusal(const char *tid, int destructive);
  * offers one. */
 const char *webui_proc_kill_refusal(const char *json, size_t n, uint64_t pid);
 
+/* The same, for a page that says what it saw at `pid` when the person chose it: its `comm` and its
+ * `title_id` (either NULL: not said, not checked; "" is a value: no title id). A pid whose process
+ * is not that one any more (theirs ended while the question was open and the number was used again)
+ * is "not_running": the process they meant is gone, and another is never stopped in its place. */
+const char *webui_proc_kill_refusal_seen(const char *json, size_t n, uint64_t pid, const char *comm,
+                                         const char *title_id);
+
 /* From a PROCESS_LIST reply: 1 when a game ("app") process with title id `tid` runs (when
  * `other` is set: a game with any OTHER title id), 0 when none, -1 when the reply does not parse. */
 int webui_proc_game_running(const char *json, size_t n, const char *tid, int other);
+/* From a PROCESS_LIST reply: the app_id of the app process with title id `tid` (what APP_LIFECYCLE
+ * kill takes). 1 found (*app_id set), 0 not running or no app_id, -1 the reply does not parse. */
+int webui_proc_title_app_id(const char *json, size_t n, const char *tid, uint64_t *app_id);
 
 /* ---- search index (INDEX_START / INDEX_STATUS / INDEX_SEARCH / INDEX_CANCEL, runtime.c) ----
  * The handlers read their bodies with a quote-to-quote scan (no JSON unescaping), so every string the

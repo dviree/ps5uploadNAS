@@ -37,11 +37,71 @@ pub enum Health {
     Absent,
 }
 
+/// The loader's state, and whether it was asked for it just now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HealthAnswer {
+    pub health: Health,
+    /// False when the loader was not connected to: `health` is what is known without asking.
+    pub probed: bool,
+    /// Why it was not asked (`helper_send_settling`).
+    pub reason: Option<&'static str>,
+}
+
+/// What `GET /api/ps5/elfldr/health` answers. While a helper is being sent to the console, or
+/// was less than a minute ago, the loader is not asked (#1006: a second connection in the middle
+/// of a send): the answer is what that send learned, with `probed: false` and the reason.
+pub fn health_answer(host: &str, port: u16) -> HealthAnswer {
+    let console = crate::install::console_id(host);
+    if let Some(q) = ps5upload_core::loader_gate::quiet(&console) {
+        // The send that went through Payload Manager found no loader; any other took it, or
+        // holds its connection now.
+        let health = if q.loader_answered == Some(false) {
+            Health::Absent
+        } else {
+            Health::Healthy
+        };
+        crate::log_info!(
+            "elfldr on {console}: not checked, {} (answering {health:?})",
+            q.why()
+        );
+        return HealthAnswer {
+            health,
+            probed: false,
+            reason: Some("helper_send_settling"),
+        };
+    }
+    let health = probe(
+        &console,
+        port,
+        Duration::from_secs(3),
+        Duration::from_secs(5),
+    );
+    HealthAnswer {
+        health,
+        probed: true,
+        reason: None,
+    }
+}
+
+/// The answer `ensure` gives instead of touching the loader while a helper is being sent or is
+/// still starting: the one a settling console gets, so the app asks again a little later.
+fn send_settling(host: &str) -> Option<Outcome> {
+    let q = ps5upload_core::loader_gate::quiet(host)?;
+    crate::log_info!("elfldr on {host}: left for later, {}", q.why());
+    Some(Outcome {
+        action: "skipped",
+        health: None,
+        reason: Some("console_settling"),
+        pid: None,
+    })
+}
+
 /// Ask the loader on `ip:port` the harmless request and classify what comes back.
 pub fn probe(ip: &str, port: u16, connect_timeout: Duration, reply_timeout: Duration) -> Health {
     // A console given with the helper's port (`<ip>:<port>`, as the other routes take it)
     // is still that console: joined as it was, it named no host and read as "absent".
     let ip = crate::install::console_id(ip);
+    ps5upload_core::loader_gate::note_connect(&ip, port, "loader check");
     let Ok(targets) = join_host_port(&ip, port).to_socket_addrs() else {
         return Health::Absent;
     };
@@ -68,6 +128,97 @@ pub fn probe(ip: &str, port: u16, connect_timeout: Duration, reply_timeout: Dura
             pl::abort_with_rst(&c);
             Health::Stuck
         }
+    }
+}
+
+/// How long the patched build (third_party/elfldr/ps5upload.patch, `CONN_READ_TIMEOUT_SEC`)
+/// lets a connection stay silent before it drops it. The stock build waits forever.
+const PATCHED_READ_DEADLINE: Duration = Duration::from_secs(15);
+
+/// What a loader does with a connection that sends nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SilentClient {
+    /// It answered and hung up at about the patched build's deadline, after this long: it
+    /// carries the fix the swap exists for.
+    Dropped(Duration),
+    /// It kept the connection waiting past the deadline: the stock build, which a dropped
+    /// link wedges for good.
+    Kept,
+    /// Neither: no connection, a reset, or an answer well before the deadline. Unknown.
+    Unclear,
+}
+
+/// Whether the loader on `ip:port` drops a silent connection the way the patched build does.
+///
+/// This is the one difference between the two that shows from outside: their replies are byte
+/// for byte the same, both run as `elfldr.elf`, and a copy a user stores in Payload Manager
+/// under any file name (#1027: "ELF-loader-(PS5Upload-patched)") cannot be read back from the
+/// running process. It costs up to `deadline` plus `margin`, during which the loader serves
+/// nobody else (it takes one connection at a time); a stock loader is reset at the end and goes
+/// back to accepting.
+pub fn silent_client_check(
+    ip: &str,
+    port: u16,
+    connect_timeout: Duration,
+    deadline: Duration,
+    margin: Duration,
+) -> SilentClient {
+    let ip = crate::install::console_id(ip);
+    ps5upload_core::loader_gate::note_connect(&ip, port, "read-deadline check");
+    let Ok(targets) = join_host_port(&ip, port).to_socket_addrs() else {
+        return SilentClient::Unclear;
+    };
+    let Some(mut c) = targets
+        .into_iter()
+        .find_map(|sa| TcpStream::connect_timeout(&sa, connect_timeout).ok())
+    else {
+        return SilentClient::Unclear;
+    };
+    let _ = c.set_read_timeout(Some(deadline + margin));
+    let started = Instant::now();
+    let mut buf = [0u8; 64];
+    let got = c.read(&mut buf);
+    let waited = started.elapsed();
+    match got {
+        // An answer (the patched build writes "Unknown payload format" and closes) or a close.
+        // Only one near the deadline is the patched build's; much earlier is something else.
+        Ok(_) if waited + margin >= deadline => SilentClient::Dropped(waited),
+        Ok(_) => SilentClient::Unclear,
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+            ) =>
+        {
+            // Reset, never a plain close: a loader takes EOF as "run what you read".
+            pl::abort_with_rst(&c);
+            SilentClient::Kept
+        }
+        Err(_) => {
+            pl::abort_with_rst(&c);
+            SilentClient::Unclear
+        }
+    }
+}
+
+/// After [`decide`] said `Upgrade`: whether the swap is still needed, given what the running
+/// loader did with a silent connection. One that already drops it is kept (#1027: a patched
+/// build that Payload Manager starts at boot was replaced after every boot); anything else is
+/// swapped as before.
+pub fn upgrade_after_check(check: SilentClient) -> Decision {
+    match check {
+        SilentClient::Dropped(_) => Decision::Skip("already patched"),
+        SilentClient::Kept | SilentClient::Unclear => Decision::Upgrade,
+    }
+}
+
+/// A decision in words, for the log.
+fn decision_words(d: Decision) -> String {
+    match d {
+        Decision::Upgrade => "check whether it is already the patched build".into(),
+        Decision::Recover(why) => format!("recover it ({why})"),
+        Decision::Skip("current") => "keep it (this app put it there this boot)".into(),
+        Decision::Skip(why) => format!("leave it ({why})"),
     }
 }
 
@@ -169,16 +320,7 @@ fn store_path() -> Option<std::path::PathBuf> {
     if cfg!(test) {
         return None; // tests never touch the person's data folder
     }
-    let data = std::env::var("PS5UPLOAD_DATA_DIR")
-        .ok()
-        .filter(|v| !v.trim().is_empty());
-    let home = std::env::var("HOME")
-        .ok()
-        .or_else(|| std::env::var("USERPROFILE").ok())
-        .filter(|v| !v.trim().is_empty());
-    data.map(std::path::PathBuf::from)
-        .or_else(|| home.map(|h| std::path::PathBuf::from(h).join(".ps5upload")))
-        .map(|d| d.join("elfldr_installed.json"))
+    ps5upload_core::state_dir::state_dir().map(|d| d.join("elfldr_installed.json"))
 }
 
 fn load_remembered(host: &str) -> Option<Remembered> {
@@ -270,6 +412,12 @@ pub fn ensure(host: &str) -> Result<Outcome, String> {
     let mgmt = crate::console_addr(host);
     // One spelling per console for the loader lock, the probe and what is remembered of it.
     let host = &crate::install::console_id(host);
+    // #1006: not while a helper is being sent or is still starting. Asked first, before anything
+    // is asked of the console and before the loader lock (the send holds it), and again once
+    // the lock is ours.
+    if let Some(later) = send_settling(host) {
+        return Ok(later);
+    }
     // #842: a swap kills a process and starts another; not while the console goes to rest or in
     // the minute after a wake (the helper's power phase). Answered at once, before the loader
     // lock (sends must not wait on it), and the app asks again a little later.
@@ -289,6 +437,10 @@ pub fn ensure(host: &str) -> Result<Outcome, String> {
     }
     let lock = loader_lock(host);
     let _loader = lock.lock().unwrap_or_else(|e| e.into_inner());
+    // A send may have run while this waited for the lock.
+    if let Some(later) = send_settling(host) {
+        return Ok(later);
+    }
     let before = elfldr_pids(&mgmt)?;
     let mine = installed()
         .lock()
@@ -302,7 +454,49 @@ pub fn ensure(host: &str) -> Result<Outcome, String> {
         Duration::from_secs(3),
         Duration::from_secs(5),
     );
-    match decide(&before, mine, health) {
+    let mut decision = decide(&before, mine, health);
+    crate::log_info!(
+        "elfldr on {host}: running {before:?}; put there by this app this boot: {}; answers: {health:?} -> {}",
+        mine.map_or_else(|| "none".to_string(), |p| format!("pid {p}")),
+        decision_words(decision)
+    );
+    if decision == Decision::Upgrade {
+        // #1027: the loader started at boot may already be the patched build (a copy stored in
+        // Payload Manager). Ask it the one question that tells them apart before replacing it.
+        let check = silent_client_check(
+            host,
+            LOADER_PORT,
+            Duration::from_secs(3),
+            PATCHED_READ_DEADLINE,
+            Duration::from_secs(4),
+        );
+        decision = upgrade_after_check(check);
+        let running = before.first().copied().unwrap_or_default();
+        match check {
+            SilentClient::Dropped(after) => crate::log_info!(
+                "elfldr on {host}: pid {running} dropped a silent connection after {:.1} s, as the patched build does: kept, not replaced",
+                after.as_secs_f32()
+            ),
+            SilentClient::Kept => crate::log_info!(
+                "elfldr on {host}: pid {running} kept a silent connection open past {} s, as the stock build does: replacing it with the patched build",
+                PATCHED_READ_DEADLINE.as_secs()
+            ),
+            SilentClient::Unclear => crate::log_info!(
+                "elfldr on {host}: could not tell whether pid {running} is the patched build: replacing it with the patched build"
+            ),
+        }
+        if let Decision::Skip(_) = decision {
+            // As much ours as one this app sent: not checked again this boot.
+            record_installed(host, &mgmt, running);
+            return Ok(Outcome {
+                action: "current",
+                health: Some(health),
+                reason: Some("already_patched"),
+                pid: Some(running),
+            });
+        }
+    }
+    match decision {
         Decision::Skip(reason) => Ok(Outcome {
             action: if reason == "current" {
                 "current"
@@ -372,6 +566,10 @@ pub fn ensure(host: &str) -> Result<Outcome, String> {
                 );
                 if let Some(pid) = took_over(&before, &now, answering) {
                     record_installed(host, &mgmt, pid);
+                    crate::log_info!(
+                        "elfldr on {host}: replaced pid {:?} with the patched build (pid {pid})",
+                        before.first()
+                    );
                     return Ok(Outcome {
                         action: "upgraded",
                         health: Some(answering),
@@ -491,6 +689,110 @@ mod tests {
         assert!(Arc::ptr_eq(&a, &loader_lock("192.0.2.7:9120")));
         assert!(Arc::ptr_eq(&a, &loader_lock(" 192.0.2.7 ")));
         assert!(!Arc::ptr_eq(&a, &loader_lock("192.0.2.8")));
+    }
+
+    /// A loader that takes one connection and, if `deadline` is set, drops it after that long
+    /// with the patched build's reply. Without one it waits until the client goes, like the stock
+    /// build. Returns the port and what the loader read when the client went (`Err` = a reset).
+    fn silent_loader(
+        deadline: Option<Duration>,
+    ) -> (u16, std::thread::JoinHandle<std::io::Result<usize>>) {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let h = std::thread::spawn(move || {
+            let (mut c, _) = l.accept().unwrap();
+            c.set_read_timeout(deadline.or(Some(Duration::from_secs(10))))
+                .unwrap();
+            let mut buf = [0u8; 4];
+            match c.read(&mut buf) {
+                Err(e)
+                    if deadline.is_some()
+                        && matches!(
+                            e.kind(),
+                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                        ) =>
+                {
+                    let _ = c.write_all(b"[elfldr.elf] Unknown payload format\n\r\0");
+                    Ok(0)
+                }
+                r => r,
+            }
+        });
+        (port, h)
+    }
+
+    #[test]
+    fn a_loader_that_drops_a_silent_connection_is_the_patched_build_and_is_kept() {
+        // #1027: the patched build Payload Manager started at boot was replaced after every boot.
+        // Scaled down: a 600 ms deadline stands for the patched build's 15 s.
+        let (port, h) = silent_loader(Some(Duration::from_millis(600)));
+        let check = silent_client_check(
+            "127.0.0.1",
+            port,
+            Duration::from_millis(500),
+            Duration::from_millis(600),
+            Duration::from_millis(400),
+        );
+        assert!(matches!(check, SilentClient::Dropped(_)), "{check:?}");
+        assert_eq!(
+            upgrade_after_check(check),
+            Decision::Skip("already patched")
+        );
+        h.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn a_loader_that_keeps_a_silent_connection_is_the_stock_build_and_is_replaced() {
+        let (port, h) = silent_loader(None);
+        let check = silent_client_check(
+            "127.0.0.1",
+            port,
+            Duration::from_millis(500),
+            Duration::from_millis(300),
+            Duration::from_millis(200),
+        );
+        assert_eq!(check, SilentClient::Kept);
+        assert_eq!(upgrade_after_check(check), Decision::Upgrade);
+        // The check ends with a reset, so the loader never takes the silence as a payload.
+        assert!(
+            h.join().unwrap().is_err(),
+            "expected a reset, not a plain close"
+        );
+    }
+
+    #[test]
+    fn a_check_that_cannot_tell_leaves_the_swap_as_it_was() {
+        // Nothing listening.
+        let port = {
+            let l = TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let check = silent_client_check(
+            "127.0.0.1",
+            port,
+            Duration::from_millis(300),
+            Duration::from_millis(600),
+            Duration::from_millis(200),
+        );
+        assert_eq!(check, SilentClient::Unclear);
+        assert_eq!(upgrade_after_check(check), Decision::Upgrade);
+        // An answer long before the deadline is not the patched build's.
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let h = std::thread::spawn(move || {
+            let (mut c, _) = l.accept().unwrap();
+            let _ = c.write_all(b"hello\n");
+        });
+        let check = silent_client_check(
+            "127.0.0.1",
+            port,
+            Duration::from_millis(300),
+            Duration::from_secs(3),
+            Duration::from_millis(200),
+        );
+        h.join().unwrap();
+        assert_eq!(check, SilentClient::Unclear);
+        assert_eq!(upgrade_after_check(check), Decision::Upgrade);
     }
 
     #[test]

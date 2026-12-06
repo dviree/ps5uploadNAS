@@ -4,11 +4,12 @@ import {
   t as translate,
   ensureLocaleWithRetry,
   interpolate,
-  pickLanguage,
   subscribeLocaleLoaded,
   type LanguageCode,
 } from "../i18n";
+import { firstUseLanguage } from "../lib/pickLanguage";
 import { safeGetItem, safeSetItem } from "../lib/safeStorage";
+import { LANGUAGE_LIST } from "../lib/languageNames";
 
 const STORAGE_KEY = "ps5upload.lang";
 
@@ -17,41 +18,17 @@ const STORAGE_KEY = "ps5upload.lang";
  * RTL detection is handled in `applyLang()` below; Arabic and Persian
  * trigger it (`RTL_LANGS`).
  */
-export const LANGUAGES: { code: LanguageCode; label: string }[] = [
-  { code: "en", label: "English" },
-  { code: "zh-CN", label: "简体中文" },
-  { code: "zh-TW", label: "繁體中文" },
-  { code: "hi", label: "हिन्दी" },
-  { code: "es", label: "Español" },
-  { code: "ar", label: "العربية" },
-  { code: "bn", label: "বাংলা" },
-  { code: "pl", label: "Polski" },
-  { code: "pt-BR", label: "Português (Brasil)" },
-  { code: "ru", label: "Русский" },
-  { code: "ja", label: "日本語" },
-  { code: "de", label: "Deutsch" },
-  { code: "fr", label: "Français" },
-  { code: "ko", label: "한국어" },
-  { code: "tr", label: "Türkçe" },
-  { code: "vi", label: "Tiếng Việt" },
-  { code: "id", label: "Bahasa Indonesia" },
-  { code: "it", label: "Italiano" },
-  { code: "th", label: "ไทย" },
-  { code: "hu", label: "Magyar" },
-  { code: "fa", label: "فارسی" },
-];
+export const LANGUAGES: { code: LanguageCode; label: string }[] = LANGUAGE_LIST.map((l) => ({ code: l.code as LanguageCode, label: l.label }));
 
 export const RTL_LANGS: Set<LanguageCode> = new Set(["ar", "fa"]);
 
+/** The language picked by hand (kept), else the best match for the device's language list. */
 function initialLang(): LanguageCode {
   if (typeof window === "undefined") return "en";
-  const stored = safeGetItem(STORAGE_KEY);
-  if (stored && LANGUAGES.some((l) => l.code === stored)) {
-    return stored as LanguageCode;
-  }
-  // Best-effort: the browser/OS preference list, in BCP-47 ("zh-HK", "pt-PT", "en-US").
-  const wanted = navigator.languages?.length ? navigator.languages : [navigator.language];
-  return pickLanguage(wanted, LANGUAGES.map((l) => l.code));
+  return firstUseLanguage(
+    safeGetItem(STORAGE_KEY),
+    LANGUAGES.map((l) => l.code),
+  );
 }
 
 /** Load a language's strings. If they cannot be loaded even on a retry, the app stays in English

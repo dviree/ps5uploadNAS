@@ -598,6 +598,56 @@ value = 201
 name = "METHOD_APP_RESTORE"
 ty = "u16"
 value = 202
+# Play Rooms: which engine hosts a room on this console and who plays (payload/src/play_host.c; MGMT_METHODS.md)
+[[const]]
+name = "METHOD_PLAY_ROOM"
+ty = "u16"
+value = 203
+# PS5Upload Play's one-time pairing grant from an engine (payload/src/play_host.c; MGMT_METHODS.md)
+[[const]]
+name = "METHOD_PLAY_GRANT"
+ty = "u16"
+value = 204
+# The console's controllers: guest pads and who is on each (payload/src/vpad.c; MGMT_METHODS.md)
+[[const]]
+name = "METHOD_PADS_LIST"
+ty = "u16"
+value = 205
+# USB Ethernet adapter on the PS5, experimental (payload/src/usbnet.c; MGMT_METHODS.md)
+[[const]]
+name = "METHOD_USBNET"
+ty = "u16"
+value = 206
+# Restart the PS5's home screen, only when asked (payload/src/home_restart.c; MGMT_METHODS.md)
+[[const]]
+name = "METHOD_HOME_RESTART"
+ty = "u16"
+value = 207
+# Read registry keys, read-only, secrets redacted (payload/src/reg_scan.c; MGMT_METHODS.md)
+[[const]]
+name = "METHOD_REG_READ"
+ty = "u16"
+value = 208
+# Cross-surface sync: the console's lease table (payload/src/leases.c; payload/include/leases.h)
+[[const]]
+name = "METHOD_LEASE"
+ty = "u16"
+value = 209
+# Cross-surface sync: the console journal, "since N" with a resync signal (payload/src/console_events.c)
+[[const]]
+name = "METHOD_EVENTS"
+ty = "u16"
+value = 210
+# Cross-surface sync: the shared library cache (payload/src/library_manifest.c)
+[[const]]
+name = "METHOD_LIBRARY"
+ty = "u16"
+value = 211
+# Cross-surface sync: the helper owns the installer daemon on :9115 (payload/src/webui_pkg.c)
+[[const]]
+name = "METHOD_INSTALLER_ENSURE"
+ty = "u16"
+value = 212
 [[const]]
 name = "JOB_OP_DELETE"
 ty = "u8"
@@ -654,6 +704,14 @@ value = 13
 name = "JOB_OP_CONSOLE_CONVERT" # a game folder or image on the console inspected or converted there (the converter payload)
 ty = "u8"
 value = 14
+[[const]]
+name = "JOB_OP_TREE_SIZE"       # a folder's recursive size on the console: files' bytes and what they take on disk (#974)
+ty = "u8"
+value = 15
+[[const]]
+name = "JOB_OP_CONSOLE_DOWNLOAD" # "Download to PS5": the helper downloads an http(s) link into a console folder
+ty = "u8"
+value = 16
 # fs.* entry kinds (FsEntry.kind, FsStat.kind): ENTRY_FILE (0) and ENTRY_DIR (1) above, plus:
 [[const]]
 name = "ENTRY_LINK"       # a symbolic link (not followed)
@@ -716,7 +774,11 @@ fields = [
   { name = "fan_threshold", ty = "u16" },
   { name = "fan_reapply_sec", ty = "u16" },
 ]
-ext = [{ tag = 1, name = "prior_instance", ty = "str" }]   # "clean" | "killed_externally" | "wedged" | "stale" | "replaced"
+ext = [
+  { tag = 1, name = "prior_instance", ty = "str" },   # "clean" | "killed_externally" | "wedged" | "stale" | "replaced"
+  { tag = 2, name = "usbnet", ty = "str" },           # the USB adapter while it serves: {"ip","port","mbps","chip"} as JSON text (usbnet.h)
+  { tag = 3, name = "caps", ty = "str" },             # cross-surface sync: {"leases":1,"events":1,"library":1,"installer":1} as JSON text (leases.h)
+]
 
 [[struct]]
 name = "FsList"

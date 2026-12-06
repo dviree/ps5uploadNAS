@@ -21,7 +21,8 @@ export type ConvertStatus = "pending" | "running" | "installing" | "handed" | "d
  *  `zstdLevel`), in any format, compressed or not. A folder's `zstd` / `lz4`: its files in zstd
  *  or LZ4 packs (then a game folder can be the source too). `unpackPacks`: a game in asset
  *  packs written as plain files again (a game folder can then be a folder's source too); a
- *  package of it can also leave the AMPR emulator out (`leaveOutAmprEmu`, #933). */
+ *  package of it can also leave the AMPR emulator out (`leaveOutAmprEmu`, #933), and so can a
+ *  package of a game in no packs that carries one (`leaveOutAmprEmu` alone). */
 export type ConvertBuild =
   | { kind: "pkg"; unpackPacks?: boolean; leaveOutAmprEmu?: boolean }
   | { kind: "image"; format: ImageFormat; compress: boolean; lz4?: AmprLz4Options; unpackPacks?: boolean }
@@ -138,7 +139,8 @@ export function queueTags(item: ConvertItem): QueueTag[] {
   if (packs.kind === "zstd") tags.push({ kind: "zstd", level: packs.level ?? DEFAULT_ZSTD_LEVEL });
   if (packs.kind === "lz4") tags.push({ kind: "lz4" });
   if (b?.unpackPacks) tags.push({ kind: "unpack" });
-  if (b?.kind === "pkg" && b.unpackPacks && b.leaveOutAmprEmu) tags.push({ kind: "no-emulator" });
+  // With the unpack for a packed game, alone for a plain one.
+  if (b?.kind === "pkg" && b.leaveOutAmprEmu && (b.unpackPacks || item.plainAmprEmu)) tags.push({ kind: "no-emulator" });
   if (b?.kind === "image" && b.compress && item.imageLevel) tags.push({ kind: "level", level: item.imageLevel });
   if ((!b || b.kind === "pkg") && item.language) tags.push({ kind: "language", code: item.language });
   if (freesArchive(item)) tags.push({ kind: "free-archive" });
@@ -182,6 +184,9 @@ export interface ConvertItem {
    *  of it is looked at when its turn comes and, like one made from ①, gets its packs
    *  unpacked. */
   packs?: "lz4" | "zstd" | "none";
+  /** The game checked under ① is in no packs and carries an AMPR emulator a package can leave
+   *  out (`build.leaveOutAmprEmu` alone): its queued options offer it too. */
+  plainAmprEmu?: true;
   /** What to do with the package: keep it, or install it (streamed / uploaded first). An image
    *  is kept, or ("upload") put in the Upload queue for the PS5. */
   then: ConvertThen;
@@ -207,9 +212,12 @@ export interface ConvertItem {
   status: ConvertStatus;
   packagePath?: string;
   error?: string;
+  /** The package this game's failed build wrote in full and never checked (#1002): once that
+   *  file is checked and finished (Check and finish), this game goes on from there. */
+  unchecked?: string;
 }
 
-export type NewConvertItem = Omit<ConvertItem, "id" | "status" | "packagePath" | "error">;
+export type NewConvertItem = Omit<ConvertItem, "id" | "status" | "packagePath" | "error" | "unchecked">;
 
 /** What can change on a game still waiting in the queue: every choice it was added with (#669),
  *  not only what it becomes. */
@@ -242,6 +250,8 @@ export interface ConvertRunner {
     cancelled?: boolean;
     /** `message` says where the game of a deleted archive was kept: shown even when stopped. */
     archiveGone?: boolean;
+    /** The package the failed build wrote in full and never checked. */
+    unchecked?: string;
   }>;
   /** `unverified`: the PS5 took the install but it could not be confirmed (package kept);
    *  `message` says what to check. */
@@ -323,10 +333,17 @@ interface ConvertQueueState {
   /** Hold the games still waiting: the running build is cancelled by the caller. */
   holdNext: () => void;
   clearFinished: () => void;
+  /** A package a failed build had left unchecked was checked and finished by hand (#1002): the
+   *  game it belongs to goes on as if its build had ended well (kept, or installed).
+   *  `installed`: that run installed it too. A console dump's swap is not made up for here. */
+  builtLater: (unchecked: string, packagePath: string, installed: boolean) => void;
 }
 
 let seq = 0;
 let stopRequested = false;
+/** The queue was armed when the hand-started build failed with its package written and
+ *  unchecked: armed again if that package's Check and finish is run. */
+let armedBeforeCheck = false;
 
 /** A game added while a build runs on this computer (#621): it is made after that build, in
  *  order, without pressing Start — as Upload & Install's "Start the queue when you add
@@ -344,10 +361,25 @@ export function startAfterBuild(building: boolean): void {
 /** The Convert pipeline's phase, as it changes: an armed queue starts once the hand-started
  *  build's result is put away (idle), and is disarmed when that build failed (its Retry and
  *  message stay; the user starts the queue). */
-export function pipelinePhaseChanged(phase: string): void {
-  if (!useConvertQueue.getState().armed) return;
-  if (phase === "failed") useConvertQueue.setState({ armed: false });
-  else if (phase === "idle") void useConvertQueue.getState().start();
+export function pipelinePhaseChanged(
+  phase: string,
+  /** `uncheckedLeft`: the build that failed left its package written and unchecked.
+   *  `checksIt`: the run starting now is that package's Check and finish. */
+  how: { uncheckedLeft?: boolean; checksIt?: boolean } = {},
+): void {
+  const q = useConvertQueue.getState();
+  // The failed build is being finished after all: the queue waits for its result as before.
+  if (phase === "running" && how.checksIt && armedBeforeCheck) {
+    armedBeforeCheck = false;
+    if (!q.running && q.items.some((i) => i.status === "pending")) useConvertQueue.setState({ armed: true });
+    return;
+  }
+  if (phase !== "failed") armedBeforeCheck = false;
+  if (!q.armed) return;
+  if (phase === "failed") {
+    armedBeforeCheck = !!how.uncheckedLeft;
+    useConvertQueue.setState({ armed: false });
+  } else if (phase === "idle") void q.start();
 }
 
 export const useConvertQueue = create<ConvertQueueState>((set, get) => {
@@ -355,6 +387,28 @@ export const useConvertQueue = create<ConvertQueueState>((set, get) => {
   const patch = (id: string, p: Partial<ConvertItem>) => {
     set({ items: get().items.map((i) => (i.id === id ? { ...i, ...p } : i)) });
     save();
+  };
+
+  /** A game's package is built: kept, or handed to the console queue to install. */
+  const built = (r0: ConvertRunner, item: ConvertItem, pkg: string, installed: boolean) => {
+    if (item.then === "keep" || !item.host || installed) {
+      patch(item.id, { status: "done", packagePath: pkg });
+      return;
+    }
+    // Hand off and move on: the console queue runs the install.
+    patch(item.id, { status: "installing", packagePath: pkg });
+    void r0
+      .handOff(item, pkg)
+      .then((h) =>
+        patch(
+          item.id,
+          h.ok
+            ? // Unconfirmed is not a failure, but the row must say so: its note shows by the row.
+              { status: "done", ...(h.unverified && h.message ? { error: h.message } : {}) }
+            : { status: "failed", error: h.message ?? "The install did not finish." },
+        ),
+      )
+      .catch((e: unknown) => patch(item.id, { status: "failed", error: String(e) }));
   };
 
   const loaded = typeof window === "undefined" ? { items: [], stoppedByClose: false } : load();
@@ -401,7 +455,11 @@ export const useConvertQueue = create<ConvertQueueState>((set, get) => {
       save();
     },
     start: async () => {
+      armedBeforeCheck = false;
       set({ armed: false, stoppedByClose: false });
+      // Asked to go on while a stop was still waiting for the current build: the stop is off,
+      // or the row just put back (a password retry) would wait with nothing to start it.
+      if (get().running) stopRequested = false;
       if (get().running || !runner) return;
       const r0 = runner;
       stopRequested = false;
@@ -415,7 +473,7 @@ export const useConvertQueue = create<ConvertQueueState>((set, get) => {
           if (stopRequested) break;
           const next = get().items.find((i) => i.status === "pending");
           if (!next) break;
-          patch(next.id, { status: "running", error: undefined });
+          patch(next.id, { status: "running", error: undefined, unchecked: undefined });
           let r: Awaited<ReturnType<ConvertRunner["build"]>>;
           try {
             r = await r0.build(next);
@@ -434,29 +492,15 @@ export const useConvertQueue = create<ConvertQueueState>((set, get) => {
             continue;
           }
           if (!r.ok || !r.packagePath) {
-            patch(next.id, { status: "failed", error: r.message ?? "The build did not finish." });
+            patch(next.id, {
+              status: "failed",
+              error: r.message ?? "The build did not finish.",
+              ...(r.unchecked ? { unchecked: r.unchecked } : {}),
+            });
             continue;
           }
           patch(next.id, { password: undefined });
-          const pkg = r.packagePath;
-          if (next.then === "keep" || !next.host || r.installed) {
-            patch(next.id, { status: "done", packagePath: pkg });
-            continue;
-          }
-          // Hand off and move on: the console queue runs the install.
-          patch(next.id, { status: "installing", packagePath: pkg });
-          void r0
-            .handOff(next, pkg)
-            .then((h) =>
-              patch(
-                next.id,
-                h.ok
-                  ? // Unconfirmed is not a failure, but the row must say so: its note shows by the row.
-                    { status: "done", ...(h.unverified && h.message ? { error: h.message } : {}) }
-                  : { status: "failed", error: h.message ?? "The install did not finish." },
-              ),
-            )
-            .catch((e: unknown) => patch(next.id, { status: "failed", error: String(e) }));
+          built(r0, next, r.packagePath, !!r.installed);
         }
       } finally {
         set({ running: false });
@@ -464,11 +508,23 @@ export const useConvertQueue = create<ConvertQueueState>((set, get) => {
     },
     stop: () => {
       stopRequested = true;
+      armedBeforeCheck = false;
       set({ armed: false });
     },
     holdNext: () => {
       stopRequested = true;
+      armedBeforeCheck = false;
       set({ armed: false });
+    },
+    builtLater: (unchecked, packagePath, installed) => {
+      const item = get().items.find((i) => i.status === "failed" && i.unchecked === unchecked);
+      if (!item || !runner) return;
+      // A console dump is swapped for its package inside its build: a check alone did not do
+      // that, and installing the package beside the dump is not what was asked for.
+      const swaps = item.source.startsWith("ps5://") && item.then !== "keep" && !!item.host;
+      if (swaps && !installed) return;
+      patch(item.id, { error: undefined, unchecked: undefined, password: undefined });
+      built(runner, item, packagePath, installed);
     },
     clearFinished: () => {
       set({ items: get().items.filter((i) => i.status === "pending" || i.status === "running" || i.status === "installing") });

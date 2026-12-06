@@ -23,7 +23,7 @@ use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
 
 use super::chunk::{self, Piece, Reassembler};
-use super::{nat, stun, Flow, Kind, PeerInfo, RtcSocket};
+use super::{nat, netcheck, stun, Flow, Kind, PeerInfo, RtcSocket};
 
 /// Peers being set up or connected at once, every room together.
 const MAX_PEERS: usize = 32;
@@ -657,6 +657,22 @@ pub(crate) enum Cmd {
         room: String,
         gid: String,
     },
+    /// After [`Cmd::Left`] of a guest a knock let in (13.1.10): unless its peer is connected,
+    /// the seat its `token` holds is given back now (`join::release_unconnected`) instead of
+    /// waiting out the resume window.
+    ReleaseUnconnected {
+        room: String,
+        gid: String,
+        token: String,
+    },
+    /// What the guest's offer said about its own network (netcheck's letter: `o`, `m` or `s`).
+    PeerNet {
+        room: String,
+        gid: String,
+        net: String,
+    },
+    /// The driver's sockets, for the connection check (netcheck.rs).
+    Socks(tokio::sync::oneshot::Sender<Vec<(Arc<UdpSocket>, SocketAddr)>>),
     /// A guest session's message (its length as [`Flow`] counted it).
     Up(u64, Message, usize),
     /// The session's pictures (H.265 or not) go on the peer's video track, at this stream bitrate
@@ -668,6 +684,8 @@ pub(crate) enum Cmd {
     AudioOn(u64),
     /// One of the session's sound messages: `[3][header]` or `[4][u16 BE index][Opus packet]`.
     Audio(u64, Bytes),
+    /// A Play Rooms voice bundle for the peer's `voice` channel (join_voice.rs).
+    Voice(u64, Bytes),
     /// A guest session ended.
     Gone(u64),
     /// The router mapping, made or lost.
@@ -726,14 +744,32 @@ enum Sent {
     Lost,
 }
 
-/// The datagrams a socket had no room for, in order: since when, whose, where to. (They were
-/// dropped before, `try_send_to` with its result ignored, and nothing counted them.)
+/// One datagram a socket had no room for: since when, whose, where to.
+type HeldOne = (Instant, Arc<PeerInfo>, SocketAddr, Vec<u8>);
+
+/// The datagrams a socket had no room for, in order: the players' (and every guest that is not
+/// a Play Room viewer) and the viewers' apart. (They were dropped before, `try_send_to` with its
+/// result ignored, and nothing counted them.) A player's datagram never waits behind a viewer's:
+/// it is tried while only viewers' wait, the players' held go out first, and past [`HELD_MAX`] a
+/// viewer's is dropped first.
 #[derive(Default)]
-struct Held(VecDeque<(Instant, Arc<PeerInfo>, SocketAddr, Vec<u8>)>);
+struct Held {
+    first: VecDeque<HeldOne>,
+    viewers: VecDeque<HeldOne>,
+}
 
 impl Held {
+    fn is_empty(&self) -> bool {
+        self.first.is_empty() && self.viewers.is_empty()
+    }
+
+    fn len(&self) -> usize {
+        self.first.len() + self.viewers.len()
+    }
+
     /// A datagram of `who`'s for `to`, through `send` (the socket's non-blocking send): behind
-    /// the ones still held, if any. One past [`HELD_MAX`] pushes the oldest out.
+    /// the ones of its kind still held, if any (a viewer's also behind any player's). One past
+    /// [`HELD_MAX`] pushes the oldest viewer's out, else the oldest player's.
     fn send(
         &mut self,
         who: &Arc<PeerInfo>,
@@ -742,7 +778,13 @@ impl Held {
         now: Instant,
         send: impl FnOnce(&[u8], SocketAddr) -> std::io::Result<usize>,
     ) -> Sent {
-        if self.0.is_empty() {
+        let viewer = who.viewer();
+        let clear = if viewer {
+            self.is_empty()
+        } else {
+            self.first.is_empty()
+        };
+        if clear {
             match send(data, to) {
                 Ok(_) => return Sent::Out,
                 Err(e) if no_room(&e) => {}
@@ -753,33 +795,44 @@ impl Held {
             }
         }
         who.with(|s| s.udp.waited += 1);
-        if self.0.len() >= HELD_MAX {
-            if let Some((_, old, ..)) = self.0.pop_front() {
+        if self.len() >= HELD_MAX {
+            let old = match self.viewers.pop_front() {
+                Some(o) => Some(o),
+                None => self.first.pop_front(),
+            };
+            if let Some((_, old, ..)) = old {
                 old.with(|s| s.udp.lost += 1);
             }
         }
-        self.0.push_back((now, who.clone(), to, data.to_vec()));
+        let q = if viewer {
+            &mut self.viewers
+        } else {
+            &mut self.first
+        };
+        q.push_back((now, who.clone(), to, data.to_vec()));
         Sent::Held
     }
 
-    /// The held ones again, oldest first, until the socket has no room; one held past
-    /// [`HELD_FOR`] is dropped untried. True: none is left.
+    /// The held ones again, the players' first, each oldest first, until the socket has no room;
+    /// one held past [`HELD_FOR`] is dropped untried. True: none is left.
     fn flush(
         &mut self,
         now: Instant,
         mut send: impl FnMut(&[u8], SocketAddr) -> std::io::Result<usize>,
     ) -> bool {
-        while let Some((since, who, to, data)) = self.0.front() {
-            if now.saturating_duration_since(*since) > HELD_FOR {
-                who.with(|s| s.udp.lost += 1);
-            } else {
-                match send(data, *to) {
-                    Ok(_) => {}
-                    Err(e) if no_room(&e) => return false,
-                    Err(_) => who.with(|s| s.udp.lost += 1),
+        for q in [&mut self.first, &mut self.viewers] {
+            while let Some((since, who, to, data)) = q.front() {
+                if now.saturating_duration_since(*since) > HELD_FOR {
+                    who.with(|s| s.udp.lost += 1);
+                } else {
+                    match send(data, *to) {
+                        Ok(_) => {}
+                        Err(e) if no_room(&e) => return false,
+                        Err(_) => who.with(|s| s.udp.lost += 1),
+                    }
                 }
+                q.pop_front();
             }
-            self.0.pop_front();
         }
         true
     }
@@ -802,6 +855,50 @@ pub(crate) static NET_PORT: std::sync::atomic::AtomicU16 = std::sync::atomic::At
 /// page says nothing about it.
 pub(crate) static NET_ASKED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
+
+/// The port in the settings was taken by another program when the driver started: it runs on
+/// another one until the engine starts again.
+static NET_PORT_TAKEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn port_taken() -> bool {
+    NET_PORT_TAKEN.load(Ordering::Relaxed)
+}
+
+/// What the router said about letting IPv6 in on the engine's port (PCP), while a room is open:
+/// 0 not asked (or no public IPv6 address), 1 it does, 2 it does not.
+static NET_PINHOLE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+pub(crate) fn pinhole() -> Option<bool> {
+    match NET_PINHOLE.load(Ordering::Relaxed) {
+        1 => Some(true),
+        2 => Some(false),
+        _ => None,
+    }
+}
+
+/// Internet rooms open on the driver now.
+static INTERNET_ROOMS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+pub(crate) fn internet_room_open() -> bool {
+    INTERNET_ROOMS.load(Ordering::Relaxed) > 0
+}
+
+/// The driver's sockets, when it runs (it is never started for this): the connection check asks
+/// from the engine's real port then.
+pub(crate) async fn driver_socks() -> Option<Vec<(Arc<UdpSocket>, SocketAddr)>> {
+    let net = NET
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+        .filter(|n| !n.cmd.is_closed())?;
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    net.cmd.send(Cmd::Socks(tx)).ok()?;
+    tokio::time::timeout(Duration::from_secs(1), rx)
+        .await
+        .ok()?
+        .ok()
+        .filter(|s| !s.is_empty())
+}
 
 /// What the host's page says about the router (#822): "off" (asking is off in the settings),
 /// "asking", "open" (a port is open to the internet), "shared" (a port is open, but on an address
@@ -845,6 +942,22 @@ pub(crate) fn outside_shared(ip: IpAddr) -> bool {
 }
 
 static NET: Mutex<Option<Arc<Net>>> = Mutex::new(None);
+
+/// Every port a driver started on in this process (the tests'). The driver runs in the runtime
+/// of the test that started it and a new one starts when that test ends, so [`NET_PORT`] read
+/// once is not always the port of the driver that mapped a test's room: a test telling the
+/// driver's mappings from others' checks against all of them.
+#[cfg(test)]
+pub(crate) static TEST_DRIVER_PORTS: Mutex<Vec<u16>> = Mutex::new(Vec::new());
+
+/// The tests' state dumps: is a driver running now (its task not ended)?
+#[cfg(test)]
+pub(crate) fn test_driver_alive() -> bool {
+    NET.lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .is_some_and(|n| !n.cmd.is_closed())
+}
 
 /// The driver, started on first use (in a Tokio runtime). None when no socket could be opened.
 /// A driver whose task ended (its runtime shut down: each test has its own) is started again.
@@ -1049,6 +1162,7 @@ async fn start() -> Option<Arc<Net>> {
             "together",
             "join: UDP port {wanted} for internet guests is taken by another program; using {port} this run"
         );
+        NET_PORT_TAKEN.store(true, Ordering::Relaxed);
     }
     let first = socks
         .first()
@@ -1056,6 +1170,16 @@ async fn start() -> Option<Arc<Net>> {
         .map(|a| a.port())
         .unwrap_or(0);
     NET_PORT.store(first, std::sync::atomic::Ordering::Relaxed);
+    #[cfg(test)]
+    TEST_DRIVER_PORTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .extend(
+            socks
+                .iter()
+                .filter_map(|s| s.local_addr().ok())
+                .map(|a| a.port()),
+        );
     if wanted == 0 {
         crate::join::keep_picked_port(first);
     }
@@ -1141,6 +1265,8 @@ struct Peer {
     mid: String,
     signal: mpsc::UnboundedSender<(String, serde_json::Value)>,
     cid: Option<ChannelId>,
+    /// Play Rooms voice's own channel (the page's `voice`, unordered and without resends).
+    vcid: Option<ChannelId>,
     to_session: Option<mpsc::Sender<Message>>,
     flow: Arc<Flow>,
     /// Data-channel messages (binary pieces already framed) not yet taken by the channel.
@@ -1152,6 +1278,10 @@ struct Peer {
     closing_at: Option<Instant>,
     /// Where its packets last came from (the guest's address, for the connect limit).
     last_src: Option<SocketAddr>,
+    /// The kinds of candidates the guest gave (counts only), and its own word for its network
+    /// when its offer carried one: what a connection that could not be made is explained with.
+    remote: netcheck::Kinds,
+    guest_tier: netcheck::Tier,
     /// The video track may be used (a Play Together room, the host's setting on).
     track_ok: bool,
     /// The video track, when the offer had one the engine can send on.
@@ -1225,10 +1355,14 @@ impl Driver {
                 let sock = &s.s;
                 s.held.flush(now, |d, to| sock.try_send_to(d, to));
             }
-            for p in &mut self.peers {
-                next = next.min(poll(p, &mut self.socks, &self.cmd, now));
+            // Players first: a viewer's turn never stands between a player's picture and the
+            // socket (Play Rooms; every other guest counts as a player here).
+            for viewers in [false, true] {
+                for p in self.peers.iter_mut().filter(|p| p.info.viewer() == viewers) {
+                    next = next.min(poll(p, &mut self.socks, &self.cmd, now));
+                }
             }
-            if self.socks.iter().any(|s| !s.held.0.is_empty()) {
+            if self.socks.iter().any(|s| !s.held.is_empty()) {
                 next = next.min(now + HELD_RETRY);
             }
             self.housekeep(now);
@@ -1262,7 +1396,18 @@ impl Driver {
                         None => return,
                     },
                     cmd = cmd_rx.recv() => match cmd {
-                        Some(c) => self.on_cmd(c).await,
+                        Some(c) => {
+                            self.on_cmd(c).await;
+                            // The rest of what came with it (one picture is a message for each
+                            // guest's session): all of them are in str0m before any peer is
+                            // driven, so the players' go out first.
+                            for _ in 0..TURN_TAKES {
+                                match cmd_rx.try_recv() {
+                                    Ok(c) => self.on_cmd(c).await,
+                                    Err(_) => break,
+                                }
+                            }
+                        }
                         None => return,
                     },
                     _ = tokio::time::sleep_until(next.into()) => {}
@@ -1295,6 +1440,10 @@ impl Driver {
         let Some(dest) = self.socks.get(i).map(|s| s.addr) else {
             return;
         };
+        // An answer the connection check waits for (it asks from these sockets while it runs).
+        if netcheck::take(dest, from, data) {
+            return;
+        }
         let Ok(contents) = data.try_into() else {
             return;
         };
@@ -1344,9 +1493,42 @@ impl Driver {
                 if mapped != Some(old) {
                     self.extra.retain(|c| c.addr() != old);
                 }
+                // Its forwarded-port guess goes with the last address at that outside IP.
+                let guess = SocketAddr::new(old.ip(), base.port());
+                if !kept.iter().any(|k| k.ip() == old.ip()) && mapped != Some(guess) {
+                    self.extra.retain(|c| c.addr() != guess);
+                }
             }
         }
         self.add_extra(Candidate::server_reflexive(addr, base, "udp").ok(), "stun");
+        // A port forwarded by hand: the router sends its outside port of the same number to this
+        // socket, whatever port it gave this request (a strict router gives each destination
+        // another). One more address to try; where nothing is forwarded it simply never answers.
+        if addr.is_ipv4() && addr.port() != base.port() {
+            let guess = SocketAddr::new(addr.ip(), base.port());
+            self.add_extra(
+                Candidate::server_reflexive(guess, base, "udp").ok(),
+                "a forwarded port",
+            );
+        }
+    }
+
+    /// The kinds of candidates this engine gives a guest now (counts only).
+    fn local_kinds(&self) -> netcheck::Kinds {
+        let mut k = netcheck::Kinds::default();
+        for s in &self.socks {
+            if let Ok(c) = Candidate::host(s.addr, "udp") {
+                k.note(&c, false);
+            }
+        }
+        let mapped = NET_MAPPED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .map(|(a, _)| a);
+        for c in &self.extra {
+            k.note(c, Some(c.addr()) == mapped);
+        }
+        k
     }
 
     /// A new outside candidate: for new peers, and trickled to the ones there are.
@@ -1401,14 +1583,22 @@ impl Driver {
             }
             (None, true) => {
                 // The address the router sees: the first IPv4 socket's (the one toward the LAN).
-                // UPnP and NAT-PMP map IPv4 ports only; IPv6 needs no mapping.
-                let Some(local) = self.socks.iter().map(|s| s.addr).find(|a| a.is_ipv4()) else {
+                // UPnP and NAT-PMP map IPv4 ports only. IPv6 has no port to map, but the router's
+                // firewall is asked to let the engine's port in where it speaks PCP (nat.rs).
+                let v4 = self.socks.iter().map(|s| s.addr).find(|a| a.is_ipv4());
+                let v6: Vec<SocketAddr> = self
+                    .socks
+                    .iter()
+                    .map(|s| s.addr)
+                    .filter(|a| a.is_ipv6() && !outside_shared(a.ip()))
+                    .collect();
+                if v4.is_none() && v6.is_empty() {
                     return;
-                };
+                }
                 let (tx, rx) = tokio::sync::watch::channel(true);
                 self.nat_want = Some(tx);
                 NET_ASKED.store(false, std::sync::atomic::Ordering::Relaxed);
-                tokio::spawn(keep_mapping(local, rx, self.cmd.clone()));
+                tokio::spawn(keep_mapping(v4, v6, rx, self.cmd.clone()));
             }
             _ => {}
         }
@@ -1420,6 +1610,9 @@ impl Driver {
                 self.rooms.insert(r, kind);
                 self.want_mapping(true);
                 self.want_stun(true);
+                INTERNET_ROOMS.store(self.rooms.len() - self.local_rooms.len(), Ordering::Relaxed);
+                // The connection check runs by itself once the router has had its time.
+                netcheck::kick();
             }
             Cmd::RoomOpenLocal(r, kind) => {
                 self.rooms.insert(r.clone(), kind);
@@ -1428,9 +1621,22 @@ impl Driver {
             Cmd::RoomClose(r) => {
                 self.rooms.remove(&r);
                 self.local_rooms.remove(&r);
+                INTERNET_ROOMS.store(self.rooms.len() - self.local_rooms.len(), Ordering::Relaxed);
                 if self.rooms.len() == self.local_rooms.len() {
                     self.want_mapping(false);
                     self.want_stun(false);
+                }
+            }
+            Cmd::Socks(tx) => {
+                let _ = tx.send(self.socks.iter().map(|s| (s.s.clone(), s.addr)).collect());
+            }
+            Cmd::PeerNet { room, gid, net } => {
+                if let Some(p) = self
+                    .peers
+                    .iter_mut()
+                    .find(|p| p.info.room == room && p.info.gid == gid && p.closing_at.is_none())
+                {
+                    p.guest_tier = netcheck::Tier::from_letter(&net);
                 }
             }
             Cmd::Offer {
@@ -1446,6 +1652,13 @@ impl Driver {
             } => {
                 let c = candidate.trim();
                 let c = c.strip_prefix("a=").unwrap_or(c);
+                if let Some(p) = self
+                    .peers
+                    .iter_mut()
+                    .find(|p| p.info.room == room && p.info.gid == gid && p.closing_at.is_none())
+                {
+                    p.remote.note_line(c);
+                }
                 if c.is_empty() || c.contains(".local ") {
                     return;
                 }
@@ -1460,12 +1673,28 @@ impl Driver {
                     p.rtc.add_remote_candidate(cand);
                 }
             }
+            Cmd::ReleaseUnconnected { room, gid, token } => {
+                let connected = self
+                    .peers
+                    .iter()
+                    .any(|p| p.info.room == room && p.info.gid == gid && p.rtc.is_connected());
+                if !connected {
+                    crate::join::release_unconnected(&token);
+                }
+            }
             Cmd::Left { room, gid } => {
+                let local = self.local_kinds();
+                let now = Instant::now();
                 for p in self
                     .peers
                     .iter_mut()
                     .filter(|p| p.info.room == room && p.info.gid == gid && !p.rtc.is_connected())
                 {
+                    // A guest that gave up after trying for a while could not get through (its
+                    // page waits 15 s): the reason is kept for the host's panel and a bug report.
+                    if p.closing_at.is_none() && now.duration_since(p.started) > GAVE_UP_AFTER {
+                        no_connection(p, local);
+                    }
                     fail(p, "left", "the guest left before connecting");
                 }
             }
@@ -1501,6 +1730,11 @@ impl Driver {
                     to_audio(p, &b, Instant::now());
                 }
             }
+            Cmd::Voice(id, b) => {
+                if let Some(p) = self.peers.iter_mut().find(|p| p.id == id) {
+                    to_voice(p, &b);
+                }
+            }
             Cmd::Gone(id) => {
                 if let Some(p) = self.peers.iter_mut().find(|p| p.id == id) {
                     p.to_session = None;
@@ -1515,6 +1749,8 @@ impl Driver {
                 if let Some((ext, base, how)) = m {
                     self.add_extra(Candidate::server_reflexive(ext, base, "udp").ok(), how);
                 }
+                // The router's port came or went: this side's word may have changed with it.
+                netcheck::kick();
             }
         }
     }
@@ -1589,10 +1825,13 @@ impl Driver {
         info.with(|s| s.ice = "checking");
         let flow = Arc::new(Flow::default());
         let _ = info.flow.set(flow.clone());
-        let _ = signal.send((
-            gid.clone(),
-            serde_json::json!({"type": "answer", "sdp": answer.to_sdp_string()}),
-        ));
+        // `net`: this side's word from the connection check (netcheck's letter), when known. The
+        // guest explains a connection that could not be made with it.
+        let mut said = serde_json::json!({"type": "answer", "sdp": answer.to_sdp_string()});
+        if let Some(l) = netcheck::tier_now().letter() {
+            said["net"] = l.into();
+        }
+        let _ = signal.send((gid.clone(), said));
         crate::log_at!(Debug, "together", "join: internet guest {gid}: answered");
         self.peers.push(Peer {
             id: NEXT_PEER.fetch_add(1, Ordering::Relaxed),
@@ -1602,15 +1841,20 @@ impl Driver {
             mid: first_mid(&sdp),
             signal,
             cid: None,
+            vcid: None,
             to_session: None,
             flow,
             out: VecDeque::new(),
             out_bytes: 0,
             reasm: Reassembler::new(crate::join::GUEST_MSG_MAX),
-            started: now,
+            // From the answer on (the guest cannot connect before it has it): making the answer
+            // can take a while on a busy computer, and that is not the guest's wait.
+            started: Instant::now(),
             disconnected_at: None,
             closing_at: None,
             last_src: None,
+            remote: netcheck::Kinds::of_sdp(&sdp),
+            guest_tier: netcheck::Tier::Unknown,
             track_ok: track,
             video: None,
             audio: None,
@@ -1619,12 +1863,19 @@ impl Driver {
 
     /// Ends what timed out, drains what is closing, forgets what is gone.
     fn housekeep(&mut self, now: Instant) {
-        for p in &mut self.peers {
-            if p.cid.is_none()
+        let timed_out = |p: &Peer| {
+            p.cid.is_none()
                 && p.closing_at.is_none()
                 && now.duration_since(p.started) > CONNECT_WAIT
-            {
+        };
+        // Reckoned only when a peer timed out (this runs on every turn of the driver).
+        let local = self.peers.iter().any(timed_out).then(|| self.local_kinds());
+        for p in &mut self.peers {
+            if timed_out(p) {
                 let ice = p.info.with(|s| s.ice);
+                if let Some(local) = local {
+                    no_connection(p, local);
+                }
                 fail(p, "timeout", &format!("no connection (ICE {ice})"));
             }
             if p.disconnected_at
@@ -1658,6 +1909,40 @@ impl Driver {
             keep
         });
     }
+}
+
+/// A guest that leaves the hub this long after its offer, still unconnected, could not connect.
+/// (Tests: long enough that a guest leaving right after its offer is never counted as giving up,
+/// even on a slow, busy runner.)
+pub(crate) const GAVE_UP_AFTER: Duration =
+    Duration::from_millis(if cfg!(test) { 2000 } else { 8000 });
+
+/// ICE ended without a working pair: why (netcheck::why_failed), from the kinds of candidates
+/// each side had and each side's word for its network. For the host's panel, the log and a bug
+/// report: counts and words, never an address.
+fn no_connection(p: &mut Peer, local: netcheck::Kinds) {
+    if p.rtc.is_connected() {
+        return;
+    }
+    let reason = netcheck::why_failed(
+        local.side(netcheck::tier_now()),
+        p.remote.side(p.guest_tier),
+        Some(p.last_src.is_some()),
+    );
+    let cands = format!("host {}; guest {}", local.words(), p.remote.words());
+    crate::log_at!(
+        Info,
+        "together",
+        "join: internet guest {} could not connect: {reason} ({cands}; this side {:?}, the guest {:?}; its packets {})",
+        p.info.gid,
+        netcheck::tier_now(),
+        p.guest_tier,
+        if p.last_src.is_some() { "arrived" } else { "never arrived" }
+    );
+    p.info.with(|s| {
+        s.reason = Some(reason);
+        s.cands = Some(cands);
+    });
 }
 
 /// Ends a peer: the session (if any) hears its channel close, the panel says why.
@@ -1885,6 +2170,23 @@ fn on_event(p: &mut Peer, e: Event, cmd: &mpsc::UnboundedSender<Cmd>) {
             );
         }
         Event::ChannelOpen(cid, label) => {
+            // Play Rooms voice: a guest's second channel, once the session's is open.
+            if label == VOICE_LABEL
+                && p.kind == Kind::Join
+                && p.cid.is_some()
+                && p.vcid.is_none()
+                && p.closing_at.is_none()
+            {
+                p.vcid = Some(cid);
+                p.info.voice.store(true, Ordering::Relaxed);
+                crate::log_at!(
+                    Debug,
+                    "together",
+                    "join: internet guest {}: voice channel open",
+                    p.info.gid
+                );
+                return;
+            }
             if label != p.kind.label() || p.cid.is_some() || p.closing_at.is_some() {
                 return;
             }
@@ -1945,6 +2247,23 @@ fn on_event(p: &mut Peer, e: Event, cmd: &mpsc::UnboundedSender<Cmd>) {
             }
         }
         Event::ChannelData(d) => {
+            if p.vcid.is_some() && Some(d.id) == p.vcid {
+                // Voice frames only, whole, and dropped (never the peer) when the session is busy:
+                // they never take the room the pad frames on the session channel need.
+                if d.binary
+                    && d.data.first() == Some(&crate::join_voice::KIND_VOICE_UP)
+                    && d.data.len() <= 4 + crate::join_voice::OPUS_MAX
+                {
+                    if let Some(tx) = p
+                        .to_session
+                        .as_ref()
+                        .filter(|t| t.capacity() > TO_SESSION / 2)
+                    {
+                        let _ = tx.try_send(Message::Binary(d.data.into()));
+                    }
+                }
+                return;
+            }
             if Some(d.id) != p.cid {
                 return;
             }
@@ -1984,6 +2303,11 @@ fn on_event(p: &mut Peer, e: Event, cmd: &mpsc::UnboundedSender<Cmd>) {
             }
         }
         Event::ChannelClose(cid) => {
+            if Some(cid) == p.vcid {
+                p.vcid = None;
+                p.info.voice.store(false, Ordering::Relaxed);
+                return;
+            }
             if Some(cid) == p.cid {
                 p.to_session = None;
                 if p.closing_at.is_none() {
@@ -2372,6 +2696,18 @@ fn to_audio(p: &mut Peer, b: &[u8], now: Instant) {
     }
 }
 
+/// The label of the data channel a guest page opens for Play Rooms voice.
+pub(crate) const VOICE_LABEL: &str = "voice";
+
+/// A voice bundle onto the peer's `voice` channel, whole (one bundle is a few hundred bytes); a
+/// bundle the channel does not take now is dropped, never queued.
+fn to_voice(p: &mut Peer, b: &[u8]) {
+    let Some(cid) = p.vcid else { return };
+    if let Some(mut ch) = p.rtc.channel(cid) {
+        let _ = ch.write(true, b);
+    }
+}
+
 /// RTP ticks (48 kHz) per frame from the sound's header: `[channels][?][u32 rate][u32 samples
 /// per frame]` (big-endian, pad/watchPlayer.ts reads it the same way).
 pub(crate) fn audio_ticks(h: &[u8]) -> Option<u64> {
@@ -2391,49 +2727,32 @@ pub(crate) fn track_au(au: &[u8], hevc: bool, header: Option<&[u8]>) -> Vec<u8> 
     }
 }
 
-/// Keeps the router mapping for `local` while `want` says so: made within the budget, renewed at
-/// half its lease, removed at the end.
+/// Keeps the router open for the engine's port while `want` says so (nat::keep): the IPv4 mapping
+/// made within the budget, the IPv6 sockets let through the router's firewall where it speaks PCP,
+/// both renewed at half the lease and removed at the end.
 async fn keep_mapping(
-    local: SocketAddr,
-    mut want: tokio::sync::watch::Receiver<bool>,
+    v4: Option<SocketAddr>,
+    v6: Vec<SocketAddr>,
+    want: tokio::sync::watch::Receiver<bool>,
     cmd: mpsc::UnboundedSender<Cmd>,
 ) {
-    let search = nat_search();
-    let Some(search) = search else { return };
-    let mut m = nat::map(local, &search).await;
-    NET_ASKED.store(true, std::sync::atomic::Ordering::Relaxed);
-    if let Some(mm) = &m {
-        let _ = cmd.send(Cmd::Mapped(Some((mm.external, mm.local, mm.how()))));
-    }
-    loop {
-        tokio::select! {
-            r = want.changed() => {
-                if r.is_err() || !*want.borrow() {
-                    break;
-                }
-            }
-            _ = tokio::time::sleep(nat::LEASE / 2) => {
-                match &mut m {
-                    Some(mm) => {
-                        if !nat::renew(mm).await {
-                            m = None;
-                            let _ = cmd.send(Cmd::Mapped(None));
-                        }
-                    }
-                    None => {
-                        m = nat::map(local, &search).await;
-                        if let Some(mm) = &m {
-                            let _ = cmd.send(Cmd::Mapped(Some((mm.external, mm.local, mm.how()))));
-                        }
-                    }
-                }
-            }
+    let Some(search) = nat_search() else { return };
+    nat::keep(v4, v6, search, want, |c| match c {
+        nat::Change::Asked => NET_ASKED.store(true, Ordering::Relaxed),
+        nat::Change::Mapped {
+            external,
+            local,
+            how,
+        } => {
+            let _ = cmd.send(Cmd::Mapped(Some((external, local, how))));
         }
-    }
-    if let Some(mm) = m {
-        nat::remove(mm).await;
-    }
-    let _ = cmd.send(Cmd::Mapped(None));
+        nat::Change::Lost => {
+            let _ = cmd.send(Cmd::Mapped(None));
+        }
+        nat::Change::Pinhole(on) => NET_PINHOLE.store(if on { 1 } else { 2 }, Ordering::Relaxed),
+    })
+    .await;
+    NET_PINHOLE.store(0, Ordering::Relaxed);
 }
 
 /// STUN requests in flight, shared by [`keep_stun`] (which sends them) and the driver (which takes
@@ -2541,7 +2860,7 @@ async fn keep_stun(
 
 /// Where to look for the router: the LAN's SSDP and NAT-PMP, or (tests) the fake router a test
 /// names, never the real one.
-fn nat_search() -> Option<nat::Search> {
+pub(crate) fn nat_search() -> Option<nat::Search> {
     #[cfg(test)]
     {
         TEST_NAT.lock().unwrap_or_else(|e| e.into_inner()).clone()
@@ -2555,9 +2874,20 @@ fn nat_search() -> Option<nat::Search> {
 #[cfg(test)]
 pub(crate) static TEST_NAT: Mutex<Option<nat::Search>> = Mutex::new(None);
 
+/// The tests that keep a port open on a fake router take turns (held for the whole test): the
+/// ones that point [`TEST_NAT`] at theirs (the driver and the bridge then ask it), and the ones
+/// that run `nat::keep` themselves. `cargo test` runs a module's tests side by side in one
+/// process, where [`TEST_NAT`] is one for all (one test's router, or its `None` at the end, would
+/// be the one the other's driver and bridge ask) and `nat::release_all` ends every keeper there is
+/// (it took a running bridge's and the driver's ports off their router mid-test, #1032).
+#[cfg(test)]
+pub(crate) static ROUTER_TURN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 #[cfg(test)]
 #[path = "track_bench.rs"]
 mod track_bench;
+#[cfg(test)]
+pub(crate) use track_bench::{hold_room, release_room};
 
 #[cfg(test)]
 mod track_tests {
@@ -2755,10 +3085,75 @@ mod track_tests {
         for i in 0..HELD_MAX + 3 {
             h.send(&who, to, &[i as u8], t0, |_, _| full());
         }
-        assert_eq!(h.0.len(), HELD_MAX);
+        assert_eq!(h.len(), HELD_MAX);
         assert_eq!(who.udp().lost, 4);
         assert!(h.flush(t0 + HELD_FOR + ms, |_, _| panic!("tried one held too long")));
         assert_eq!(who.udp().lost, 4 + HELD_MAX as u64);
+    }
+
+    /// 13.0.8: a viewer's datagrams the socket had no room for never hold up a player's. Before,
+    /// one queue held everyone's in order: with a viewer's waiting, a player's went behind them
+    /// untried, and a full queue dropped whoever's was oldest.
+    #[test]
+    fn a_players_datagram_never_waits_behind_a_viewers() {
+        let role = |viewer: bool| {
+            let w = Arc::new(crate::rp_stream_api::WatchOnly::default());
+            w.on.store(viewer, Ordering::Relaxed);
+            w
+        };
+        let (player, viewer) = (
+            PeerInfo::new("held-roles", "p"),
+            PeerInfo::new("held-roles", "v"),
+        );
+        let seat = role(true);
+        player.set_role(role(false));
+        viewer.set_role(seat.clone());
+        let t0 = Instant::now();
+        let to: SocketAddr = "127.0.0.1:9".parse().unwrap();
+        let full = || -> std::io::Result<usize> { Err(std::io::Error::from_raw_os_error(ENOBUFS)) };
+        let mut h = Held::default();
+        let mut out: Vec<Vec<u8>> = Vec::new();
+        // The viewer's are held (no room)…
+        assert_eq!(h.send(&viewer, to, b"v1", t0, |_, _| full()), Sent::Held);
+        let did = h.send(&viewer, to, b"v2", t0, |_, _| {
+            panic!("tried ahead of its own")
+        });
+        assert_eq!(did, Sent::Held);
+        // …and the player's is tried at once, and goes when there is room.
+        let did = h.send(&player, to, b"p1", t0, |d, _| {
+            out.push(d.to_vec());
+            Ok(d.len())
+        });
+        assert_eq!(did, Sent::Out);
+        // No room for the player's either: on the next try it goes before the viewer's.
+        assert_eq!(h.send(&player, to, b"p2", t0, |_, _| full()), Sent::Held);
+        assert!(h.flush(t0, |d, _| {
+            out.push(d.to_vec());
+            Ok(d.len())
+        }));
+        assert_eq!(
+            out,
+            [
+                b"p1".to_vec(),
+                b"p2".to_vec(),
+                b"v1".to_vec(),
+                b"v2".to_vec()
+            ]
+        );
+        // Full: the viewer's go first, the player's are kept.
+        for i in 0..HELD_MAX / 2 {
+            h.send(&player, to, &[i as u8], t0, |_, _| full());
+        }
+        for i in 0..HELD_MAX {
+            h.send(&viewer, to, &[i as u8], t0, |_, _| full());
+        }
+        assert_eq!(h.len(), HELD_MAX);
+        assert_eq!(player.udp().lost, 0, "no player's datagram was pushed out");
+        assert_eq!(viewer.udp().lost, (HELD_MAX / 2) as u64);
+        // A viewer the host moves to a seat is a player from its next datagram (join.rs flips
+        // the flag the socket was given).
+        seat.on.store(false, Ordering::Relaxed);
+        assert!(!viewer.viewer());
     }
 
     #[test]

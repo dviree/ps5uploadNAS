@@ -46,6 +46,9 @@ struct Target {
     replace: Option<bool>,
     #[serde(default)]
     app_version: Option<String>,
+    /// `1`: replace the helper even though friends are playing through Play Together.
+    #[serde(default)]
+    confirm_friends: Option<String>,
 }
 
 impl Target {
@@ -83,6 +86,9 @@ struct SendRequest {
     /// that file cannot be read or is not an ELF (a damaged copy of the app's own helper).
     #[serde(default)]
     bundled: bool,
+    /// Replace the helper even though friends are playing through Play Together.
+    #[serde(default, deserialize_with = "crate::together_guard::de_confirm")]
+    confirm_friends: bool,
     /// A helper send's options (mode, force, replace, app_version).
     #[serde(flatten)]
     opts: SendOpts,
@@ -94,6 +100,9 @@ struct CheckBody {
     /// The file is a ps5upload helper: sending it stops the helper that runs now.
     #[serde(default)]
     helper: bool,
+    /// Go ahead even though friends are playing through Play Together (together_guard.rs).
+    #[serde(default, deserialize_with = "crate::together_guard::de_confirm")]
+    confirm_friends: bool,
 }
 
 pub fn router<S: Clone + Send + Sync + 'static>(installs: PkgInstallStateHandle) -> Router<S> {
@@ -110,7 +119,13 @@ pub fn router<S: Clone + Send + Sync + 'static>(installs: PkgInstallStateHandle)
         )
         .route(
             "/api/payload/send-check",
-            post(move |Json(body): Json<CheckBody>| check(installs.clone(), body)),
+            post(
+                move |headers: HeaderMap,
+                      Query(confirm): Query<crate::together_guard::ConfirmQuery>,
+                      Json(body): Json<CheckBody>| {
+                    check(installs.clone(), headers, confirm, body)
+                },
+            ),
         )
         .route("/api/payload/bundled", axum::routing::get(bundled))
 }
@@ -164,14 +179,20 @@ fn gated_response(result: Result<Result<SentPayload, GateError>, String>) -> Res
     }
 }
 
-/// A helper image to `host`'s loader through the gate (blocking work on its own thread).
+/// A helper image to `host`'s loader through the gate (blocking work on its own thread). With
+/// friends playing through Play Together (the helper runs their controllers): 409
+/// `friends_playing` unless `confirmed` (together_guard.rs).
 async fn send_helper_gated(
     installs: PkgInstallStateHandle,
     host: String,
     label: String,
     image: Vec<u8>,
     opts: SendOpts,
+    confirmed: bool,
 ) -> Response {
+    if let Some(r) = crate::together_guard::check(Some(&host), &HeaderMap::new(), confirmed) {
+        return r;
+    }
     let result = tokio::task::spawn_blocking(move || {
         if let Some(m) = away_refusal(&host) {
             return Err(GateError::Failed(m));
@@ -226,8 +247,14 @@ fn refused(code: &str) -> Response {
 
 /// `POST /api/payload/send-check {host, helper}`: for a send this engine does not make itself (the
 /// desktop app's own socket): 200 once it can go, 409 `{error}` (`pkg_install_busy`, `helper_busy`,
-/// `loader_busy`) when it should not.
-async fn check(installs: PkgInstallStateHandle, body: CheckBody) -> Response {
+/// `loader_busy`) when it should not. A helper with friends playing through Play Together: 409
+/// `friends_playing` unless confirmed (together_guard.rs).
+async fn check(
+    installs: PkgInstallStateHandle,
+    headers: HeaderMap,
+    confirm: crate::together_guard::ConfirmQuery,
+    body: CheckBody,
+) -> Response {
     let host = crate::install::console_id(body.host.trim());
     if host.is_empty() {
         return (
@@ -235,6 +262,15 @@ async fn check(installs: PkgInstallStateHandle, body: CheckBody) -> Response {
             Json(json!({"error":"Choose a console."})),
         )
             .into_response();
+    }
+    if body.helper {
+        if let Some(r) = crate::together_guard::check(
+            Some(&host),
+            &headers,
+            body.confirm_friends || confirm.yes(),
+        ) {
+            return r;
+        }
     }
     if let Some(code) = refusal(&installs, &host, body.helper) {
         return refused(code);
@@ -362,8 +398,13 @@ async fn send(
         .get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
         .is_some_and(|v| v.to_ascii_lowercase().contains("json"));
+    let confirmed = crate::together_guard::header_confirms(&headers)
+        || target
+            .confirm_friends
+            .as_deref()
+            .is_some_and(crate::together_guard::says_yes);
     if is_json {
-        return send_json(installs, &bytes).await;
+        return send_json(installs, &bytes, confirmed).await;
     }
     let opts = target.opts();
     let host = target.host.unwrap_or_default().trim().to_string();
@@ -371,12 +412,20 @@ async fn send(
     if host.is_empty() || port == 0 || !bytes.starts_with(b"\x7fELF") {
         return bad_request("Choose an ELF payload and a valid loader address and port.");
     }
-    // As the send below decides it (it then stops the running helper): the AVA1 marker alone
-    // missed a helper the send recognised by its name string, and the refusal that keeps a
-    // running transfer from being cut was skipped.
-    let helper = image_is_helper(UPLOAD_LABEL, &bytes) || crate::console_payload::is_helper(&bytes);
+    // Exactly as the send below decides it (it then stops the running helper), so the refusal
+    // that keeps a running transfer from being cut sees the same answer. Not the AVA1 trust slot
+    // alone: any program built on AVA1 carries one.
+    let helper = image_is_helper(UPLOAD_LABEL, &bytes);
     if helper && port == PS5_LOADER_PORT {
-        return send_helper_gated(installs, host, UPLOAD_LABEL.into(), bytes.to_vec(), opts).await;
+        return send_helper_gated(
+            installs,
+            host,
+            UPLOAD_LABEL.into(),
+            bytes.to_vec(),
+            opts,
+            confirmed,
+        )
+        .await;
     }
     if let Some(refused) = send_refused(&installs, &host, port, helper) {
         return refused;
@@ -394,11 +443,12 @@ async fn send(
     sent_response(result)
 }
 
-async fn send_json(installs: PkgInstallStateHandle, body: &[u8]) -> Response {
+async fn send_json(installs: PkgInstallStateHandle, body: &[u8], confirmed: bool) -> Response {
     let req: SendRequest = match serde_json::from_slice(body) {
         Ok(r) => r,
         Err(e) => return bad_request(&format!("bad request: {e}")),
     };
+    let confirmed = confirmed || req.confirm_friends;
     let host = req.host.trim().to_string();
     let port = req.port.unwrap_or(PS5_LOADER_PORT);
     if host.is_empty() || port == 0 {
@@ -410,7 +460,9 @@ async fn send_json(installs: PkgInstallStateHandle, body: &[u8]) -> Response {
         let given = req.path.clone();
         let image = tokio::task::spawn_blocking(move || bundled_or_given(given.as_deref())).await;
         return match image {
-            Ok(Ok((label, image))) => send_helper_gated(installs, host, label, image, opts).await,
+            Ok(Ok((label, image))) => {
+                send_helper_gated(installs, host, label, image, opts, confirmed).await
+            }
             Ok(Err(e)) => (
                 StatusCode::BAD_GATEWAY,
                 Json(json!({ "ok": false, "error": e, "status": e })),
@@ -455,27 +507,21 @@ async fn send_json(installs: PkgInstallStateHandle, body: &[u8]) -> Response {
         }
         _ => return bad_request("give either path or payload_id"),
     };
-    // A file that cannot be read says so when the send opens it.
-    let probed = path.clone();
-    let helper = tokio::task::spawn_blocking(move || {
-        use std::io::Read;
-        let mut head = Vec::new();
-        std::fs::File::open(&probed)
-            .and_then(|f| f.take(512 * 1024).read_to_end(&mut head))
-            .is_ok()
-            && is_ps5upload_payload(&probed, &head)
-    })
-    .await
-    .unwrap_or(false);
+    // The whole file, as the send reads it: the helper's version marker sits megabytes in. A
+    // file that cannot be read says so when the send opens it.
+    let read = path.clone();
+    let image = tokio::task::spawn_blocking(move || read_payload_file(&read).ok())
+        .await
+        .ok()
+        .flatten();
+    let helper = image
+        .as_deref()
+        .is_some_and(|image| is_ps5upload_payload(&path, image));
     if helper && port == PS5_LOADER_PORT {
         // Every helper send goes through the gate (helper_send), the desktop app's included.
-        let read = path.clone();
-        let image = tokio::task::spawn_blocking(move || read_payload_file(&read)).await;
-        return match image {
-            Ok(Ok(image)) => send_helper_gated(installs, host, path, image, opts).await,
-            Ok(Err(e)) => sent_response(Ok(Err(e))),
-            Err(e) => sent_response(Err(e.to_string())),
-        };
+        if let Some(image) = image {
+            return send_helper_gated(installs, host, path, image, opts, confirmed).await;
+        }
     }
     if let Some(refused) = send_refused(&installs, &host, port, helper) {
         return refused;
@@ -587,6 +633,7 @@ mod tests {
             force: None,
             replace: None,
             app_version: None,
+            confirm_friends: None,
         })
     }
 
@@ -777,21 +824,24 @@ mod tests {
         drop(busy);
         let response = check(
             installs.clone(),
+            HeaderMap::new(),
+            Default::default(),
             CheckBody {
                 host: host.into(),
                 helper: false,
+                confirm_friends: false,
             },
         )
         .await;
         assert_eq!(response.status(), StatusCode::OK);
     }
 
-    /// A helper sent as bytes from the browser is known as the send knows it (its name string),
-    /// not only by the AVA1 marker: a running transfer then refuses it.
+    /// A helper sent as bytes from the browser is known as the send knows it (its version
+    /// marker): a running transfer then refuses it.
     #[tokio::test]
     async fn a_browser_sent_helper_waits_for_a_running_transfer() {
         let busy = crate::helper_stop::enter("127.0.0.1");
-        let image = Bytes::from_static(b"\x7fELF\x02\x01\x01 ps5upload helper build");
+        let image = Bytes::from_static(b"\x7fELF\x02\x01\x01 x PS5UPLOAD_HELPER_VERSION=13.0.9;");
         let r = send(
             Default::default(),
             query(Some(PS5_LOADER_PORT)),
@@ -802,6 +852,27 @@ mod tests {
         assert_eq!(r.status(), StatusCode::CONFLICT);
         assert_eq!(body_json(r).await["error"], "helper_busy");
         drop(busy);
+    }
+
+    /// Another payload that only mentions ps5upload in its strings (a test ELF that writes to
+    /// /data/ps5upload-sleep-test.txt) is not the helper: it goes beside the running helper,
+    /// never in its place, so a running transfer does not hold it back either.
+    #[tokio::test]
+    async fn a_payload_that_mentions_ps5upload_is_not_the_helper() {
+        let image: &'static [u8] =
+            b"\x7fELF\x02\x01\x01 /data/ps5upload-sleep-test.txt PS5UPLOAD AVA1TRUST";
+        assert!(!image_is_helper(UPLOAD_LABEL, image));
+        let busy = crate::helper_stop::enter("127.0.0.1");
+        let r = send(
+            Default::default(),
+            query(Some(PS5_LOADER_PORT)),
+            octet(),
+            Bytes::from_static(image),
+        )
+        .await;
+        drop(busy);
+        assert_ne!(r.status(), StatusCode::CONFLICT);
+        assert_ne!(body_json(r).await["error"], "helper_busy");
     }
 
     #[test]

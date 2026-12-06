@@ -189,6 +189,11 @@ pub(crate) struct BuildReq {
     /// 5.10). A console older than the declared minimum refuses the install with `0x80a3000d`.
     #[serde(default)]
     firmware: Option<String>,
+    /// The connected console's firmware (`13.60`), when the caller knows one. With no
+    /// `firmware`, the package's size is checked against what this console opens; with neither,
+    /// against 13.x's ceiling (see `ps5upload_fpkg::package_limit`).
+    #[serde(default)]
+    console_firmware: Option<String>,
     /// `fast`, `balanced` (the default) or `smallest`: how hard the Kraken encoder works.
     #[serde(default)]
     compression: Option<String>,
@@ -228,15 +233,32 @@ pub(crate) struct BuildReq {
     /// With `unpack_packs`: which emulator, `ampr_emu` (the default) or `ampr-emu-ng`.
     #[serde(default)]
     ampr_emu_build: Option<String>,
-    /// With `unpack_packs`: leave the AMPR emulator out of the package (every
-    /// `libSceAmpr.sprx` in `fakelib` and `fakelib2`, and a kept `.orig` copy), so the game
-    /// reads its plain files through the console's own libSceAmpr. `add_ampr_emu` and
-    /// `ampr_emu_build` then do nothing. A libSceAmpr game still gets a fresh `ampr_emu.index`.
-    /// Off by default: one backported game played from a package without its emulator on FW
-    /// 5.10, which is not every game on every firmware. Refused (400) without `unpack_packs`:
-    /// packs are read only through the emulator.
+    /// Leave the AMPR emulator out of the package (every `libSceAmpr.sprx` in `fakelib` and
+    /// `fakelib2`, and a kept `.orig` copy), so the game reads its plain files through the
+    /// console's own libSceAmpr. With `unpack_packs`, for a game in asset packs: `add_ampr_emu`
+    /// and `ampr_emu_build` then do nothing. Without it, for a game that is not in packs and
+    /// carries an emulator (the inspection's `plain_ampr_emu`): the emulator's other files go
+    /// too (our trace marker, `ampr_emu.index`, a run's journal and logs), and every other
+    /// fakelib stays. A libSceAmpr game still gets a fresh `ampr_emu.index`. Off by default:
+    /// one backported game played from a package without its emulator on FW 5.10, which is not
+    /// every game on every firmware. Refused (400) for a game in packs without `unpack_packs`
+    /// (packs are read only through the emulator), and for a plain game where
+    /// `plain_ampr_emu` says why not.
     #[serde(default)]
     leave_out_ampr_emu: bool,
+}
+
+/// The firmware a package build checks its size against: the one the user asked the package
+/// for, then the connected console's. Either may be absent or unreadable.
+fn size_target(
+    firmware: Option<&str>,
+    console: Option<&str>,
+) -> ps5upload_fpkg::package_limit::SizeTarget {
+    use ps5upload_fpkg::package_limit::Firmware;
+    ps5upload_fpkg::package_limit::SizeTarget {
+        target: firmware.and_then(Firmware::parse),
+        console: console.and_then(Firmware::parse),
+    }
 }
 
 /// Why a package build's `unpack_packs` / `leave_out_ampr_emu` can't go ahead for a game in
@@ -246,7 +268,7 @@ fn package_unpack_refusal(
     leave_out_emulator: bool,
     packs: Option<&str>,
 ) -> Option<&'static str> {
-    if leave_out_emulator && !unpack {
+    if leave_out_emulator && !unpack && packs.is_some() {
         return Some(
             "leaving out the AMPR emulator goes with unpacking the asset packs: a game in packs \
              reads them only through its emulator",
@@ -349,6 +371,11 @@ struct InspectResponse {
     /// folder build's `remove_backport` would leave out, and why it can't when it can't.
     #[serde(skip_serializing_if = "Option::is_none")]
     backport: Option<crate::remove_backport::BackportReport>,
+    /// Present for a PS5 game that is not in asset packs and carries an AMPR emulator in its
+    /// fakelib: what a package's `leave_out_ampr_emu` would leave out, and why it can't when
+    /// it can't (`refusal`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    plain_ampr_emu: Option<crate::plain_emulator::PlainEmulator>,
     /// Why an image or folder build could not move this source to the Trash afterwards
     /// (`delete_source`), whatever it makes: it is on a PS5 or a server, or this engine has no
     /// Trash. Absent when it could.
@@ -365,6 +392,43 @@ fn min_firmware_of(source: &Path, declared: Option<&str>) -> Option<String> {
 fn backport_of(source: &Path) -> Option<crate::remove_backport::BackportReport> {
     let mut tree = ps5upload_fpkg::source::open(source).ok()?;
     crate::remove_backport::report(tree.as_mut())
+}
+
+/// What a plain game carries of an AMPR emulator, when it carries one (see
+/// `ps5upload_convert_core::plain_emulator`). Nothing for a game in packs (Unpack the asset
+/// packs has its own choice) or a PS4 one.
+fn plain_ampr_emu_of(
+    source: &Path,
+    inspection: &build::Inspection,
+) -> Option<crate::plain_emulator::PlainEmulator> {
+    if inspection.packs.is_some() || inspection.ps4_game || inspection.ps4_kind.is_some() {
+        return None;
+    }
+    let mut tree = ps5upload_fpkg::source::open(source).ok()?;
+    match crate::plain_emulator::assess(tree.as_mut()) {
+        Ok(found) => found,
+        Err(e) => {
+            crate::log_at!(Warn, "fpkg", "plain AMPR emulator check: {e}");
+            None
+        }
+    }
+}
+
+/// Why a package of the plain game `source` can't leave its AMPR emulator out, in a sentence;
+/// `None` when it can.
+fn plain_leave_out_refusal(source: &Path) -> Option<String> {
+    use crate::plain_emulator::{assess, refusal_text, CANT_LEAVE_OUT};
+    let mut tree = match ps5upload_fpkg::source::open(source) {
+        Ok(t) => t,
+        Err(e) => return Some(e.to_string()),
+    };
+    match assess(tree.as_mut()) {
+        Ok(Some(found)) => refusal_text(&found),
+        Ok(None) => Some(format!(
+            "{CANT_LEAVE_OUT}: it has none (no libSceAmpr.sprx in fakelib or fakelib2)"
+        )),
+        Err(e) => Some(e),
+    }
 }
 
 /// POST /api/fpkg/inspect — what the source is, whether it looks convertible, and what it
@@ -423,10 +487,12 @@ pub(crate) async fn fpkg_inspect_handler(
         let min_firmware =
             min_firmware_of(Path::new(&source), inspection.required_firmware.as_deref());
         let backport = backport_of(Path::new(&source));
+        let plain_ampr_emu = plain_ampr_emu_of(Path::new(&source), &inspection);
         Ok::<_, ps5upload_fpkg::Error>(InspectResponse {
             inspection,
             min_firmware,
             backport,
+            plain_ampr_emu,
             delete_source_refusal: crate::source_removal::source_refusal(Path::new(&source)),
         })
     })
@@ -449,15 +515,63 @@ fn built_packages() -> &'static std::sync::Mutex<std::collections::HashSet<PathB
     SET.get_or_init(Default::default)
 }
 
-/// Remove a package this engine built, and forget it.
+/// Remove a package this engine built, and forget it. Also a package a build wrote and never
+/// checked (`<name>.pkg.partial`, see [`fpkg_unchecked_handler`]) that nothing is using: the
+/// user's way to give its space back.
+///
+/// Disk work (a package's header is read, a file of many gigabytes is unlinked): the caller
+/// runs it off the request threads. The list of built packages is locked only to take the
+/// entry out and, if the file could not be removed, to put it back: the unlink never runs
+/// under it (a slow drive used to hold up every build's end, which adds to the same list).
 fn delete_built(path: &Path) -> Result<(), String> {
-    let mut set = built_packages().lock().unwrap_or_else(|e| e.into_inner());
-    if !set.contains(path) {
+    delete_built_with(path, &|p| std::fs::remove_file(p))
+}
+
+/// [`delete_built`], with the unlink given (a test's looks at the lock).
+fn delete_built_with(
+    path: &Path,
+    remove: &dyn Fn(&Path) -> std::io::Result<()>,
+) -> Result<(), String> {
+    if is_unchecked_package(path) {
+        let Some(_claim) = Writing::claim_written(path.to_path_buf()) else {
+            return Err(format!("{} is in use", path.display()));
+        };
+        return remove(path).map_err(|e| e.to_string());
+    }
+    let ours = built_packages()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(path);
+    if !ours {
         return Err("not a package this app built in this session".into());
     }
-    std::fs::remove_file(path).map_err(|e| e.to_string())?;
-    set.remove(path);
+    if let Err(e) = remove(path) {
+        // Still there: still this session's, so Delete can be tried again.
+        if path.symlink_metadata().is_ok() {
+            built_packages()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(path.to_path_buf());
+        }
+        return Err(e.to_string());
+    }
     Ok(())
+}
+
+/// [`folder_build::keep_both_stem`] off the request threads: every try looks at the output
+/// folder (twice), up to 999 tries, on a drive that may be asleep or a network mount.
+async fn free_stem(
+    stem: String,
+    path_of: impl Fn(&str) -> PathBuf + Send + 'static,
+) -> Option<String> {
+    tokio::task::spawn_blocking(move || {
+        crate::folder_build::keep_both_stem(&stem, |c| {
+            crate::folder_build::name_in_use(&path_of(c))
+        })
+    })
+    .await
+    .ok()
+    .flatten()
 }
 
 #[derive(Deserialize)]
@@ -466,15 +580,297 @@ pub(crate) struct DeleteReq {
 }
 
 /// POST /api/fpkg/delete — remove a package this engine built (the Convert screen's Delete
-/// package). Anything else is refused.
+/// package), or one `/api/fpkg/unchecked` lists that nothing is using. Anything else is refused.
 pub(crate) async fn fpkg_delete_handler(
     State(_): State<AppState>,
     Json(req): Json<DeleteReq>,
 ) -> impl IntoResponse {
-    match delete_built(&resolve_engine_path(&req.path)) {
-        Ok(()) => (StatusCode::OK, Json(serde_json::json!({ "ok": true }))).into_response(),
-        Err(e) => json_err(StatusCode::BAD_REQUEST, e).into_response(),
+    let path = resolve_engine_path(&req.path);
+    match tokio::task::spawn_blocking(move || delete_built(&path)).await {
+        Ok(Ok(())) => (StatusCode::OK, Json(serde_json::json!({ "ok": true }))).into_response(),
+        Ok(Err(e)) => json_err(StatusCode::BAD_REQUEST, e).into_response(),
+        Err(e) => json_err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("the delete task failed: {e}"),
+        )
+        .into_response(),
     }
+}
+
+#[derive(Deserialize)]
+pub(crate) struct UncheckedQuery {
+    /// The folder to look in; `~/Downloads/fpkgs` by default.
+    #[serde(default)]
+    dir: Option<String>,
+}
+
+/// One package a build wrote to its end and never checked.
+#[derive(serde::Serialize)]
+struct Unchecked {
+    path: String,
+    name: String,
+    bytes: u64,
+    modified_ms: u64,
+}
+
+/// The written, unchecked packages in `dir` that no build or check is using, newest first.
+fn unchecked_in(dir: &Path) -> Vec<Unchecked> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let candidates: Vec<PathBuf> = {
+        let active = active_partials().lock().unwrap_or_else(|e| e.into_inner());
+        entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| !active.contains(p))
+            .collect()
+    };
+    let mut found: Vec<Unchecked> = candidates
+        .into_iter()
+        .filter(|p| !has_download_sidecar(p) && is_unchecked_package(p) && !claimed_elsewhere(p))
+        .filter_map(|p| {
+            let meta = std::fs::metadata(&p).ok()?;
+            let modified_ms = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map_or(0, |d| d.as_millis() as u64);
+            Some(Unchecked {
+                name: p.file_name()?.to_string_lossy().into_owned(),
+                path: p.to_string_lossy().into_owned(),
+                bytes: meta.len(),
+                modified_ms,
+            })
+        })
+        .collect();
+    found.sort_by_key(|u| std::cmp::Reverse(u.modified_ms));
+    found
+}
+
+/// GET /api/fpkg/unchecked?dir= — packages in the output folder that a build wrote to their end
+/// but never checked, because the build (or the engine) stopped during its read-back (#1002).
+/// Each still has its `.pkg.partial` name; `/api/fpkg/finish` checks and names one, and
+/// `/api/fpkg/delete` removes one. `{"packages":[{"path","name","bytes","modified_ms"}]}`.
+pub(crate) async fn fpkg_unchecked_handler(
+    axum::extract::Query(q): axum::extract::Query<UncheckedQuery>,
+) -> impl IntoResponse {
+    let dir = output_dir(q.dir.as_deref());
+    let packages = tokio::task::spawn_blocking(move || unchecked_in(&dir))
+        .await
+        .unwrap_or_default();
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({ "packages": packages })),
+    )
+}
+
+#[derive(Deserialize)]
+pub(crate) struct FinishReq {
+    /// The `<name>.pkg.partial` to check and name.
+    path: String,
+    /// The package's passcode, when it was built with one of its own.
+    #[serde(default)]
+    passcode: Option<String>,
+    /// Read every block back; a sample of them otherwise (as a build's own check).
+    #[serde(default)]
+    full_verify: bool,
+}
+
+/// POST /api/fpkg/finish — the last step of a build on its own, as a job: reads back a package
+/// that was written to its end but never checked, and gives it its name (`.partial` dropped).
+/// Returns `{ job_id }`; the job has the one stage `verify` and ends with the package's path as
+/// a build does. The file is never removed, whatever the check finds.
+pub(crate) async fn fpkg_finish_handler(
+    State(state): State<AppState>,
+    Json(req): Json<FinishReq>,
+) -> impl IntoResponse {
+    let partial = resolve_engine_path(&req.path);
+    let probe = partial.clone();
+    let unchecked = tokio::task::spawn_blocking(move || is_unchecked_package(&probe))
+        .await
+        .unwrap_or(false);
+    if !unchecked {
+        return json_err(
+            StatusCode::BAD_REQUEST,
+            format!(
+                "{} is not a package that was written to its end and left unchecked",
+                partial.display()
+            ),
+        )
+        .into_response();
+    }
+    let Some(writing) = Writing::claim_written(partial.clone()) else {
+        return json_err(
+            StatusCode::CONFLICT,
+            format!("{} is in use", partial.display()),
+        )
+        .into_response();
+    };
+    let total_bytes = tokio::fs::metadata(&partial).await.map_or(0, |m| m.len());
+
+    let job_id = Uuid::new_v4();
+    crate::workshop_api::note_run(job_id, "package", &partial);
+    let cancel = register_workshop_job(job_id);
+    let bytes = Arc::new(AtomicU64::new(0));
+    let total = Arc::new(AtomicU64::new(0));
+    let started_at_ms = now_ms();
+    let verify_stage = |done: u64, total: u64| JobStage {
+        id: build::Stage::Verify.id().to_string(),
+        index: build::Stage::Verify.index(),
+        count: build::STAGE_COUNT,
+        done,
+        total,
+    };
+    set_job(
+        &state.jobs,
+        &state.events_tx,
+        job_id,
+        JobState::Running {
+            stage: Some(verify_stage(0, 0)),
+            started_at_ms,
+            bytes_sent: 0,
+            total_bytes,
+            files: Default::default(),
+            skipped_files: 0,
+            skipped_bytes: 0,
+            files_processing: 0,
+            files_finalized: 0,
+            files_finalizing_total: 0,
+            bytes_finalized: 0,
+        },
+    );
+
+    let jobs = state.jobs.clone();
+    let events_tx = state.events_tx.clone();
+    let (tick_bytes, tick_total) = (bytes.clone(), total.clone());
+    let ticker = tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let mut g = jobs.lock().unwrap_or_else(|e| e.into_inner());
+            match g.get_mut(&job_id) {
+                Some(JobState::Running {
+                    bytes_sent, stage, ..
+                }) => {
+                    let (done, of) = (
+                        tick_bytes.load(Ordering::Relaxed),
+                        tick_total.load(Ordering::Relaxed),
+                    );
+                    *stage = Some(verify_stage(done, of));
+                    if of > 0 {
+                        let share = done.min(of) as f64 / of as f64;
+                        *bytes_sent = (*bytes_sent).max((total_bytes as f64 * share) as u64);
+                    }
+                    let state = crate::event_bus::tick_wanted(&events_tx)
+                        .then(|| g.get(&job_id).map(|st| serde_json::json!(st)))
+                        .flatten();
+                    drop(g);
+                    if let Some(state) = state {
+                        let msg = serde_json::json!({ "job_id": job_id.to_string(), "job": crate::with_live_notes(job_id, state) });
+                        let _ = events_tx.send(msg.to_string());
+                    }
+                }
+                _ => break,
+            }
+        }
+    });
+
+    let state_for_job = state.clone();
+    let ticker = JobTicker(ticker.abort_handle());
+    spawn_workshop_job(move || {
+        let mut fail = JobFailOnDropGuard::new(
+            state_for_job.jobs.clone(),
+            state_for_job.events_tx.clone(),
+            job_id,
+            started_at_ms,
+        );
+        let passcode = req
+            .passcode
+            .filter(|p| !p.is_empty())
+            .unwrap_or_else(|| ps5upload_fpkg::crypto::DEFAULT_PASSCODE.to_string());
+        let sample = (!req.full_verify).then(ps5upload_fpkg::sample::fresh_seed);
+        crate::engine_log::record(
+            "info",
+            format!(
+                "fpkg: checking the written package {} ({})",
+                partial.display(),
+                if sample.is_some() { "fast" } else { "full" }
+            ),
+        );
+        let outcome = build::finish_written(
+            &partial,
+            &passcode,
+            sample,
+            Some(&cancel),
+            &mut |done, total_now| {
+                bytes.store(done, Ordering::Relaxed);
+                total.store(total_now, Ordering::Relaxed);
+            },
+        );
+        drop(writing);
+        let completed_at_ms = now_ms();
+        drop(ticker);
+        match outcome {
+            Ok(report) => {
+                built_packages()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(report.path.clone());
+                crate::engine_log::record(
+                    "info",
+                    format!(
+                        "fpkg: checked and named {} ({} bytes)",
+                        report.path.display(),
+                        report.size
+                    ),
+                );
+                set_job(
+                    &state_for_job.jobs,
+                    &state_for_job.events_tx,
+                    job_id,
+                    JobState::Done {
+                        started_at_ms,
+                        completed_at_ms,
+                        elapsed_ms: completed_at_ms.saturating_sub(started_at_ms),
+                        tx_id_hex: report.content_id.clone(),
+                        bytes_sent: report.size,
+                        dest: report.path.display().to_string(),
+                        files_sent: 0,
+                        skipped_files: 0,
+                        skipped_bytes: 0,
+                        commit_ack: None,
+                    },
+                );
+            }
+            Err(error) => {
+                crate::engine_log::record("warn", format!("fpkg: check failed: {error}"));
+                set_job(
+                    &state_for_job.jobs,
+                    &state_for_job.events_tx,
+                    job_id,
+                    JobState::Failed {
+                        started_at_ms,
+                        completed_at_ms,
+                        elapsed_ms: completed_at_ms.saturating_sub(started_at_ms),
+                        error: error.to_string(),
+                        error_reason: None,
+                        error_detail: None,
+                        error_console: None,
+                        error_space: None,
+                    },
+                );
+            }
+        }
+        fail.mark_succeeded();
+    });
+
+    (
+        StatusCode::ACCEPTED,
+        Json(JobCreated {
+            job_id: job_id.to_string(),
+        }),
+    )
+        .into_response()
 }
 
 #[derive(Deserialize)]
@@ -531,7 +927,9 @@ pub(crate) async fn fpkg_build_handler(
         .as_deref()
         .filter(|u| !u.trim().is_empty())
         .map(resolve_engine_path);
-    let inspection = {
+    // A plain game's package without its AMPR emulator (no packs to unpack).
+    let plain_leave_out = req.leave_out_ampr_emu && !req.unpack_packs;
+    let (inspection, plain_refusal) = {
         let out = out.clone();
         let source_path = source_path.clone();
         let update = update.clone();
@@ -542,11 +940,17 @@ pub(crate) async fn fpkg_build_handler(
             if let Some(why) = patch_refusal(&source_path) {
                 return Err(ps5upload_fpkg::Error::Format(why));
             }
-            build::inspect_with_update(&source_path, update.as_deref(), &out)
+            let inspection = build::inspect_with_update(&source_path, update.as_deref(), &out)?;
+            // Why it can't, said now rather than as a job that fails. A game in packs is
+            // refused below.
+            let refusal = (plain_leave_out && inspection.packs.is_none())
+                .then(|| plain_leave_out_refusal(&source_path))
+                .flatten();
+            Ok((inspection, refusal))
         })
         .await
         {
-            Ok(Ok(inspection)) => inspection,
+            Ok(Ok(found)) => found,
             Ok(Err(error)) => {
                 return json_err(StatusCode::BAD_REQUEST, error.to_string()).into_response()
             }
@@ -565,15 +969,24 @@ pub(crate) async fn fpkg_build_handler(
     {
         return json_err(StatusCode::BAD_REQUEST, why).into_response();
     }
+    if let Some(why) = plain_refusal {
+        return json_err(StatusCode::BAD_REQUEST, why).into_response();
+    }
     // A packed game read as plain files: decoded as the package is written, its emulator
-    // replaced or left out as asked.
-    let reader = req.unpack_packs.then(|| {
-        build::SourceReader(if req.leave_out_ampr_emu {
+    // replaced or left out as asked. A plain game read without its emulator's files.
+    let reader = if req.unpack_packs {
+        Some(build::SourceReader(if req.leave_out_ampr_emu {
             open_unpacked_without_emulator()
         } else {
             open_unpacked(req.add_ampr_emu, req.ampr_emu_build.clone())
-        })
-    });
+        }))
+    } else if plain_leave_out {
+        Some(build::SourceReader(Arc::new(
+            crate::plain_emulator::open_without_emulator,
+        )))
+    } else {
+        None
+    };
 
     // A PS4 game (or one with its update merged in) becomes a PS4 package; without param.json
     // there is no PS5 title to package (#596).
@@ -608,12 +1021,14 @@ pub(crate) async fn fpkg_build_handler(
                 .filter(|c| build::content_id_is_plain(c))
         });
     let stem = match stem {
-        Some(s) if req.keep_both => Some(
-            crate::folder_build::keep_both_stem(&s, |c| {
-                crate::folder_build::name_in_use(&out.join(format!("{c}.pkg")))
-            })
-            .unwrap_or(s),
-        ),
+        Some(s) if req.keep_both => {
+            let dir = out.clone();
+            Some(
+                free_stem(s.clone(), move |c| dir.join(format!("{c}.pkg")))
+                    .await
+                    .unwrap_or(s),
+            )
+        }
         other => other,
     };
     let chosen_name = stem.clone().filter(|_| req.keep_both);
@@ -730,6 +1145,7 @@ pub(crate) async fn fpkg_build_handler(
         if let Some(passcode) = req.passcode.filter(|p| !p.is_empty()) {
             request.passcode = passcode;
         }
+        request.size_target = size_target(req.firmware.as_deref(), req.console_firmware.as_deref());
         request.firmware = req.firmware.filter(|v| !v.trim().is_empty());
         // Without an explicit one, the package declares the firmware the game runs on.
         if request.firmware.is_none() {
@@ -916,15 +1332,15 @@ async fn ps4_package_build(
         })
         .unwrap_or_else(|| "ps4-game".to_string());
     let stem = if req.keep_both {
-        crate::folder_build::keep_both_stem(&stem, |c| {
-            crate::folder_build::name_in_use(&out.join(format!("{c}.pkg")))
-        })
-        .unwrap_or(stem)
+        let dir = out.clone();
+        free_stem(stem.clone(), move |c| dir.join(format!("{c}.pkg")))
+            .await
+            .unwrap_or(stem)
     } else {
         stem
     };
     let final_path = out.join(format!("{stem}.pkg"));
-    if final_path.exists() {
+    if tokio::fs::try_exists(&final_path).await.unwrap_or(false) {
         return json_err(
             StatusCode::CONFLICT,
             format!(
@@ -1036,14 +1452,15 @@ async fn ps4_package_build(
         );
         sweep_output_leftovers(&out);
         let outcome = (|| -> Result<ps4w::Written, String> {
-            std::fs::create_dir_all(&out).map_err(|e| format!("{}: {e}", out.display()))?;
+            std::fs::create_dir_all(&out)
+                .map_err(|e| ps5upload_fpkg::finish::write_error(&out, &e))?;
             let mut file = std::fs::OpenOptions::new()
                 .read(true)
                 .write(true)
                 .create(true)
                 .truncate(true)
                 .open(&partial_path)
-                .map_err(|e| format!("{}: {e}", partial_path.display()))?;
+                .map_err(|e| ps5upload_fpkg::finish::write_error(&partial_path, &e))?;
             // Writing, then hashing the image for the container's digests: one stage.
             let image_bytes = std::cell::Cell::new(0u64);
             let written = ps4w::write(
@@ -1173,6 +1590,25 @@ async fn ps4_package_build(
 #[cfg(test)]
 mod path_tests {
     use super::*;
+
+    #[test]
+    fn a_build_checks_its_size_against_the_target_then_the_console() {
+        use ps5upload_fpkg::package_limit::{check, Firmware, SizeTarget};
+        let req: BuildReq =
+            serde_json::from_str(r#"{"source":"/g","firmware":"9.60","console_firmware":"13.60"}"#)
+                .unwrap();
+        let t = size_target(req.firmware.as_deref(), req.console_firmware.as_deref());
+        assert_eq!(t.target, Firmware::parse("9.60"));
+        assert_eq!(t.console, Firmware::parse("13.60"));
+        assert_eq!(
+            size_target(Some(" "), Some("garbage")),
+            SizeTarget::default()
+        );
+        let sizes = Default::default();
+        // 300 GiB: past what 9.60 opens, within what 13.60 does.
+        assert!(!check(300 << 30, false, t.target, t.console, None, &sizes).fits());
+        assert!(check(300 << 30, false, None, t.console, None, &sizes).fits());
+    }
 
     #[test]
     fn a_build_takes_the_language_it_was_asked_for() {
@@ -1429,7 +1865,7 @@ fn to_server_job(
     cancel: &Arc<std::sync::atomic::AtomicBool>,
     stage: &mut dyn FnMut(&str, u64, u64),
 ) -> Result<crate::image_build::ToServer, String> {
-    let data = crate::remote::store::data_dir();
+    let data = ps5upload_core::state_dir::state_dir();
     let path = dest.path_of(name);
     let stamp = crate::image_build::server_stamp(data.as_deref(), &dest.id, &path);
     let target = crate::image_build::ServerImage {
@@ -1492,10 +1928,14 @@ fn to_server_job(
                     )
                     .map_err(anyhow::Error::msg)
                 },
-                &|| {
-                    let files = dest.files().map_err(|e| crate::server_out::said(&e))?;
-                    ps5upload_fpkg::remote_source::open_remote(files, &path)
-                        .map_err(|e| e.to_string())
+                &crate::image_build::Sent {
+                    files: &|n| {
+                        if n > 0 {
+                            dest.reconnect();
+                        }
+                        dest.files().map_err(|e| crate::server_out::said(&e))
+                    },
+                    path: &path,
                 },
                 &|| match dest.fs() {
                     Ok(fs) => dest.remove(&*fs, &path),
@@ -1568,9 +2008,15 @@ fn to_console_job(
     let Some(_busy) = crate::helper_stop::try_enter(addr) else {
         anyhow::bail!("{}", crate::helper_stop::STOPPING_MESSAGE);
     };
+    // Our own write there: the folder sizes above it are no longer right (#974).
+    crate::folder_sizes::changed(addr, &[path]);
     ps5upload_ava1::console::require_ava1(addr)
         .map_err(|f| anyhow::Error::from(ps5upload_ava1::upload::ConsoleFailure::on(addr, f)))?;
+    let data = ps5upload_core::state_dir::state_dir();
     match fs_ops::fs_stat(addr, path) {
+        // An image this engine sent there and never read back (the connection dropped during
+        // the check): the conversion checks it where it is, or refuses it if it is another one.
+        Ok(_) if crate::image_build::console_written(data.as_deref(), addr, path) => {}
         Ok(_) => anyhow::bail!(
             "{path} already exists on the PS5: delete it there or give the image another name"
         ),
@@ -1615,8 +2061,8 @@ fn to_console_job(
         }),
         remove: &remove,
         room,
+        data: data.clone(),
     };
-    let data = crate::remote::store::data_dir();
     let stamp = crate::image_build::console_stamp(data.as_deref(), addr, path);
     let streamed = match zstd_level {
         Some((level, choice)) => {
@@ -1667,9 +2113,9 @@ fn to_console_job(
                         stage,
                     )
                 },
-                &|| {
-                    ps5upload_fpkg::remote_source::open_remote(target.files.clone(), &target.path)
-                        .map_err(|e| e.to_string())
+                &crate::image_build::Sent {
+                    files: &|_| Ok(target.files.clone()),
+                    path: &target.path,
                 },
                 &|| match (target.remove)(&target.path) {
                     Ok(()) => "it was removed from the PS5".to_string(),
@@ -2250,12 +2696,13 @@ pub(crate) async fn exfat_build_handler(
     // On a console or a server, a name already taken is refused when the job starts (it is
     // asked there).
     let named = if req.keep_both && !straight {
-        let taken = |stem: &str| {
+        let dir = out_dir.clone();
+        free_stem(crate::image_build::stem_of(&named), move |stem| {
             let (name, _) = crate::image_build::output_names(Path::new(stem), format, compress);
-            crate::folder_build::name_in_use(&out_dir.join(name))
-        };
-        crate::folder_build::keep_both_stem(&crate::image_build::stem_of(&named), taken)
-            .map_or(named, PathBuf::from)
+            dir.join(name)
+        })
+        .await
+        .map_or(named, PathBuf::from)
     } else {
         named
     };
@@ -2287,7 +2734,7 @@ pub(crate) async fn exfat_build_handler(
     } else if let Err(e) = tokio::fs::create_dir_all(&out_dir).await {
         return json_err(
             StatusCode::BAD_REQUEST,
-            format!("{}: {e}", out_dir.display()),
+            ps5upload_fpkg::finish::write_error(&out_dir, &e),
         )
         .into_response();
     }
@@ -3467,10 +3914,10 @@ pub(crate) async fn folder_build_handler(
     let out_dir = output_dir(req.output_dir.as_deref());
     // On a server, a name already taken is refused when the job starts (it is asked there).
     let name = if req.keep_both && to_server.is_none() {
-        crate::folder_build::keep_both_stem(&name, |c| {
-            crate::folder_build::name_in_use(&out_dir.join(c))
-        })
-        .unwrap_or(name)
+        let dir = out_dir.clone();
+        free_stem(name.clone(), move |c| dir.join(c))
+            .await
+            .unwrap_or(name)
     } else {
         name
     };
@@ -3516,7 +3963,7 @@ pub(crate) async fn folder_build_handler(
     } else if let Err(e) = tokio::fs::create_dir_all(&out_dir).await {
         return json_err(
             StatusCode::BAD_REQUEST,
-            format!("{}: {e}", out_dir.display()),
+            ps5upload_fpkg::finish::write_error(&out_dir, &e),
         )
         .into_response();
     }
@@ -4079,7 +4526,7 @@ impl Drop for Scaffold {
 pub(crate) use ps5upload_convert_core::writing::Writing;
 use ps5upload_convert_core::writing::{
     active_partials, claimed_elsewhere, has_download_sidecar, has_fresh_checkpoint, is_our_partial,
-    sweep_dead_claims,
+    is_unchecked_package, sweep_dead_claims,
 };
 
 /// [`Writing::claim`] on a blocking thread: clearing a leftover can mean removing a whole pack
@@ -4098,6 +4545,13 @@ fn already_building(path: &Path) -> axum::response::Response {
         format!(
             "{} is a finished output that could not be given its name. Rename it by hand (drop \
              the .partial), or move it, then build again",
+            path.display()
+        )
+    } else if is_unchecked_package(path) && !claimed_elsewhere(path) {
+        format!(
+            "{} was written in full by an earlier build that stopped before it was checked, so \
+             it is kept. Check and finish it on the Convert screen, or delete it there to build \
+             it again",
             path.display()
         )
     } else {
@@ -4161,6 +4615,9 @@ pub(crate) fn sweep_output_leftovers(out: &Path) {
             // A finished output whose rename failed stays for the user to rename.
             .filter(|p| !ps5upload_fpkg::finish::is_kept(p))
             .filter(|p| !active.contains(p) && !claimed_elsewhere(p))
+            // A package written to its end and never checked (#1002) only needs its check:
+            // kept until the user finishes or deletes it.
+            .filter(|p| !is_unchecked_package(p))
             .partition(|p| p.is_file())
     };
     for p in stale {
@@ -4317,7 +4774,11 @@ pub(crate) async fn fpkg_extract_handler(
 ) -> impl IntoResponse {
     use ps5upload_core::archive_extract;
     let source = resolve_engine_path(&req.source);
-    if archive_extract::archive_kind(&source).is_none() || !source.is_file() {
+    if archive_extract::archive_kind(&source).is_none()
+        || !tokio::fs::metadata(&source)
+            .await
+            .is_ok_and(|m| m.is_file())
+    {
         return json_err(
             StatusCode::BAD_REQUEST,
             format!("{} is not a .zip, .7z or .rar file", source.display()),
@@ -4326,8 +4787,11 @@ pub(crate) async fn fpkg_extract_handler(
     }
     let out = output_dir(req.output_dir.as_deref());
     if let Err(e) = tokio::fs::create_dir_all(&out).await {
-        return json_err(StatusCode::BAD_REQUEST, format!("{}: {e}", out.display()))
-            .into_response();
+        return json_err(
+            StatusCode::BAD_REQUEST,
+            ps5upload_fpkg::finish::write_error(&out, &e),
+        )
+        .into_response();
     }
     let password = req.password.filter(|p| !p.is_empty());
     // The archive given up as it unpacks: checked and claimed whole before anything starts.
@@ -5432,9 +5896,166 @@ mod source_option_tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// #1002: the engine died during a build's read-back, seven hours in. What it left (a whole
+    /// package under its `.partial` name, and a claim file nobody holds) is kept by the sweep and
+    /// by a later build of the same output, is listed, and one request checks and names it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn deleting_a_built_package_never_unlinks_under_the_list_lock() {
+        let dir = crate::test_tmp::temp_path(format!("fpkg-delete-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pkg = dir.join("G.pkg");
+        std::fs::write(&pkg, b"not a real package").unwrap();
+        // Not this session's: refused, and left.
+        assert!(delete_built(&pkg).is_err());
+        assert!(pkg.is_file());
+
+        built_packages().lock().unwrap().insert(pkg.clone());
+        // The unlink runs with the list free: a build that ends meanwhile can add to it.
+        let seen_free = std::sync::atomic::AtomicBool::new(false);
+        // A removal that fails leaves the package this session's, to be deleted again.
+        let e = delete_built_with(&pkg, &|_| {
+            seen_free.store(
+                built_packages().try_lock().is_ok(),
+                std::sync::atomic::Ordering::Relaxed,
+            );
+            Err(std::io::Error::other("the drive is busy (test)"))
+        })
+        .unwrap_err();
+        assert!(e.contains("the drive is busy"), "{e}");
+        assert!(
+            seen_free.load(std::sync::atomic::Ordering::Relaxed),
+            "the list of built packages was locked while the file was removed"
+        );
+        assert!(pkg.is_file() && built_packages().lock().unwrap().contains(&pkg));
+
+        // Through the handler: off the request thread, removed and forgotten.
+        let (state, _jobs) = state();
+        let resp = fpkg_delete_handler(
+            State(state),
+            Json(DeleteReq {
+                path: pkg.display().to_string(),
+            }),
+        )
+        .await
+        .into_response();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(!pkg.exists() && !built_packages().lock().unwrap().contains(&pkg));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_written_unchecked_package_is_kept_listed_and_finished() {
+        const ID: &str = "UP0000-PPSA01234_00-TESTGAME00000000";
+        let root = crate::test_tmp::temp_path(format!("fpkg-unchecked-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (src, out) = (root.join("PPSA01234"), root.join("out"));
+        std::fs::create_dir_all(src.join("sce_sys")).unwrap();
+        std::fs::create_dir_all(&out).unwrap();
+        std::fs::write(src.join("eboot.bin"), vec![7u8; 4096]).unwrap();
+        std::fs::write(src.join("data.bin"), vec![0xAB; 300 * 1024]).unwrap();
+        std::fs::write(
+            src.join("sce_sys/param.json"),
+            format!(
+                "{{\"contentId\":\"{ID}\",\"contentVersion\":\"01.001.000\",\"titleId\":\"PPSA01234\",\"applicationCategoryType\":0,\"attributePub\":0}}"
+            ),
+        )
+        .unwrap();
+        std::fs::write(src.join("sce_sys/icon0.png"), vec![0x89; 2048]).unwrap();
+        let built = build::build(&BuildRequest::new(&src, &out), &mut |_| {}).unwrap();
+        let bytes = std::fs::read(&built.path).unwrap();
+
+        // As the engine's death during Verify leaves the folder, beside a build that died
+        // while writing.
+        let partial = out.join(format!("{ID}.pkg.partial"));
+        std::fs::rename(&built.path, &partial).unwrap();
+        std::fs::write(
+            out.join(format!(".{ID}.pkg.partial.ps5upload-claim")),
+            b"1\n",
+        )
+        .unwrap();
+        let cut = out.join("Cut.pkg.partial");
+        std::fs::write(&cut, &bytes[..bytes.len() / 2]).unwrap();
+
+        let listed = unchecked_in(&out);
+        assert_eq!(listed.len(), 1, "only the whole one");
+        assert_eq!(listed[0].path, partial.display().to_string());
+        assert_eq!(listed[0].bytes, bytes.len() as u64);
+
+        // The sweep a later build runs: the unfinished write goes, the whole package stays.
+        sweep_output_leftovers(&out);
+        assert!(!cut.exists());
+        assert_eq!(std::fs::read(&partial).unwrap(), bytes);
+
+        // A build of the same output is refused with the reason, and clears nothing.
+        assert!(Writing::claim(partial.clone()).is_none());
+        let refusal = answer(already_building(&partial), &Arc::default()).await;
+        assert_eq!(refusal.0, StatusCode::CONFLICT);
+        assert!(refusal.1.contains("written in full"), "{}", refusal.1);
+        assert_eq!(std::fs::read(&partial).unwrap(), bytes);
+
+        // Anything else is refused by the finish request, before a job exists.
+        std::fs::write(&cut, &bytes[..bytes.len() / 2]).unwrap();
+        let (st, jobs) = state();
+        let req: FinishReq =
+            serde_json::from_value(serde_json::json!({ "path": cut.display().to_string() }))
+                .unwrap();
+        let resp = fpkg_finish_handler(State(st), Json(req))
+            .await
+            .into_response();
+        let (status, body, started) = answer(resp, &jobs).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(started, 0);
+        assert!(delete_built(&cut).is_err(), "not one of ours to delete");
+        assert!(cut.exists());
+
+        // A whole package with a damaged block fails its check, stays, and can be deleted.
+        let damaged = out.join("Damaged.pkg.partial");
+        let mut bad = bytes.clone();
+        bad[0x10000 + 100] ^= 0xFF;
+        std::fs::write(&damaged, &bad).unwrap();
+        let (st, jobs) = state();
+        let req: FinishReq = serde_json::from_value(serde_json::json!({
+            "path": damaged.display().to_string(), "full_verify": true,
+        }))
+        .unwrap();
+        let resp = fpkg_finish_handler(State(st), Json(req))
+            .await
+            .into_response();
+        assert_eq!(resp.status(), StatusCode::ACCEPTED);
+        let error = ended(&jobs).await.unwrap_err();
+        assert!(error.contains("failed verification"), "{error}");
+        assert!(damaged.exists(), "never removed by the check");
+        delete_built(&damaged).unwrap();
+        assert!(!damaged.exists());
+
+        // The real one: checked, named, and the job says so at every read on the way.
+        let (st, jobs) = state();
+        let req: FinishReq = serde_json::from_value(serde_json::json!({
+            "path": partial.display().to_string(), "full_verify": true,
+        }))
+        .unwrap();
+        let resp = fpkg_finish_handler(State(st), Json(req))
+            .await
+            .into_response();
+        assert_eq!(resp.status(), StatusCode::ACCEPTED);
+        if let Some(JobState::Running { stage, .. }) = jobs.lock().unwrap().values().next() {
+            assert_eq!(stage.as_ref().map(|s| s.id.as_str()), Some("verify"));
+        }
+        let dest = ended(&jobs).await.unwrap();
+        assert_eq!(PathBuf::from(&dest), built.path);
+        assert_eq!(std::fs::read(&built.path).unwrap(), bytes);
+        assert!(!partial.exists());
+        assert!(unchecked_in(&out).is_empty());
+        // Built by this engine now: the result card's Delete package works on it.
+        delete_built(&built.path).unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// The job's end: `Ok(dest)` or `Err(error)`, waited for (two minutes at most).
+    /// The first job's end, waited for as long as a starved machine needs: a package build that
+    /// takes half a second here took minutes on a slowed, loaded one.
     async fn ended(jobs: &Jobs) -> Result<String, String> {
-        let deadline = std::time::Instant::now() + Duration::from_secs(120);
+        let deadline = std::time::Instant::now() + Duration::from_secs(600);
         loop {
             let end = jobs.lock().unwrap().values().find_map(|j| match j {
                 JobState::Done { dest, .. } => Some(Ok(dest.clone())),
@@ -5703,9 +6324,13 @@ mod source_option_tests {
         );
         let out = root.join("out");
         let (st, jobs) = state();
+        // The quickest package there is (fast compression, one language): what is checked is
+        // the files in it, not how it was packed.
         let req: BuildReq = serde_json::from_value(serde_json::json!({
             "source": img.display().to_string(),
             "output_dir": out.display().to_string(),
+            "compression": "fast",
+            "language": "en-US",
         }))
         .unwrap();
         let resp = fpkg_build_handler(State(st), Json(req))

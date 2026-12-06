@@ -119,6 +119,7 @@ fn main() {
             ava1.join("ava1_copy.c"),
             ava1.join("ava1_calibrate.c"),
             ava1.join("ava1_op.c"),
+            ava1.join("ava1_parked.c"),
             ava1.join("ava1_events.c"),
             ava1.join("ava1_b3.c"),
             ava1.join("platform_posix.c"),
@@ -142,6 +143,12 @@ fn main() {
             here.join("csrc/test_shim_t7.c"),
             p.join("src/sony_api_lock.c"),
             here.join("csrc/firmware_shim.c"),
+            // cross-surface sync: the real lease table, gate and journal (tests/leases.rs)
+            p.join("src/leases.c"),
+            p.join("src/lease_guard.c"),
+            p.join("src/console_events.c"),
+            p.join("src/webui_codec.c"),
+            here.join("csrc/lease_shim.c"),
         ])
         .include(&ava1)
         .include(ava1.join("gen"))

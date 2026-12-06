@@ -51,6 +51,26 @@ describe("Guests play as: the host's panel", () => {
     expect(out).toContain("Their chosen profile isn&#x27;t signed in on the PS5, so the TV asks who they are.");
     expect(out).toContain("Their chosen profile couldn&#x27;t be used, so the TV asks who they are.");
     expect(out).toMatch(/data-testid="pt-ask-profile">If you allow Dee, they play as Guest 1\.</);
+    expect(out).not.toContain("pt-player-wait-profile");
+  });
+
+  it("a guest from Rooms waiting for a profile: said next to them, with Guests play as (13.1.10)", () => {
+    installWindowStub();
+    const waiting = {
+      ...engine,
+      guests: [{ id: 9, name: "Eve", player: 2, state: "picking_user", connected: true, plays_as: null, seat_note: null, wait_profile: true }],
+    };
+    const s = readJoinState(waiting);
+    expect(s.guests[0].waitProfile).toBe(true);
+    expect(readJoinState(engine).guests.every((g) => !g.waitProfile)).toBe(true);
+    const out = renderToStaticMarkup(
+      <PlayTogetherPanel addr="192.168.1.100" state={s} onState={() => {}} onClose={() => {}} onPhones={() => {}} />,
+    );
+    expect(out).toContain("Waiting for you to choose who they play as");
+    expect(out).toMatch(/data-testid="pt-player-wait-profile-choose">(<span[^>]*>)?Guests play as</);
+    // Not "Picking a user on the TV": they have no controller to pick with.
+    expect(out).toMatch(/data-testid="pt-player-status">Waiting</);
+    expect(out).not.toContain("Picking a user on the TV");
   });
 
   it("the Allow prompt over the picture names the profile, not when the stream's controller is next", () => {
@@ -60,6 +80,19 @@ describe("Guests play as: the host's panel", () => {
     const seat = renderToStaticMarkup(<JoinAsks addr="c" asks={asks} seatNext nextProfile="Guest 1" />);
     expect(seat).not.toContain('data-testid="pt-ask-profile"');
     expect(renderToStaticMarkup(<JoinAsks addr="c" asks={asks} />)).not.toContain("pt-ask-profile");
+  });
+
+  it("the Allow prompt offers It's me for the host's own device, and Let all in for a PS5's group", () => {
+    const room = { source: null, passwordOk: null, tag: null, rttHint: null, group: null, own: false, friend: null, likeFriend: null, role: "player" as const, kind: null, canWatch: false };
+    const own = renderToStaticMarkup(<JoinAsks addr="c" asks={[{ id: 11, name: "Sam", room: { ...room, own: true } }]} />);
+    expect(own).toContain('data-testid="pt-allow-its-me"');
+    expect(own).toContain('data-testid="pt-allow"');
+    const group = renderToStaticMarkup(<JoinAsks addr="c" asks={[{ id: 12, name: "Mia", room: { ...room, group: 2 } }]} />);
+    expect(group).toContain('data-testid="pt-allow-group"');
+    expect(group).not.toContain('data-testid="pt-allow-its-me"');
+    const plain = renderToStaticMarkup(<JoinAsks addr="c" asks={[{ id: 13, name: "Dee" }]} />);
+    expect(plain).not.toContain("pt-allow-its-me");
+    expect(plain).not.toContain("pt-allow-group");
   });
 
   it("the Allow prompt starts at the top of a phone's small picture, so Allow and No stay inside it", () => {

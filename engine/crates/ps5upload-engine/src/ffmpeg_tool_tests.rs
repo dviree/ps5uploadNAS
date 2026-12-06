@@ -398,7 +398,13 @@ fn the_docker_images_carry_what_the_linux_builds_load() {
         // x86_64 only
         "libmvec.so.1",
     ];
-    for file in ["Dockerfile", "Dockerfile.webui"] {
+    // This fork: the web UI image ends in Debian (python:3.12-slim-bookworm), which has glibc
+    // and the CA bundle already; a glibc copy over its / fails there (/lib is a symlink).
+    let webui = std::fs::read_to_string(engine.join("Dockerfile.webui")).unwrap();
+    assert!(webui.contains("FROM python:3.12-slim-bookworm AS nas-runtime"));
+    assert!(webui.contains("\nFROM nas-runtime\n"));
+    assert!(!webui.contains("COPY --from=glibc"));
+    for file in ["Dockerfile"] {
         let s = std::fs::read_to_string(engine.join(file)).unwrap();
         assert!(s.contains("COPY --from=glibc /rootfs-glibc/ /"), "{file}");
         for arch in ["x86_64", "aarch64"] {

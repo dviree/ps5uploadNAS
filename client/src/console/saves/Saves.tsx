@@ -32,6 +32,7 @@ import {
   type SaveUser,
   usbBackupRoot,
 } from "./model";
+import { loadSaveSync, SaveSyncCard, type SyncEntry } from "./saveSync";
 
 /** A place backups can go: the internal drive, or a USB drive (#528). */
 export interface BackupPlace {
@@ -50,7 +51,11 @@ interface Task {
   text: string;
 }
 
-export type SaveAsk = { kind: "restore"; backup: Backup } | { kind: "delete"; backup: Backup };
+export type SaveAsk =
+  | { kind: "restore"; backup: Backup }
+  | { kind: "delete"; backup: Backup }
+  /** Close the running game (asked first, as on Home: it may have unsaved progress, or players in a Play Room). */
+  | { kind: "close"; appId: number };
 
 export interface SavesViewProps {
   users: SaveUser[] | null;
@@ -81,7 +86,9 @@ export interface SavesViewProps {
   onBackUp: (s: SaveTitle) => void;
   onAsk: (a: SaveAsk | null) => void;
   onConfirm: () => void;
-  onCloseGame: (appId: number) => void;
+  /** Save sync as the app keeps it for this PS5 (read only), and when it was read; null or
+   *  missing: none to show. */
+  sync?: { entries: SyncEntry[]; at: number } | null;
 }
 
 const when = (b: Backup) => formatDateTime(b.when);
@@ -152,7 +159,7 @@ function Sheet({ s, p }: { s: SaveTitle; p: SavesViewProps }) {
       {running ? (
         <div className="cw-msg is-error" role="status">
           {t("cw_saves_running", { name })}
-          <button type="button" className="cw-focusable cw-button cw-msg-action is-danger" data-action="save-close-game" onClick={() => p.onCloseGame(running.appId)}>
+          <button type="button" className="cw-focusable cw-button cw-msg-action is-danger" data-action="save-close-game" onClick={() => p.onAsk({ kind: "close", appId: running.appId })}>
             <Square aria-hidden />
             <span>{t("cw_home_close_game")}</span>
           </button>
@@ -220,18 +227,27 @@ function Sheet({ s, p }: { s: SaveTitle; p: SavesViewProps }) {
       </div>
       {p.ask ? (
         <ConfirmDialog
-          title={p.ask.kind === "restore" ? t("cw_saves_restore_title") : t("cw_saves_delete_title")}
-          body={
-            p.ask.kind === "restore"
-              ? t("cw_saves_restore_body", { game: name, user: user?.name ?? p.user ?? "", when: when(p.ask.backup) })
-              : t("cw_saves_delete_body", { when: when(p.ask.backup) })
+          title={
+            p.ask.kind === "close"
+              ? t("cw_home_confirm_close_title", { name })
+              : p.ask.kind === "restore"
+                ? t("cw_saves_restore_title")
+                : t("cw_saves_delete_title")
           }
-          confirmLabel={p.ask.kind === "restore" ? t("cw_saves_restore") : t("cw_saves_delete")}
+          body={
+            p.ask.kind === "close"
+              ? t("cw_home_confirm_close_body")
+              : p.ask.kind === "restore"
+                ? t("cw_saves_restore_body", { game: name, user: user?.name ?? p.user ?? "", when: when(p.ask.backup) })
+                : t("cw_saves_delete_body", { when: when(p.ask.backup) })
+          }
+          confirmLabel={p.ask.kind === "close" ? t("cw_home_close_game") : p.ask.kind === "restore" ? t("cw_saves_restore") : t("cw_saves_delete")}
           danger
           busy={busy}
           error={p.askError}
           onConfirm={p.onConfirm}
           onCancel={() => p.onAsk(null)}
+          roomNotice={p.ask.kind !== "delete"}
         />
       ) : null}
     </Modal>
@@ -297,6 +313,7 @@ export function SavesView(p: SavesViewProps) {
           </span>
         </div>
       ) : null}
+      <SaveSyncCard entries={p.sync?.entries ?? null} user={p.user} names={p.names} now={p.sync?.at ?? 0} />
       {p.message && !open ? (
         <div className={`cw-msg ${p.message.tone === "error" ? "is-error" : "is-info"}`} role={p.message.tone === "error" ? "alert" : "status"}>
           {p.message.text}
@@ -364,6 +381,7 @@ export function Saves({ ctx }: { ctx: SectionContext }) {
   const [askError, setAskError] = useState<string | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [places, setPlaces] = useState<BackupPlace[]>(() => backupPlaces([]));
+  const [sync, setSync] = useState<{ entries: SyncEntry[]; at: number } | null>(null);
   const [place, setPlaceState] = useState(lastPlace);
   const setPlace = (r: string) => {
     lastPlace = r;
@@ -371,6 +389,10 @@ export function Saves({ ctx }: { ctx: SectionContext }) {
   };
   const root = useRef<HTMLDivElement>(null);
   const live = useRef(true);
+  const loadSync = useCallback(async () => {
+    const s = await loadSaveSync().catch(() => null);
+    if (live.current) setSync(s ? { entries: s, at: Date.now() } : null);
+  }, []);
 
   useEffect(() => {
     live.current = true;
@@ -449,6 +471,7 @@ export function Saves({ ctx }: { ctx: SectionContext }) {
   useEffect(() => {
     void loadUserList();
     void loadPlaces();
+    void loadSync();
     loadNames().then(
       (n) => {
         if (!live.current) return;
@@ -457,7 +480,7 @@ export function Saves({ ctx }: { ctx: SectionContext }) {
       },
       () => live.current && setNamesRead(true),
     );
-  }, [loadUserList, loadPlaces]);
+  }, [loadUserList, loadPlaces, loadSync]);
 
   useEffect(() => {
     if (user) void loadUserSaves(user, place);
@@ -513,6 +536,7 @@ export function Saves({ ctx }: { ctx: SectionContext }) {
           if (a === "refresh" && !st.task) {
             void loadUserList();
             void loadPlaces();
+            void loadSync();
             if (user) void loadUserSaves(user, place);
             return true;
           }
@@ -520,7 +544,7 @@ export function Saves({ ctx }: { ctx: SectionContext }) {
         },
         () => root.current,
       ),
-    [loadUserList, loadUserSaves, loadPlaces, user, place],
+    [loadUserList, loadUserSaves, loadPlaces, loadSync, user, place],
   );
 
   const running = ctx.status?.running ? { titleId: ctx.status.running.title_id, appId: ctx.status.running.app_id } : null;
@@ -556,6 +580,18 @@ export function Saves({ ctx }: { ctx: SectionContext }) {
     const a = ask;
     const where = place;
     setAskError(null);
+    if (a.kind === "close") {
+      // Asked first: this was one press that closed the game at once, and told the helper the
+      // players in a Play Room had been warned (room_ok) when nobody had been.
+      try {
+        await call("/api/app/close", { app_id: a.appId, room_ok: true });
+        setAsk(null);
+      } catch (e) {
+        setAskError(saveErrorText(e));
+      }
+      ctx.refreshStatus();
+      return;
+    }
     if (a.kind === "delete") {
       patch({ message: null, task: { text: t("cw_saves_deleting") } });
       try {
@@ -599,15 +635,6 @@ export function Saves({ ctx }: { ctx: SectionContext }) {
     });
   };
 
-  const closeGame = async (appId: number) => {
-    try {
-      await call("/api/app/close", { app_id: appId });
-    } catch (e) {
-      patch({ message: { tone: "error", text: saveErrorText(e) } });
-    }
-    ctx.refreshStatus();
-  };
-
   return (
     <div ref={root}>
       <SavesView
@@ -627,6 +654,7 @@ export function Saves({ ctx }: { ctx: SectionContext }) {
         askError={askError}
         places={places}
         place={place}
+        sync={sync}
         onPlace={(r) => {
           if (st.task || r === place) return;
           setSizes(new Map());
@@ -636,6 +664,8 @@ export function Saves({ ctx }: { ctx: SectionContext }) {
           // Not while a backup, restore or delete runs: its list reload would land on the next user.
           if (st.task) return;
           setOpen(null);
+          // sizes are kept by game: the last user's must not show under this one's save
+          setSizes(new Map());
           setUser(id);
         }}
         onOpen={(id) => {
@@ -647,6 +677,7 @@ export function Saves({ ctx }: { ctx: SectionContext }) {
         onRefresh={() => {
           void loadUserList();
           void loadPlaces();
+          void loadSync();
           if (user) void loadUserSaves(user, place);
         }}
         onBackUp={(s) => void doBackUp(s)}
@@ -656,7 +687,6 @@ export function Saves({ ctx }: { ctx: SectionContext }) {
           setAsk(a);
         }}
         onConfirm={() => void confirmGate(confirmOnce)}
-        onCloseGame={(id) => void closeGame(id)}
       />
     </div>
   );

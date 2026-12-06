@@ -206,6 +206,15 @@ impl Room {
 }
 
 pub(crate) async fn connect(url: &str) -> Result<Ws, String> {
+    let r = connect_to(url).await;
+    // A hub that can't be reached shows in the rooms server's status at once (hub_status.rs).
+    if let Err(e) = &r {
+        crate::hub_status::note_connect_failed(url, e);
+    }
+    r
+}
+
+async fn connect_to(url: &str) -> Result<Ws, String> {
     // This engine's own built-in hub: over loopback, not out through its reverse proxy.
     let own = crate::builtin_hub::dial(url);
     let url = own.as_deref().unwrap_or(url);
@@ -233,13 +242,37 @@ pub(crate) async fn connect(url: &str) -> Result<Ws, String> {
         } else {
             Box::new(tcp)
         };
-        let (ws, _) = tokio_tungstenite::client_async_with_config(url, io, Some(config))
+        let (ws, _) = tokio_tungstenite::client_async_with_config(request(url)?, io, Some(config))
             .await
             .map_err(|e| format!("WebSocket: {e}"))?;
         Ok(ws)
     })
     .await
     .map_err(|_| "timed out".to_string())?
+}
+
+/// The upgrade request to the hub at `url`, naming this engine in the client header (the hub's
+/// client gate, `ps5upload_hub::client`): every engine socket to a hub (hosting, the bridge for
+/// PS5Upload Play, a share, the friends lookup) goes through [`connect`].
+pub(crate) fn request(
+    url: &str,
+) -> Result<tokio_tungstenite::tungstenite::handshake::client::Request, String> {
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    let mut req = url
+        .into_client_request()
+        .map_err(|_| "bad hub address".to_string())?;
+    req.headers_mut().insert(
+        ps5upload_hub::client::CLIENT_HEADER,
+        client_id()
+            .parse()
+            .map_err(|_| "bad client id".to_string())?,
+    );
+    Ok(req)
+}
+
+/// This engine as the hub's client header names it (`engine/13.0.17`).
+pub(crate) fn client_id() -> String {
+    ps5upload_hub::client::client_id(ps5upload_hub::client::ENGINE, env!("CARGO_PKG_VERSION"))
 }
 
 fn frame(v: serde_json::Value) -> WsMsg {
@@ -375,6 +408,7 @@ async fn session(
                     "hosted" => {
                         crate::log_at!(Info, "together", "join: internet invite open on the hub");
                         shared.set("hosted", None);
+                        crate::hub_status::note_live(&shared.url, crate::api_types::HubState::Online, None);
                         *backoff = BACKOFF_FIRST;
                     }
                     // A signal to a guest that has just left (an answer, a late candidate): the one
@@ -387,6 +421,7 @@ async fn session(
                     "error" => {
                         let why = s("why");
                         crate::log_at!(Debug, "together", "join: the hub says {why}");
+                        crate::hub_status::note_frame_error(&shared.url, &why);
                         let hosted_once = shared.st.lock().unwrap_or_else(|e| e.into_inner()).hosted_once;
                         if why == "room_taken" && !hosted_once {
                             // Someone else's room by that name (on a hub that takes any id
@@ -413,12 +448,22 @@ async fn session(
                         }
                         match field("type").as_str() {
                             "offer" => {
+                                let net = field("net");
                                 let _ = cmd.send(Cmd::Offer {
                                     room: room.clone(),
-                                    gid,
+                                    gid: gid.clone(),
                                     sdp: field("sdp"),
                                     signal: sig_tx.clone(),
                                 });
+                                // The guest's own word for its network (netcheck's letter), when
+                                // its offer carries one.
+                                if !net.is_empty() && net.len() <= 2 {
+                                    let _ = cmd.send(Cmd::PeerNet {
+                                        room: room.clone(),
+                                        gid,
+                                        net,
+                                    });
+                                }
                             }
                             "candidate" => {
                                 let _ = cmd.send(Cmd::Remote {

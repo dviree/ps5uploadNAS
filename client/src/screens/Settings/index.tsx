@@ -76,7 +76,9 @@ import {
   setLiveEngineUrl,
 } from "../../state/engine";
 import { shellErrorText } from "../../lib/shellError";
-import { engineRestart } from "../../lib/engineDiagnosis";
+import { engineRestart, engineRunningWork } from "../../lib/engineDiagnosis";
+import { restartQuestion } from "../../lib/engineRestartGuard";
+import { useTaskStore } from "../../state/tasks";
 import { useConnectionStore } from "../../state/connection";
 import { useSaveSettingsStore, DEFAULT_SAVE_PATH } from "../../state/saveSettings";
 import { useBetaFeaturesStore } from "../../state/betaFeatures";
@@ -93,6 +95,7 @@ import { apkUpdaterAvailable } from "../../state/apkUpdate";
 import { ApkProgress, ApkUpdateStatus } from "../../layout/ApkUpdateStatus";
 import { useApkInstallGuard } from "../../layout/useApkInstallGuard";
 import { settingsVisibility } from "./visibility";
+import { SecureConnectionSection } from "./SecureConnection";
 import type { LanguageCode } from "../../i18n";
 // Static imports for stores already pulled into the main bundle by
 // AppShell / Connection — the prior dynamic `import()` form here
@@ -107,10 +110,13 @@ import { SettingsBackups } from "./SettingsBackups";
 import { TraySettings } from "./TraySettings";
 import { PlayTogetherSettings } from "./PlayTogetherSettings";
 import { TailscaleSettings } from "./TailscaleSettings";
+import { TvModeSetting } from "./TvModeSetting";
 import { LinuxGraphicsSettings } from "./LinuxGraphicsSettings";
 import { linuxGraphicsPossible } from "../../lib/linuxGraphics";
 import { trayPossible } from "../../state/tray";
 import { GentleToggle } from "../FpkgConvert/GentleToggle";
+import { useKeepSizesFresh } from "../../state/folderSizes";
+import type { ArtworkCacheStats } from "../../api/generated/engine";
 // useAuditLogStore + AuditEntry moved to screens/AuditLog/index.tsx
 // (2.12.0 — promoted out of Settings junk drawer).
 
@@ -338,20 +344,25 @@ function RestartEngineRow() {
   const [busy, setBusy] = useState(false);
   const [note, setNote] = useState<{ ok: boolean; text: string } | null>(null);
   const restart = async () => {
-    const ok = await confirm({
-      title: tr("engine_restart_title", undefined, "Restart the engine?"),
-      message: tr(
-        "engine_restart_body",
-        undefined,
-        "The engine on this computer stops and starts again. Transfers it is running stop; uploads pick up where they left off.",
-      ),
-      confirmLabel: tr("engine_restart_go", undefined, "Restart engine"),
-    });
+    // What the engine is running decides the question: work a restart would end is named
+    // (#1002: a restart ended a conversion hours in), else the plain one.
+    const question = restartQuestion(tr, await engineRunningWork(), useTaskStore.getState().tasks);
+    const ok = await confirm(
+      question ?? {
+        title: tr("engine_restart_title", undefined, "Restart the engine?"),
+        message: tr(
+          "engine_restart_body",
+          undefined,
+          "The engine on this computer stops and starts again. Transfers it is running stop; uploads pick up where they left off.",
+        ),
+        confirmLabel: tr("engine_restart_go", undefined, "Restart engine"),
+      },
+    );
     if (!ok) return;
     setBusy(true);
     setNote(null);
     try {
-      const url = await engineRestart();
+      const url = await engineRestart("settings");
       setLiveEngineUrl(url);
       useConnectionStore.getState().setStatus({ engineStatus: "up", engineError: null });
       setNote({ ok: true, text: tr("engine_restart_done", undefined, "The engine restarted.") });
@@ -661,6 +672,10 @@ function AppSettingsTab() {
           <TextSizePicker />
         </Section>
 
+        <Section title={tr("tv_mode", undefined, "TV mode")}>
+          <TvModeSetting />
+        </Section>
+
         {/* Mobile wording: the keep-awake store drives a screen wake
             lock on Android (state/keepAwake.ts), so the desktop
             "keep computer awake" copy is wrong there. `supported` is
@@ -736,6 +751,9 @@ function AppSettingsTab() {
         )}
 
         {show.engineUrl && <EngineUrlSection />}
+        {/* The browser web UI: the engine's HTTPS (a page over plain http from another device
+            gets no controllers, microphone or video decoding). */}
+        {!tauri && <SecureConnectionSection />}
         {show.engineBuiltIn && (
           <Section title={tr("settings_card_engine", undefined, "Engine")}>
             <p className="text-xs text-[var(--color-muted)]">
@@ -757,10 +775,10 @@ function AppSettingsTab() {
         {/* What the engine and this device do for every console. Each console's own Play
             Together guests and Tailscale are in This PS5. */}
         <GroupHeading>
-          {tr("settings_group_network", undefined, "Play Together and Tailscale")}
+          {tr("settings_group_network", undefined, "Play Room and Tailscale")}
         </GroupHeading>
 
-        <Section title={tr("pt_button", undefined, "Play Together")} full>
+        <Section title={tr("pt_button", undefined, "Play Room")} full>
           <PlayTogetherSettings />
         </Section>
 
@@ -906,6 +924,8 @@ function AppSettingsTab() {
             )}
           />
         </Section>
+
+        <FolderSizesSection />
 
         <SavePathSection />
 
@@ -1284,6 +1304,7 @@ function BackupRestorePanel() {
       // Not the system dialog directly: on Android it answers with a content:// URI, which
       // cannot be read as a file.
       const src = await pickPath({
+        purpose: "settings",
         mode: "file",
         thisDevice: true,
         filters: [{ name: "JSON", extensions: ["json"] }],
@@ -1580,17 +1601,13 @@ function BandwidthControl({
  */
 function ArtworkCachePanel() {
   const tr = useTr();
-  const [stats, setStats] = useState<{ files: number; bytes: number } | null>(
-    null,
-  );
+  const [stats, setStats] = useState<ArtworkCacheStats | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const load = useCallback(async () => {
     try {
-      const r = await invoke<{ files?: number; bytes?: number }>(
-        "cache_artwork_stats",
-      );
+      const r = await invoke<Partial<ArtworkCacheStats>>("cache_artwork_stats");
       setStats({ files: r?.files ?? 0, bytes: r?.bytes ?? 0 });
     } catch {
       // An engine that cannot report the cache is not an error worth
@@ -2447,3 +2464,25 @@ function ReleaseNotes({
  * reintroduce the choice later, restore from the commit that added
  * register.c (user rejected Safe mode because it hashed every remote
  * file and crashed the payload on large libraries). */
+
+/** Files' folder sizes (#974): off by default, nothing is measured unless asked. The engine reads
+ *  the switch from the shared settings, so every app and the web UI of one engine share it. */
+function FolderSizesSection() {
+  const tr = useTr();
+  const keepFresh = useKeepSizesFresh((s) => s.keepFresh);
+  const setKeepFresh = useKeepSizesFresh((s) => s.setKeepFresh);
+  return (
+    <Section title={tr("settings_card_folder_sizes", undefined, "Folder sizes")}>
+      <Toggle
+        checked={keepFresh}
+        onChange={(checked) => setKeepFresh(checked)}
+        label={tr("settings_keep_sizes_fresh", undefined, "Keep folder sizes fresh")}
+        hint={tr(
+          "settings_keep_sizes_fresh_hint",
+          undefined,
+          "Counts again the folder sizes Files already knows, at most once a day, only in folders you open, and only while nothing else runs on the console. Off: a size is counted only when you choose Measure size.",
+        )}
+      />
+    </Section>
+  );
+}

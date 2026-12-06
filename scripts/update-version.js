@@ -18,11 +18,21 @@
  *   - client/src-tauri/Cargo.toml        (line: `version = "..."` under [package])
  *   - payload/include/config.h           (macro: PS5UPLOAD2_VERSION)
  *   - engine/Cargo.lock,
- *     client/src-tauri/Cargo.lock      (version of each local workspace crate)
+ *     client/src-tauri/Cargo.lock,
+ *     engine/fuzz/Cargo.lock           (version of each local workspace crate; the fuzz
+ *                                         workspace's own 0.0.0 crates keep theirs)
  *   - engine/Cargo.toml                  (line: `version = "..."` under
  *                                         [workspace.package]; all engine
  *                                         crates inherit it via
  *                                         `version.workspace = true`)
+ *   - apps/play/sce_sys/param.json       (field: contentVersion, in the PS5's
+ *                                         fixed NN.NNN.NNN form: 13.0.0 is
+ *                                         "13.000.000"). PS5Upload Play carries
+ *                                         PS5Upload's version; only this one
+ *                                         value is rewritten, the rest of the
+ *                                         file is the app's own.
+ *                                         scripts/check-play-version.mjs is the
+ *                                         CI gate for it (and for a built zip).
  *
  * The engine reports this same version from `/api/version`, so it stays on
  * par with the client.
@@ -140,7 +150,7 @@ function patchRegex(relPath, regex, replacer, extractor) {
 // `source =` line), `ava1-chaos` is still a path dependency into the third_party/ava1 submodule.
 const VENDORED_THIRD_PARTY = new Set(["unrar", "sevenz-rust2", "ava1", "ava1-chaos", "ava1-gen"]);
 
-function patchCargoLock(relPath) {
+function patchCargoLock(relPath, keep = new Set()) {
   const full = path.join(repoRoot, relPath);
   if (!fs.existsSync(full)) return null;
   const raw = fs.readFileSync(full, "utf8");
@@ -150,7 +160,7 @@ function patchCargoLock(relPath) {
     if (!block.startsWith("[[package]]")) return block;
     if (/^source = /m.test(block)) return block; // registry or git crate
     const nameMatch = block.match(/^name = "([^"]+)"/m);
-    if (nameMatch && VENDORED_THIRD_PARTY.has(nameMatch[1])) return block;
+    if (nameMatch && (VENDORED_THIRD_PARTY.has(nameMatch[1]) || keep.has(nameMatch[1]))) return block;
     const m = block.match(/^version = "([^"]+)"/m);
     if (!m || m[1] === targetVersion) return block;
     stale++;
@@ -164,6 +174,40 @@ function patchCargoLock(relPath) {
     desired: targetVersion,
     ok,
   };
+}
+
+/**
+ * The PS5's form of a version: `contentVersion` in a title's param.json is NN.NNN.NNN (13.0.0 is
+ * "13.000.000", 12.6.44 is "12.006.044"). A pre-release or build suffix has no place there and is
+ * left out. Null when a part does not fit (major over 99, minor or patch over 999).
+ */
+function ps5ContentVersion(v) {
+  const m = /^(\d+)\.(\d+)\.(\d+)/.exec(v);
+  if (!m) return null;
+  const [maj, min, pat] = [m[1], m[2], m[3]].map(Number);
+  if (maj > 99 || min > 999 || pat > 999) return null;
+  return `${String(maj).padStart(2, "0")}.${String(min).padStart(3, "0")}.${String(pat).padStart(3, "0")}`;
+}
+
+/**
+ * PS5Upload Play's `contentVersion` (apps/play/sce_sys/param.json). Only that value is rewritten,
+ * in place: the app owns the rest of the file and its formatting. Skipped (null) while the app is
+ * not in the tree.
+ */
+function patchPlayContentVersion(relPath) {
+  const full = path.join(repoRoot, relPath);
+  if (!fs.existsSync(full)) return null;
+  const desired = ps5ContentVersion(targetVersion);
+  if (!desired) fail(`${targetVersion} has no PS5 contentVersion form (NN.NNN.NNN)`);
+  const raw = fs.readFileSync(full, "utf8");
+  const re = /("contentVersion"\s*:\s*")([^"]*)(")/;
+  const m = raw.match(re);
+  const current = m ? m[2] : "<no-match>";
+  const ok = current === desired;
+  if (!ok && !checkMode && m) {
+    fs.writeFileSync(full, raw.replace(re, `$1${desired}$3`));
+  }
+  return { path: relPath, current, desired, ok };
 }
 
 // ─── Run all patchers ─────────────────────────────────────────────────────
@@ -199,6 +243,10 @@ const results = [
   ),
   patchCargoLock("engine/Cargo.lock"),
   patchCargoLock("client/src-tauri/Cargo.lock"),
+  // The fuzz targets' own workspace pins the engine crates it fuzzes by path; it fell eight months
+  // behind once (cargo +nightly check --locked failed). Its own crates stay at 0.0.0.
+  patchCargoLock("engine/fuzz/Cargo.lock", new Set(["ps5upload-fuzz", "ps5upload-fuzz-seedgen"])),
+  patchPlayContentVersion("apps/play/sce_sys/param.json"),
 ].filter(Boolean);
 
 // ─── Report ───────────────────────────────────────────────────────────────

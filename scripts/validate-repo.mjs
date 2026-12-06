@@ -98,6 +98,8 @@ function androidNdkEnv() {
 }
 
 runInline("version sync", "node", ["scripts/update-version.js", "--check"]);
+runInline("PS5Upload Play version", "node", ["scripts/check-play-version.mjs"]);
+runInline("support links", "node", ["scripts/check-support-data.mjs"]);
 runInline("script syntax", "node", ["scripts/check-scripts.mjs"]);
 // Plain sh, which a Windows host may not have on PATH (CI runs these on Linux).
 if (isWin) {
@@ -119,7 +121,7 @@ const engineSteps = [
   step("engine fmt", "cargo", ["fmt", "--all", "--", "--check"], engineDir),
   // The RAR tests start the separate ps5upload-unrar program from the target directory.
   step("RAR helper (ps5upload-unrar)", "cargo", ["build", "-p", "ps5upload-unrar"], engineDir),
-  step("engine clippy", "cargo", ["clippy", "--workspace", "--locked", "--", "-D", "warnings"], engineDir),
+  step("engine clippy", "cargo", ["clippy", "--workspace", "--all-targets", "--locked", "--", "-D", "warnings"], engineDir),
   ...(nextest
     ? [
         step("engine tests (nextest)", "cargo", ["nextest", "run", "--workspace", "--exclude", "ps5upload-ctest", "--no-fail-fast"], engineDir),

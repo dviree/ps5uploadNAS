@@ -2,6 +2,12 @@ name: Feature request
 description: An idea or improvement for PS5Upload
 labels: ["enhancement"]
 body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for the idea! Please note: PS5Upload focuses on bug fixes and improvements that help many users.
+        Requests that only fit one setup, one game or a rare workflow may be declined, even when they are good ideas,
+        so that time goes where it helps the most people. Telling us who else would use it helps.
   - type: textarea
     id: problem
     attributes:
@@ -25,7 +31,11 @@ body:
         - Games library
         - Convert
         - Remote Play
-        - Play Together
+        - Play Room
+        - PS5Upload Play (on the PS5)
+        - Chat & voice
+        - USB network adapter
+        - Save sync
         - Files
         - Saves
         - Payloads

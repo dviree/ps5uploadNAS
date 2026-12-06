@@ -59,9 +59,14 @@ pub struct Settings {
     pub dir: String,
     #[serde(default = "default_keep")]
     pub keep: u32,
-    /// The consoles to back up (bare IPs), as the app's console list has them.
+    /// The consoles to back up (bare IPs). Since 13.0.17 (#1047) a console joins only when the
+    /// person turns it on (`include_hosts`); the ones listed before stay.
     #[serde(default)]
     pub hosts: Vec<String>,
+    /// Consoles the person chose to leave out (#1047): `add_hosts` (an older app sending its whole
+    /// console list again) never puts one back; only `include_hosts` does.
+    #[serde(default)]
+    pub skipped_hosts: Vec<String>,
     /// Backup folders used before `dir`: their backups still list and restore, newest folder
     /// first. New backups go only into `dir`.
     #[serde(default)]
@@ -70,9 +75,9 @@ pub struct Settings {
     /// A settings file from before it was a choice reads as 10.
     #[serde(default = "default_interval_minutes")]
     pub interval_minutes: u32,
-    /// A drive in the PS5 itself (`/mnt/ext<N>` M.2, `/mnt/usb<N>` USB) that also gets a copy of
-    /// each backup, so saves outlive a reset of the internal storage; "" for none
-    /// (`save_backup_console`).
+    /// A drive in the PS5 itself (`/data` internal, `/mnt/ext<N>` M.2, `/mnt/usb<N>` USB) that
+    /// also gets a copy of each backup; "" for none (`save_backup_console`). An M.2 or USB copy
+    /// outlives a reset of the internal storage; an internal one does not.
     #[serde(default)]
     pub console_drive: String,
     /// How backups are arranged in `dir` and on the PS5 drive (#886): by game, as always, or by
@@ -161,6 +166,7 @@ impl Default for Settings {
             dir: String::new(),
             keep: DEFAULT_KEEP,
             hosts: Vec::new(),
+            skipped_hosts: Vec::new(),
             old_dirs: Vec::new(),
             interval_minutes: DEFAULT_INTERVAL_MINUTES,
             console_drive: String::new(),
@@ -209,8 +215,68 @@ pub struct Status {
     pub decrypted: Option<DecryptedStatus>,
 }
 
-/// Console and save path → the save's modification time when it was last backed up.
-pub type Done = BTreeMap<String, i64>;
+/// What a save was when it was last backed up to a place: the time and size the console gave for
+/// it then. A save is changed when what the console says now differs from this in any way, not
+/// only when its time is later: the PS5's clock can be set back (it was ahead and was set right,
+/// or its battery ran flat), and a save written after that has an earlier time than the record.
+/// Nothing here is compared with this computer's clock.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum Seen {
+    /// A record made before 13.0.7: the time alone. Read as it is, and replaced by a whole
+    /// record at the save's next backup.
+    Time(i64),
+    Save {
+        mtime: i64,
+        size: i64,
+    },
+}
+
+impl Seen {
+    /// The record of `e` as the console lists it now.
+    pub fn of(e: &SaveEntry) -> Seen {
+        Seen::Save {
+            mtime: e.mtime,
+            size: e.size,
+        }
+    }
+
+    /// Whether `e` is still what was backed up.
+    pub fn is(&self, e: &SaveEntry) -> bool {
+        match *self {
+            Seen::Time(mtime) => mtime == e.mtime,
+            Seen::Save { mtime, size } => mtime == e.mtime && size == e.size,
+        }
+    }
+}
+
+/// Console and save path → what the save was when it was last backed up.
+pub type Done = BTreeMap<String, Seen>;
+
+/// Whether `e` on `host` is not what `done` has of it (never backed up: changed).
+pub(crate) fn changed_since(host: &str, e: &SaveEntry, done: &Done) -> bool {
+    done.get(&done_key(host, &e.path)).is_none_or(|s| !s.is(e))
+}
+
+/// Whether `wait` ms went by since `then`, both by this computer's clock. A `then` that is still
+/// to come was written while the clock was ahead (it has been set right since): how long ago
+/// that was can't be told, and waiting for the clock to get back there could take years, so the
+/// wait is over. The next time written is by the right clock, so this happens once.
+pub(crate) fn waited(then: u64, now_ms: u64, wait: u64) -> bool {
+    then > now_ms || now_ms - then >= wait
+}
+
+/// A save's time this far ahead of this computer's clock says nothing about when it was written
+/// (the PS5's clock is, or was, wrong).
+pub const CLOCK_AHEAD_SECS: i64 = 86_400;
+
+/// Whether a save with the time `mtime` has been left alone long enough to copy: not written in
+/// the last few minutes. One stamped far in the future can't be told by its time, and waiting
+/// for this computer's clock to get there could take years: it goes now (its game is not
+/// running, which is asked apart).
+pub fn settled(now_secs: i64, mtime: i64) -> bool {
+    now_secs - mtime >= SETTLE_SECS || mtime - now_secs > CLOCK_AHEAD_SECS
+}
 
 pub(crate) fn done_key(host: &str, path: &str) -> String {
     format!("{host}|{path}")
@@ -218,8 +284,9 @@ pub(crate) fn done_key(host: &str, path: &str) -> String {
 
 /// The saves that need a backup: a game's (a PS5 game's, one in the Switch emulator, or a
 /// PlayStation or PlayStation 2 emulator's cards or saved states; not the console's own
-/// `sce_backup*` folders, which it lists among the saves, empty), changed since the
-/// last one, and not written to in the last few minutes. A save never backed up counts as changed.
+/// `sce_backup*` folders, which it lists among the saves, empty), not what was last backed up
+/// ([`Seen`]), and not written to in the last few minutes ([`settled`]). A save never backed up
+/// counts as changed.
 /// Not while its game (or emulator) runs (`running`, upper-case title IDs): the game may be
 /// writing it, and a long pause between writes looks settled. It is due again once the game
 /// closes, as nothing marks it done.
@@ -238,8 +305,8 @@ pub fn needing_backup<'a>(
                 .any(|a| running.contains(&a.to_ascii_uppercase()))
                 && crate::emulator_saves::backs_up(e)
                 && e.mtime > 0
-                && now_secs - e.mtime >= SETTLE_SECS
-                && e.mtime > done.get(&done_key(host, &e.path)).copied().unwrap_or(0)
+                && settled(now_secs, e.mtime)
+                && changed_since(host, e, done)
         })
         .collect()
 }
@@ -269,7 +336,7 @@ fn state_dir() -> Option<PathBuf> {
     let dir = match std::env::var("PS5UPLOAD_STATE_DIR") {
         Ok(v) if !v.trim().is_empty() => PathBuf::from(v),
         _ if cfg!(test) => return None,
-        _ => crate::remote::store::data_dir()?.join("state"),
+        _ => ps5upload_core::state_dir::state_dir()?.join("state"),
     };
     std::fs::create_dir_all(&dir).ok()?;
     Some(dir)
@@ -394,9 +461,16 @@ pub fn spawn(bind: &str, base_path: &str) {
     // A pass at start, then each one the chosen interval after the previous one ended. The
     // interval is read again while waiting, so a new one counts without a restart.
     tokio::spawn(async move {
+        let mut first = true;
         loop {
-            let _ = tokio::task::spawn_blocking(|| {
-                if let Err(e) = run_pass() {
+            let why = if first {
+                "the engine started"
+            } else {
+                "the interval came round"
+            };
+            first = false;
+            let _ = tokio::task::spawn_blocking(move || {
+                if let Err(e) = run_pass(why) {
                     crate::log_warn!("save backup: {e}");
                 }
             })
@@ -691,7 +765,16 @@ fn back_up_one_sparing(
         // counted in both layouts of the folder.
         let mut spared = vec![dest.as_path()];
         spared.extend(spare);
-        prune_local_sparing(dir, &entry.title_id, user, backup_tag(&st), keep, &spared);
+        let console = owner.console.as_deref();
+        prune_local_sparing(
+            dir,
+            &entry.title_id,
+            user,
+            backup_tag(&st),
+            keep,
+            console,
+            &spared,
+        );
         Ok(dest)
     })();
     let _ = cleanup_temp_dir(&tmp_s);
@@ -725,17 +808,72 @@ pub(crate) fn local_list(root: &str) -> impl Fn(&str) -> Result<layout::Entries,
     }
 }
 
-/// Deletes this save's oldest backups of kind `tag` in `dir` (either layout) so `keep` remain,
-/// never `just_made`. Only files named the way this app names its backups.
+/// Deletes the oldest backups of this save made on this PS5 (`console`: its id, None when it
+/// did not say) of kind `tag` in `dir` (either layout) so `keep` remain, never `just_made`. Only
+/// files named the way this app names its backups.
 pub(crate) fn prune_local(
     dir: &str,
     title_id: &str,
     user: u32,
     tag: Option<&str>,
     keep: u32,
+    console: Option<&str>,
     just_made: &Path,
 ) {
-    prune_local_sparing(dir, title_id, user, tag, keep, &[just_made]);
+    prune_local_sparing(dir, title_id, user, tag, keep, console, &[just_made]);
+}
+
+/// Whether the backup `zip` in the shared place (a game's own folder: made before backups were
+/// kept per PS5, or by a PS5 that did not say which it is) is this console's for certain. Its
+/// note says where it was made: a PS5 that says which it is owns the ones noting it, one that
+/// does not owns the ones noting no console. Any other is left as it is.
+pub(crate) fn shared_backup_is_mine(zip: &Path, console: Option<&str>) -> bool {
+    match (backup_console(zip), console) {
+        (Some(made), Some(me)) => layout::same_console_id(&made, me),
+        (None, None) => zip.is_file(),
+        _ => false,
+    }
+}
+
+/// Says once per save and place (not at every backup) that older backups there are left as they
+/// are: `console`, a PS5 that says which it is, deletes only what is known to be its own, and
+/// `left` of the save's backups in the shared place of `files` can't be told.
+pub(crate) fn note_shared_left(
+    place: &str,
+    files: &[layout::Found],
+    title_id: &str,
+    user: u32,
+    tag: Option<&str>,
+    console: Option<&str>,
+) {
+    if console.is_none() {
+        return;
+    }
+    note_left(
+        place,
+        title_id,
+        user,
+        layout::shared_count(files, title_id, user, tag),
+    );
+}
+
+fn note_left(place: &str, title_id: &str, user: u32, left: usize) {
+    static SAID: OnceLock<Mutex<BTreeSet<String>>> = OnceLock::new();
+    if left == 0 {
+        return;
+    }
+    let key = format!("{place}|{title_id}|{user:08x}");
+    let Ok(mut said) = SAID.get_or_init(Mutex::default).lock() else {
+        return;
+    };
+    if said.len() >= 4096 {
+        said.clear();
+    }
+    if said.insert(key) {
+        crate::log_info!(
+            "save backup: {left} older backup(s) of {title_id} in {place} were made before backups were kept per PS5 and are not known to be this PS5's, so \"Versions to keep\" leaves them as they are: they still list and restore, and can be deleted by hand"
+        );
+    }
 }
 
 /// [`prune_local`], never deleting any of `spared` (the backup just made, and the one a restore
@@ -746,17 +884,30 @@ fn prune_local_sparing(
     user: u32,
     tag: Option<&str>,
     keep: u32,
+    console: Option<&str>,
     spared: &[&Path],
 ) {
     let real = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
     let spared: Vec<PathBuf> = spared.iter().map(|p| real(p)).collect();
     let list = local_list(dir);
     let files = layout::backup_files(&list, title_id);
-    for old in layout::to_prune(&files, title_id, user, tag, keep) {
+    // A backup here can be opened: whose a shared one is, is read from its note.
+    let left = std::cell::Cell::new(0usize);
+    let mine = |f: &layout::Found| {
+        let is = shared_backup_is_mine(&local_path(dir, &f.rel()), console);
+        if !is {
+            left.set(left.get() + 1);
+        }
+        is
+    };
+    for old in layout::to_prune(&files, title_id, user, tag, keep, console, &mine) {
         let p = local_path(dir, &old.rel());
         if !spared.contains(&real(&p)) {
             let _ = std::fs::remove_file(p);
         }
+    }
+    if console.is_some() {
+        note_left(dir, title_id, user, left.get());
     }
 }
 
@@ -814,6 +965,39 @@ fn game_name(host: &str, title_id: &str) -> Option<String> {
     name
 }
 
+/// [`console_identity`], saying once per console when it does not say which PS5 it is: its
+/// backups then can't be kept apart from those of another PS5 that does not say either.
+fn known_console(host: &str) -> Option<String> {
+    static SAID: OnceLock<Mutex<BTreeSet<String>>> = OnceLock::new();
+    // A PS5 that did not say is not asked again for each save of a pass (each ask waits).
+    static MISSED: OnceLock<Mutex<BTreeMap<String, std::time::Instant>>> = OnceLock::new();
+    let missed = MISSED.get_or_init(Mutex::default);
+    if let Ok(g) = missed.lock() {
+        if g.get(host)
+            .is_some_and(|at| at.elapsed() < Duration::from_secs(60))
+        {
+            return None;
+        }
+    }
+    let id = console_identity(host);
+    if let Ok(mut g) = missed.lock() {
+        match id {
+            Some(_) => g.remove(host),
+            None => g.insert(host.to_string(), std::time::Instant::now()),
+        };
+    }
+    if id.is_none() {
+        if let Ok(mut said) = SAID.get_or_init(Mutex::default).lock() {
+            if said.len() < 256 && said.insert(host.to_string()) {
+                crate::log_info!(
+                    "save backup: the PS5 at {host} did not say which console it is (it answers that only with Remote Play turned on), so its backups go in each game's own folder as before, not in a folder of this PS5's own. If another PS5 that does not say either backs up into the same folder, their \"Versions to keep\" are counted together"
+                );
+            }
+        }
+    }
+    id
+}
+
 /// Whose save `entry` is and what its folders are named after, for a place arranged `arrange`.
 /// The console is asked for the user's (and game's) name only when they go in a folder name.
 pub(crate) fn owner_of(host: &str, entry: &SaveEntry, arrange: Arrange) -> Owner {
@@ -830,6 +1014,7 @@ pub(crate) fn owner_of(host: &str, entry: &SaveEntry, arrange: Arrange) -> Owner
         } else {
             None
         },
+        console: known_console(host),
     }
 }
 
@@ -889,7 +1074,11 @@ pub(crate) fn export_decrypted_local(
         layout: Layout::ByUser,
         game_names,
     };
-    let owner = owner_of(host, entry, arrange);
+    let mut owner = owner_of(host, entry, arrange);
+    if auto_keep.is_none() {
+        // A file the person asked for is never deleted by the app: it goes where it always did.
+        owner.console = None;
+    }
     let list = local_list(dir);
     let rel = layout::place(&list, Layout::ByUser, Kind::Decrypted, &owner)?;
     let folder = local_path(dir, &rel);
@@ -906,12 +1095,15 @@ pub(crate) fn export_decrypted_local(
     if let Some(keep) = auto_keep {
         let files = layout::decrypted_files(&list, &entry.title_id);
         let user = entry.user_id as u32;
-        for old in layout::to_prune(
+        // A decrypted copy carries no note: one in the shared place can't be told to be this
+        // PS5's, unless the console does not say which it is (then it is where they always were).
+        for old in layout::to_prune_unread(
             &files,
             &entry.title_id,
             user,
             Some(layout::DECRYPTED_TAG),
             keep,
+            owner.console.as_deref(),
         ) {
             let p = local_path(dir, &old.rel());
             if p != dest {
@@ -1161,15 +1353,58 @@ impl Drop for PassRunning {
 }
 
 /// One pass over every console in the settings. Does nothing when the feature is off, no folder
-/// is set, or a pass is already running.
-pub fn run_pass() -> Result<(), String> {
-    local_run("auto", None)
+/// is set, or a pass is already running. `why` says what started it, for the log (#1047).
+pub fn run_pass(why: &str) -> Result<(), String> {
+    local_run("auto", None, why)
 }
 
 /// Continue the last run (`ids` None: what it left) or Retry some of its saves (`ids`).
 pub(crate) fn run_again(ids: Option<BTreeSet<String>>) -> Result<(), String> {
-    let trigger = if ids.is_some() { "retry" } else { "continue" };
-    local_run(trigger, ids.as_ref())
+    let (trigger, why) = if ids.is_some() {
+        ("retry", "asked to retry some saves of the last run")
+    } else {
+        ("continue", "asked to continue the last run")
+    };
+    local_run(trigger, ids.as_ref(), why)
+}
+
+/// The one log line a run writes before it starts (#1047): why it started, each console it looked
+/// at and why (on the list, turned on, busy, not answering), the ones left out, and how much it
+/// plans to copy. `consoles`: (console, what happened to it); `todo`: (console, bytes) per save.
+fn run_plan_line(
+    id: &str,
+    trigger: &str,
+    why: &str,
+    consoles: &[(String, String)],
+    skipped: &[String],
+    todo: &[(&str, i64)],
+) -> String {
+    let bytes = |h: Option<&str>| -> i64 {
+        todo.iter()
+            .filter(|(t, _)| h.is_none_or(|h| *t == h))
+            .map(|(_, b)| (*b).max(0))
+            .sum()
+    };
+    let count = |h: &str| todo.iter().filter(|(t, _)| *t == h).count();
+    let mut line = format!(
+        "save backup run {id} ({trigger}): started because {why}; plans {} saves, {} bytes",
+        todo.len(),
+        bytes(None)
+    );
+    if consoles.is_empty() {
+        line.push_str("; no console to look at");
+    }
+    for (h, what) in consoles {
+        line.push_str(&format!(
+            "; {h}: {what}, {} saves, {} bytes",
+            count(h),
+            bytes(Some(h))
+        ));
+    }
+    if !skipped.is_empty() {
+        line.push_str(&format!("; left out by choice: {}", skipped.join(", ")));
+    }
+    line
 }
 
 /// The backup folder's record of what it holds (`DONE_FILE`).
@@ -1183,19 +1418,19 @@ impl crate::save_backup_pass::Records for LocalRecords {
         }
     }
 
-    fn mark(&self, place: Place, key: &str, mtime: i64) {
+    fn mark(&self, place: Place, key: &str, seen: Seen) {
         if place != Place::Local {
             return;
         }
         let mut done = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        done.insert(key.to_string(), mtime);
+        done.insert(key.to_string(), seen);
         let _ = save(DONE_FILE, &*done);
     }
 }
 
 /// A pass of the automatic backups into a new run (`trigger`): every console's saves that changed
 /// (`auto`, `manual`), or the last run again (`continue`, `retry` with `ids`).
-fn local_run(trigger: &str, ids: Option<&BTreeSet<String>>) -> Result<(), String> {
+fn local_run(trigger: &str, ids: Option<&BTreeSet<String>>, why: &str) -> Result<(), String> {
     use crate::save_backup_pass::{self as pass, Ctx, Dest, DriveDest, LocalDest, Records, Retry};
     let s = settings();
     if !s.enabled || s.dir.trim().is_empty() {
@@ -1216,6 +1451,8 @@ fn local_run(trigger: &str, ids: Option<&BTreeSet<String>>) -> Result<(), String
     let records = LocalRecords(Mutex::new(load(DONE_FILE)));
     let console = pass::Live;
     let mut copies = crate::save_backup_console::Copies::new(&s.console_drive, s.keep, s.arrange());
+    // Each console looked at and what came of it, for the run's log line.
+    let mut looked: Vec<(String, String)> = Vec::new();
     let todo: Vec<(usize, String, SaveEntry)> = match (&last, trigger) {
         (Some(l), "continue" | "retry") => pass::carry_over(&console, &run, l, ids),
         _ => {
@@ -1223,12 +1460,14 @@ fn local_run(trigger: &str, ids: Option<&BTreeSet<String>>) -> Result<(), String
             let done = records.done(Place::Local);
             for host in &s.hosts {
                 if console_busy(host) {
+                    looked.push((host.clone(), "on the list, busy (left for later)".into()));
                     continue;
                 }
                 // A console that does not answer (off, asleep, no helper) is simply not due now.
                 let list = match list_saves(host) {
                     Ok(l) => l,
                     Err(e) => {
+                        looked.push((host.clone(), format!("on the list, not answering ({e})")));
                         run.unreached(host, &e);
                         continue;
                     }
@@ -1237,10 +1476,12 @@ fn local_run(trigger: &str, ids: Option<&BTreeSet<String>>) -> Result<(), String
                 let running = match crate::save_backup_server::running_titles(host) {
                     Ok(r) => r,
                     Err(e) => {
+                        looked.push((host.clone(), format!("on the list, not answering ({e})")));
                         run.unreached(host, &e);
                         continue;
                     }
                 };
+                looked.push((host.clone(), "on the list".into()));
                 let now = (now_ms() / 1000) as i64;
                 let drive = crate::save_backup_pass::Console::drive(&console, host);
                 let mut items = Vec::new();
@@ -1288,6 +1529,27 @@ fn local_run(trigger: &str, ids: Option<&BTreeSet<String>>) -> Result<(), String
             todo
         }
     };
+    if matches!(trigger, "continue" | "retry") {
+        for (_, h, _) in &todo {
+            if !looked.iter().any(|(l, _)| l == h) {
+                looked.push((h.clone(), "left by the last run".into()));
+            }
+        }
+    }
+    crate::log_info!(
+        "{}",
+        run_plan_line(
+            run.id(),
+            trigger,
+            why,
+            &looked,
+            &s.skipped_hosts,
+            &todo
+                .iter()
+                .map(|(_, h, e)| (h.as_str(), e.size))
+                .collect::<Vec<_>>(),
+        )
+    );
     let decrypted = std::cell::RefCell::new(DecryptedStatus::default());
     let mut local_dest = LocalDest {
         dir: s.dir.clone(),
@@ -1306,7 +1568,7 @@ fn local_run(trigger: &str, ids: Option<&BTreeSet<String>>) -> Result<(), String
             dests.push(d);
         }
         let mut on_verified = |host: &str, entry: &SaveEntry, place: Place| {
-            records.mark(place, &done_key(host, &entry.path), entry.mtime);
+            records.mark(place, &done_key(host, &entry.path), Seen::of(entry));
             // And a decrypted copy, when asked for; never a reason the backup failed.
             if place == Place::Local && wants_decrypted(s.decrypted_copy, s.arrange(), entry) {
                 let r = export_decrypted_local(host, entry, &s.dir, s.game_names, Some(s.keep));
@@ -1371,16 +1633,30 @@ fn local_run(trigger: &str, ids: Option<&BTreeSet<String>>) -> Result<(), String
 }
 
 /// Copies the backups `made` of the saves `entries` from `host` (Back up now, a snapshot) to the
-/// PS5 drive, when one is chosen, and notes what happened in the status.
-fn copy_made(host: &str, entries: &[&SaveEntry], made: &[PathBuf], s: &Settings) {
+/// PS5 drive, when one is chosen, and notes what happened in the status. `note`: told when a copy
+/// is sent and when it is checked, with the drive.
+fn copy_made(
+    host: &str,
+    entries: &[&SaveEntry],
+    made: &[PathBuf],
+    s: &Settings,
+    note: &dyn Fn(crate::save_backup_console::CopyStep, &str),
+) {
     let Some(mut copies) =
         crate::save_backup_console::Copies::new(&s.console_drive, s.keep, s.arrange())
     else {
         return;
     };
+    let drive = copies.drive().to_string();
+    let tell = |step| note(step, &drive);
+    let live = crate::save_backup_console::Live(host);
+    let noting = crate::save_backup_console::Noting {
+        inner: &live,
+        note: &tell,
+    };
     for (entry, zip) in entries.iter().zip(made) {
         let owner = owner_of(host, entry, s.arrange());
-        copies.copy(&crate::save_backup_console::Live(host), host, &owner, zip);
+        copies.copy(&noting, host, &owner, zip);
     }
     set_status(|st| st.console_copy = Some(copies.status));
 }
@@ -1495,7 +1771,13 @@ pub fn snapshot(host: &str, title_id: &str) -> Result<Vec<PathBuf>, String> {
     for entry in &saves {
         made.push(snapshot_one(host, entry, &s)?);
     }
-    copy_made(host, &saves.iter().collect::<Vec<_>>(), &made, &s);
+    copy_made(
+        host,
+        &saves.iter().collect::<Vec<_>>(),
+        &made,
+        &s,
+        &|_, _| {},
+    );
     crate::log_info!(
         "save backup: snapshot of {title_id} on {host} ({} file(s))",
         made.len()
@@ -1529,6 +1811,57 @@ fn snapshot_one(host: &str, entry: &SaveEntry, s: &Settings) -> Result<PathBuf, 
     ))
 }
 
+/// What each Back up now still does while its request is open, by game and user: the step and,
+/// for a copy, the PS5 drive. The backup in the folder is made first, and its copy on a PS5 drive
+/// can take minutes after it (#1039), so Save Data says what the button still waits for.
+type NowSteps = BTreeMap<(String, u32), (&'static str, Option<String>)>;
+
+fn now_steps() -> &'static Mutex<NowSteps> {
+    static STEPS: OnceLock<Mutex<NowSteps>> = OnceLock::new();
+    STEPS.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+/// One Back up now in flight, listed in `now_steps` until it is dropped.
+struct NowRun((String, u32));
+
+impl NowRun {
+    /// Starts at "saving": reading the save off the PS5 into the backup folder.
+    fn begin(title_id: &str, user_id: u32) -> NowRun {
+        let run = NowRun((title_id.to_ascii_uppercase(), user_id));
+        run.step("saving", None);
+        run
+    }
+
+    fn step(&self, step: &'static str, drive: Option<&str>) {
+        if let Ok(mut m) = now_steps().lock() {
+            m.insert(self.0.clone(), (step, drive.map(str::to_string)));
+        }
+    }
+}
+
+impl Drop for NowRun {
+    fn drop(&mut self) {
+        if let Ok(mut m) = now_steps().lock() {
+            m.remove(&self.0);
+        }
+    }
+}
+
+/// The Back up now runs still open: `[{title_id, user_id, step, drive}]`, `step` one of
+/// `saving`, `copying`, `checking`.
+fn now_busy() -> Vec<Value> {
+    now_steps()
+        .lock()
+        .map(|m| {
+            m.iter()
+                .map(|((t, u), (step, drive))| {
+                    json!({ "title_id": t, "user_id": u, "step": step, "drive": drive })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 /// Back up one user's save of `title_id` now (Save Data › Back up now): the whole save folder,
 /// every part of it, as one backup. While the game runs it is a snapshot (taken while the save
 /// sits still); otherwise an ordinary backup, counted with the automatic ones.
@@ -1537,6 +1870,7 @@ pub fn back_up_now(host: &str, title_id: &str, user_id: u32) -> Result<PathBuf, 
     if s.dir.trim().is_empty() {
         return Err("Choose a folder for save backups first (Saves › Automatic backups).".into());
     }
+    let run = NowRun::begin(title_id, user_id);
     let entry = list_saves(host)?
         .into_iter()
         .find(|e| e.title_id.eq_ignore_ascii_case(title_id) && e.user_id as u32 == user_id)
@@ -1548,7 +1882,14 @@ pub fn back_up_now(host: &str, title_id: &str, user_id: u32) -> Result<PathBuf, 
     } else {
         back_up_one(host, &entry, &s.dir, s.keep, None, &|| Ok(()))?
     };
-    copy_made(host, &[&entry], std::slice::from_ref(&made), &s);
+    copy_made(
+        host,
+        &[&entry],
+        std::slice::from_ref(&made),
+        &s,
+        &|step, drive| run.step(step.as_str(), Some(drive)),
+    );
+    drop(run);
     crate::log_info!(
         "save backup: {title_id} of user {user_id:08x} backed up now on {host} ({})",
         made.display()
@@ -1621,8 +1962,9 @@ fn latest_into(dir: &str, best: &mut BTreeMap<(String, u32), String>) {
     }
 }
 
-/// `GET /api/save-backup/latest` — `{latest: [{title_id, user_id, stamp}]}`, the newest backup of
-/// each game and user in the backup folder (Save Data's "Backed up …" line).
+/// `GET /api/save-backup/latest` — `{latest: [{title_id, user_id, stamp}], busy: [{title_id,
+/// user_id, step, drive}]}`: the newest backup of each game and user in the backup folder (Save
+/// Data's "Backed up …" line), and what each open Back up now still does (`now_busy`).
 pub async fn get_latest() -> Response {
     let dirs = settings().read_dirs();
     match tokio::task::spawn_blocking(move || latest_backups_in(&dirs)).await {
@@ -1631,6 +1973,7 @@ pub async fn get_latest() -> Response {
                 .into_iter()
                 .map(|(t, u, s)| json!({ "title_id": t, "user_id": u, "stamp": s }))
                 .collect::<Vec<_>>(),
+            "busy": now_busy(),
         }))
         .into_response(),
         Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
@@ -1676,6 +2019,10 @@ pub struct BackupFile {
     /// `snap`: taken while the game ran. None: an automatic (or before-restore) backup.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tag: Option<String>,
+    /// The PS5 it was made on (its id), for one kept in that console's own folder. Left out for
+    /// one in the shared place: made before 13.0.7, or by a PS5 that did not say which it is.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub made_on: Option<String>,
 }
 
 /// Parses `<title>_user<8 hex>_<stamp>.zip`.
@@ -1735,6 +2082,7 @@ pub fn list_backups(dir: &str, title_id: &str) -> Vec<BackupFile> {
             let (user_id, stamp) = parse_backup_name(title_id, &f.name)?;
             Some(BackupFile {
                 tag: backup_tag(&f.name).map(String::from),
+                made_on: f.console().map(String::from),
                 file: f.name,
                 title_id: title_id.to_string(),
                 user_id,
@@ -1775,7 +2123,7 @@ pub(crate) fn mark_restored(host: &str, save_path: &str) {
         return;
     };
     let mut done: Done = load(DONE_FILE);
-    done.insert(done_key(host, save_path), entry.mtime);
+    done.insert(done_key(host, save_path), Seen::of(entry));
     let _ = save(DONE_FILE, &done);
 }
 
@@ -1932,20 +2280,75 @@ pub(crate) fn restore_zip_any_user(
     let _op = save_op(&[host]);
     match restore_zip(host, title_id, zip, save_path, user_id) {
         Err(e) if e == OTHER_USER_ERROR || e == OTHER_CONSOLE_ERROR => {
-            let file = backup_file_name(zip, title_id);
-            let live = match beside {
-                Some(dir) => crate::save_copy::Live::keeping_in(host, dir),
-                None => crate::save_copy::Live::new(host),
-            };
-            crate::log_info!(
-                "save backup: {file} is another user's; restoring it into {user_id:08x}'s save"
-            );
-            crate::save_copy::restore_to_user(&live, title_id, &file, zip, user_id)
-                .map(|_| ())
-                .map_err(|e| e.msg)
+            let from = backup_user(zip, title_id);
+            restore_made_theirs(host, title_id, zip, from, user_id, beside)
         }
         r => r,
     }
+}
+
+/// Puts the backup `zip` into `user_id`'s save of `title_id` and makes it theirs (their account
+/// and user ID written into it, its row in their save database), the way Restore to another user
+/// does: for a backup of another user (`from`: whose it is, when known) or one going to a user
+/// with no save of the game.
+fn restore_made_theirs(
+    host: &str,
+    title_id: &str,
+    zip: &Path,
+    from: Option<u32>,
+    user_id: u32,
+    beside: Option<PathBuf>,
+) -> Result<(), String> {
+    let file = backup_file_name(zip, title_id, from);
+    let live = match beside {
+        Some(dir) => crate::save_copy::Live::keeping_in(host, dir),
+        None => crate::save_copy::Live::new(host),
+    };
+    crate::log_info!("save backup: restoring {file} into {user_id:08x}'s save, made theirs");
+    crate::save_copy::restore_backup_into(&live, title_id, &file, zip, user_id)
+        .map(|_| ())
+        .map_err(|e| e.msg)
+}
+
+/// Whether a backup put into `to_user`'s save must be made theirs rather than put in as it is.
+/// `owner`: whose save it is, from the zip's note or file name, else from where the caller found
+/// it (a USB backup's folder is named after the user). Made theirs: one of another user (a
+/// factory reset gives the same person a new user ID and account), and any going to a user with
+/// no save of the game, which the console only lists once it is in their save database. An
+/// emulator's save is plain files and always goes in as it is.
+pub(crate) fn must_make_theirs(
+    owner: Option<u32>,
+    to_user: u32,
+    emulator: bool,
+    target_has_save: bool,
+) -> bool {
+    !emulator && (!target_has_save || owner.is_some_and(|o| o != to_user))
+}
+
+/// `POST /api/save-backup/restore-file` with whose backup it is known to the caller (`from_user`,
+/// from a USB backup's folder): see [`must_make_theirs`]. Otherwise as [`restore_zip_any_user`].
+pub(crate) fn restore_file(
+    host: &str,
+    title_id: &str,
+    zip: &Path,
+    save_path: &str,
+    user_id: u32,
+    from_user: Option<u32>,
+    beside: Option<PathBuf>,
+) -> Result<(), String> {
+    let _op = save_op(&[host]);
+    let emulator = save_writer(save_path, title_id, user_id)?
+        .emulator
+        .is_some();
+    if !emulator {
+        let owner = backup_user(zip, title_id).or(from_user);
+        let has_save = list_saves(host)?.iter().any(|e| e.path == save_path);
+        if must_make_theirs(owner, user_id, emulator, has_save) {
+            // The game running or a save open is refused there before anything changes.
+            return restore_made_theirs(host, title_id, zip, owner, user_id, beside);
+        }
+    }
+    restore_zip_any_user(host, title_id, zip, save_path, user_id, beside)
 }
 
 /// Whether `zip` is a save backup this app made (its comment says so; from 10.6.0).
@@ -2517,14 +2920,23 @@ pub struct SettingsPatch {
     pub interval_minutes: Option<u32>,
     pub hosts: Option<Vec<String>>,
     /// Consoles to add to `hosts`, whatever else is on it: what a client knows of its own roster.
-    /// Several clients share one engine, so none of them sends the whole list.
+    /// Several clients share one engine, so none of them sends the whole list. A console in
+    /// `skipped_hosts` is not added, and adding one never starts a backup by itself (#1047).
     #[serde(default)]
     pub add_hosts: Vec<String>,
-    /// Consoles to take off `hosts`.
+    /// Consoles to take off `hosts` (and `skipped_hosts`): ones taken off the console list.
     #[serde(default)]
     pub remove_hosts: Vec<String>,
-    /// The PS5 drive that also gets a copy of each backup (`/mnt/ext<N>`, `/mnt/usb<N>`); "" for
-    /// none.
+    /// Consoles the person turned on (#1047): added to `hosts`, taken off `skipped_hosts`, and,
+    /// with the backups on, a backup starts at once for a console that was not on `hosts`.
+    #[serde(default)]
+    pub include_hosts: Vec<String>,
+    /// Consoles the person turned off (#1047): taken off `hosts` and kept on `skipped_hosts`, so
+    /// `add_hosts` does not put them back.
+    #[serde(default)]
+    pub skip_hosts: Vec<String>,
+    /// The PS5 drive that also gets a copy of each backup (`/data`, `/mnt/ext<N>`,
+    /// `/mnt/usb<N>`); "" for none.
     pub console_drive: Option<String>,
     /// `by_game` or `by_user` (#886).
     pub layout: Option<Layout>,
@@ -2534,6 +2946,48 @@ pub struct SettingsPatch {
     pub decrypted_copy: Option<bool>,
     /// Folders on the PS5 backed up with the saves (#899), each checked by `save_folders`.
     pub folders: Option<Vec<String>>,
+}
+
+/// The console lists after a patch's `hosts`, `add_hosts`, `remove_hosts`, `include_hosts` and
+/// `skip_hosts` (#1047). Turning a console off wins over turning it on in the same patch.
+fn apply_hosts(
+    next: &mut Settings,
+    hosts: Option<Vec<String>>,
+    add: Vec<String>,
+    remove: &[String],
+    include: Vec<String>,
+    skip: &[String],
+) {
+    let tidy = |v: &[String]| v.iter().map(|h| h.trim().to_string()).collect::<Vec<_>>();
+    let skip = tidy(skip);
+    let include: Vec<String> = tidy(&include)
+        .into_iter()
+        .filter(|h| !skip.contains(h))
+        .collect();
+    // A whole list sent with `hosts` is a choice too: the consoles on it are no longer left out.
+    let named = hosts.map(|h| hosts_with(h, Vec::new(), &[]));
+    if let Some(h) = &named {
+        next.hosts = h.clone();
+    }
+    let skipped = hosts_with(
+        std::mem::take(&mut next.skipped_hosts),
+        skip.clone(),
+        &[
+            remove,
+            include.as_slice(),
+            named.as_deref().unwrap_or_default(),
+        ]
+        .concat(),
+    );
+    let add: Vec<String> = tidy(&add)
+        .into_iter()
+        .filter(|h| !skipped.contains(h))
+        .chain(include)
+        .collect();
+    let mut gone = remove.to_vec();
+    gone.extend(skip);
+    next.hosts = hosts_with(std::mem::take(&mut next.hosts), add, &gone);
+    next.skipped_hosts = skipped;
 }
 
 /// `hosts` with the additions and removals made, tidy.
@@ -2564,7 +3018,7 @@ pub(crate) fn writable(dir: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// `PUT /api/save-backup` — change any of `{enabled, dir, keep, interval_minutes, hosts, add_hosts, remove_hosts, console_drive, layout, game_names, decrypted_copy}`.
+/// `PUT /api/save-backup` — change any of `{enabled, dir, keep, interval_minutes, hosts, add_hosts, remove_hosts, include_hosts, skip_hosts, console_drive, layout, game_names, decrypted_copy}`.
 pub async fn put_settings(Json(patch): Json<SettingsPatch>) -> Response {
     let before = settings();
     let mut next = before.clone();
@@ -2597,7 +3051,7 @@ pub async fn put_settings(Json(patch): Json<SettingsPatch>) -> Response {
         if !d.is_empty() && !crate::save_backup_console::drive_path_ok(&d) {
             return json_error(
                 StatusCode::BAD_REQUEST,
-                "console_drive must be a PS5 M.2 or USB drive (/mnt/ext0, /mnt/usb0, …) or empty",
+                "console_drive must be a PS5 drive (/data, /mnt/ext0, /mnt/usb0, …) or empty",
             );
         }
         next.console_drive = d;
@@ -2617,12 +3071,15 @@ pub async fn put_settings(Json(patch): Json<SettingsPatch>) -> Response {
             Err(e) => return json_error(StatusCode::BAD_REQUEST, e),
         }
     }
-    if let Some(h) = patch.hosts {
-        next.hosts = hosts_with(h, Vec::new(), &[]);
-    }
-    if !patch.add_hosts.is_empty() || !patch.remove_hosts.is_empty() {
-        next.hosts = hosts_with(next.hosts, patch.add_hosts, &patch.remove_hosts);
-    }
+    let asked = patch.include_hosts.clone();
+    apply_hosts(
+        &mut next,
+        patch.hosts,
+        patch.add_hosts,
+        &patch.remove_hosts,
+        patch.include_hosts,
+        &patch.skip_hosts,
+    );
     if next.enabled && next.dir.is_empty() {
         return json_error(
             StatusCode::BAD_REQUEST,
@@ -2641,11 +3098,22 @@ pub async fn put_settings(Json(patch): Json<SettingsPatch>) -> Response {
     if let Err(e) = save(SETTINGS_FILE, &next) {
         return json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
     }
-    // Switched on, or a console added while on: a pass now rather than one whole interval later
-    // (up to a day). A pass already running makes this one a no-op.
-    if pass_due_after_change(&before, &next) {
-        tokio::task::spawn_blocking(|| {
-            if let Err(e) = run_pass() {
+    // Switched on, or a console turned on while on: a pass now rather than one whole interval
+    // later (up to a day). A pass already running makes this one a no-op.
+    if pass_due_after_change(&before, &next, &asked) {
+        let why = if !before.enabled {
+            "automatic backups were switched on".to_string()
+        } else {
+            let on: Vec<&str> = next
+                .hosts
+                .iter()
+                .filter(|h| !before.hosts.contains(h))
+                .map(String::as_str)
+                .collect();
+            format!("a console was turned on ({})", on.join(", "))
+        };
+        tokio::task::spawn_blocking(move || {
+            if let Err(e) = run_pass(&why) {
                 crate::log_warn!("save backup: {e}");
             }
         });
@@ -2662,15 +3130,22 @@ fn dir_check_due(before: &Settings, next: &Settings, dir_named: bool) -> bool {
 }
 
 /// True when a settings change should start a backup pass at once: backups were just switched
-/// on, or a console was added while they are on.
-fn pass_due_after_change(before: &Settings, next: &Settings) -> bool {
-    next.enabled && (!before.enabled || next.hosts.iter().any(|h| !before.hosts.contains(h)))
+/// on, or the person turned a console on (`asked`, from `include_hosts`) while they are on.
+/// A console only added to the list (a client sending its console list) waits: adding a friend's
+/// PS5 started copying every save on it at once (#1047).
+fn pass_due_after_change(before: &Settings, next: &Settings, asked: &[String]) -> bool {
+    next.enabled
+        && (!before.enabled
+            || next
+                .hosts
+                .iter()
+                .any(|h| !before.hosts.contains(h) && asked.iter().any(|a| a.trim() == h)))
 }
 
 /// `POST /api/save-backup/run` — a pass now (in the background).
 pub async fn post_run() -> Response {
     tokio::task::spawn_blocking(|| {
-        if let Err(e) = local_run("manual", None) {
+        if let Err(e) = local_run("manual", None, "asked (Back up now)") {
             crate::log_warn!("save backup: {e}");
         }
     });
@@ -2731,14 +3206,19 @@ pub struct RestoreFileBody {
     pub title_id: String,
     /// The backup `.zip` on this computer.
     pub zip: String,
-    /// The save folder on the console (from the saves list).
+    /// The save folder on the console: the save's own from the saves list, or, for a user with
+    /// no save of the game yet, where theirs goes (`/user/home/<8 hex>/savedata_prospero/<TITLE>`).
     pub save_path: String,
     pub user_id: u32,
+    /// Whose save the backup is, when the caller knows and the zip may not say: a USB backup's
+    /// folder is named after the user (`<name>-<8 hex>`). An older app leaves it out.
+    #[serde(default)]
+    pub from_user: Option<u32>,
 }
 
-/// A backup's name as `restore_to_user` wants it: its own, or one built from the user it notes when
-/// the file was renamed.
-fn backup_file_name(zip: &Path, title_id: &str) -> String {
+/// A backup's name as `restore_to_user` wants it: its own, or one built from the user whose it is
+/// (`from`; 0 when nobody knows) when the file was renamed or is a USB backup's `<TITLE>.zip`.
+fn backup_file_name(zip: &Path, title_id: &str, from: Option<u32>) -> String {
     let own = zip
         .file_name()
         .map(|f| f.to_string_lossy().into_owned())
@@ -2746,10 +3226,7 @@ fn backup_file_name(zip: &Path, title_id: &str) -> String {
     if parse_backup_name(title_id, &own).is_some() && plain(&own) {
         return own;
     }
-    format!(
-        "{title_id}_user{:08x}_restored.zip",
-        backup_user(zip, title_id).unwrap_or(0)
-    )
+    format!("{title_id}_user{:08x}_restored.zip", from.unwrap_or(0))
 }
 
 /// `POST /api/save-backup/restore-file` — puts a backup `.zip` from this computer back, with the
@@ -2767,7 +3244,15 @@ pub async fn post_restore_file(Json(b): Json<RestoreFileBody>) -> Response {
         let host = b.addr.trim();
         let title_id = b.title_id.trim().to_ascii_uppercase();
         let beside = zip.parent().map(|d| d.join("before-restore"));
-        restore_zip_any_user(host, &title_id, &zip, b.save_path.trim(), b.user_id, beside)
+        restore_file(
+            host,
+            &title_id,
+            &zip,
+            b.save_path.trim(),
+            b.user_id,
+            b.from_user,
+            beside,
+        )
     })
     .await;
     match r {
@@ -2883,21 +3368,134 @@ mod tests {
     }
 
     #[test]
-    fn switching_on_or_adding_a_console_starts_a_pass_at_once() {
+    fn switching_on_or_turning_a_console_on_starts_a_pass_at_once() {
         let off = Settings::default();
         let mut on = Settings {
             enabled: true,
             hosts: vec!["192.0.2.7".into()],
             ..Settings::default()
         };
-        assert!(pass_due_after_change(&off, &on));
-        assert!(!pass_due_after_change(&on, &on));
+        assert!(pass_due_after_change(&off, &on, &[]));
+        assert!(!pass_due_after_change(&on, &on, &[]));
         let mut more = on.clone();
         more.hosts.push("192.0.2.8".into());
-        assert!(pass_due_after_change(&on, &more));
+        // Turned on by the person: a pass now.
+        assert!(pass_due_after_change(&on, &more, &["192.0.2.8".into()]));
+        // Turned on again while already on: nothing new to start for.
+        assert!(!pass_due_after_change(&on, &on, &["192.0.2.7".into()]));
         on.enabled = false;
         more.enabled = false;
-        assert!(!pass_due_after_change(&on, &more));
+        assert!(!pass_due_after_change(&on, &more, &["192.0.2.8".into()]));
+    }
+
+    /// The patch applied to `before`, and whether it starts a pass.
+    fn patched(before: &Settings, patch: Value) -> (Settings, bool) {
+        let patch: SettingsPatch = serde_json::from_value(patch).unwrap();
+        let mut next = before.clone();
+        let asked = patch.include_hosts.clone();
+        apply_hosts(
+            &mut next,
+            patch.hosts,
+            patch.add_hosts,
+            &patch.remove_hosts,
+            patch.include_hosts,
+            &patch.skip_hosts,
+        );
+        let due = pass_due_after_change(before, &next, &asked);
+        (next, due)
+    }
+
+    /// #1047: a console added to the app's list (a friend's PS5) started a full backup of every
+    /// save on it within a second. Added only: no pass. Turned on: a pass.
+    #[test]
+    fn a_console_added_to_the_list_starts_no_pass_but_one_turned_on_does() {
+        let strs = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let on = Settings {
+            enabled: true,
+            dir: "/b".into(),
+            hosts: strs(&["10.0.0.1"]),
+            ..Settings::default()
+        };
+        let (next, due) = patched(&on, json!({ "add_hosts": ["10.0.0.1", "10.0.0.9"] }));
+        assert_eq!(next.hosts, strs(&["10.0.0.1", "10.0.0.9"]));
+        assert!(!due, "a console only added must not start a backup");
+        let (next, due) = patched(&on, json!({ "hosts": ["10.0.0.1", "10.0.0.9"] }));
+        assert_eq!(next.hosts, strs(&["10.0.0.1", "10.0.0.9"]));
+        assert!(!due);
+        let (next, due) = patched(&on, json!({ "include_hosts": [" 10.0.0.9 "] }));
+        assert_eq!(next.hosts, strs(&["10.0.0.1", "10.0.0.9"]));
+        assert!(due, "a console turned on starts a backup");
+    }
+
+    /// A console turned off stays off: an older app sending its whole list again with
+    /// `add_hosts` does not put it back (#1047); turning it on again, or forgetting it, does.
+    #[test]
+    fn a_console_turned_off_stays_off_until_turned_on() {
+        let strs = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let s = Settings {
+            enabled: true,
+            hosts: strs(&["10.0.0.1", "10.0.0.2"]),
+            ..Settings::default()
+        };
+        let (s, _) = patched(&s, json!({ "skip_hosts": ["10.0.0.2"] }));
+        assert_eq!(s.hosts, strs(&["10.0.0.1"]));
+        assert_eq!(s.skipped_hosts, strs(&["10.0.0.2"]));
+        let (s, due) = patched(&s, json!({ "add_hosts": ["10.0.0.1", "10.0.0.2"] }));
+        assert_eq!(s.hosts, strs(&["10.0.0.1"]));
+        assert!(!due);
+        let (s, due) = patched(&s, json!({ "include_hosts": ["10.0.0.2"] }));
+        assert_eq!(s.hosts, strs(&["10.0.0.1", "10.0.0.2"]));
+        assert!(s.skipped_hosts.is_empty());
+        assert!(due);
+        // Off and on in one patch: off wins.
+        let (s, _) = patched(
+            &s,
+            json!({ "include_hosts": ["10.0.0.2"], "skip_hosts": ["10.0.0.2"] }),
+        );
+        assert_eq!(s.hosts, strs(&["10.0.0.1"]));
+        assert_eq!(s.skipped_hosts, strs(&["10.0.0.2"]));
+        // Taken off the console list: forgotten, so it is new again if it comes back.
+        let (s, _) = patched(&s, json!({ "remove_hosts": ["10.0.0.2"] }));
+        assert!(s.skipped_hosts.is_empty());
+        assert_eq!(s.hosts, strs(&["10.0.0.1"]));
+    }
+
+    /// #1047: one line says why a run started, each console and why it is in, and the size.
+    #[test]
+    fn a_run_logs_why_it_started_its_consoles_and_its_size() {
+        let line = run_plan_line(
+            "local-1-1",
+            "auto",
+            "a console was turned on (10.0.0.9)",
+            &[
+                ("10.0.0.1".into(), "on the list".into()),
+                ("10.0.0.9".into(), "on the list".into()),
+                (
+                    "10.0.0.5".into(),
+                    "on the list, not answering (timeout)".into(),
+                ),
+            ],
+            &["100.64.0.9".to_string()],
+            &[("10.0.0.9", 100), ("10.0.0.9", 50), ("10.0.0.1", 7)],
+        );
+        assert_eq!(
+            line,
+            "save backup run local-1-1 (auto): started because a console was turned on \
+             (10.0.0.9); plans 3 saves, 157 bytes; 10.0.0.1: on the list, 1 saves, 7 bytes; \
+             10.0.0.9: on the list, 2 saves, 150 bytes; 10.0.0.5: on the list, not answering \
+             (timeout), 0 saves, 0 bytes; left out by choice: 100.64.0.9"
+        );
+    }
+
+    /// Consoles listed before 13.0.17 stay backed up: a settings file without `skipped_hosts`
+    /// keeps its `hosts`.
+    #[test]
+    fn consoles_listed_before_stay_included() {
+        let s: Settings =
+            serde_json::from_str(r#"{"enabled":true,"dir":"/b","keep":5,"hosts":["192.0.2.7"]}"#)
+                .unwrap();
+        assert_eq!(s.hosts, vec!["192.0.2.7".to_string()]);
+        assert!(s.skipped_hosts.is_empty());
     }
 
     #[test]
@@ -3021,6 +3619,64 @@ mod tests {
         );
     }
 
+    /// After a factory reset the same person is a new user with a new account: a backup of the old
+    /// user (named by its note, its file name or the USB folder it was found in) is made the
+    /// chosen user's, and so is any backup going to a user with no save of the game. An
+    /// emulator's save is plain files and goes in as it is.
+    #[test]
+    fn a_backup_of_a_user_gone_after_a_reset_is_made_the_new_users() {
+        const OLD: u32 = 0x1e24_b13c;
+        const NEW: u32 = 0x150c_71a1;
+        // Another user's, with or without a save of the game there.
+        assert!(must_make_theirs(Some(OLD), NEW, false, true));
+        assert!(must_make_theirs(Some(OLD), NEW, false, false));
+        // Their own, into their own save: as it is (the plain restore).
+        assert!(!must_make_theirs(Some(NEW), NEW, false, true));
+        // Not known whose: as it is into a save, made theirs where there is none.
+        assert!(!must_make_theirs(None, NEW, false, true));
+        assert!(must_make_theirs(None, NEW, false, false));
+        // An emulator's save never.
+        assert!(!must_make_theirs(Some(OLD), NEW, true, false));
+    }
+
+    /// A USB backup is `<TITLE>.zip` in a folder named after the user: the name handed on says
+    /// whose it is; a backup's own name is kept.
+    #[test]
+    fn a_usb_backup_is_named_after_the_user_its_folder_names() {
+        let usb = Path::new("/tmp/x/PPSA01234.zip");
+        assert_eq!(
+            backup_file_name(usb, "PPSA01234", Some(0x1e24_b13c)),
+            "PPSA01234_user1e24b13c_restored.zip"
+        );
+        assert_eq!(
+            backup_file_name(usb, "PPSA01234", None),
+            "PPSA01234_user00000000_restored.zip"
+        );
+        let own = Path::new("/tmp/x/PPSA01234_user100000aa_2026-10-24_101500.zip");
+        assert_eq!(
+            backup_file_name(own, "PPSA01234", Some(0x1e24_b13c)),
+            "PPSA01234_user100000aa_2026-10-24_101500.zip"
+        );
+    }
+
+    /// The app sends whose a USB backup is; an older app does not, and its request still reads.
+    #[test]
+    fn a_restore_file_request_may_say_whose_backup_it_is() {
+        let base = json!({
+            "addr": "192.0.2.1",
+            "title_id": "PPSA01234",
+            "zip": "/x/PPSA01234.zip",
+            "save_path": "/user/home/150c71a1/savedata_prospero/PPSA01234",
+            "user_id": 0x150c_71a1u32,
+        });
+        let old: RestoreFileBody = serde_json::from_value(base.clone()).unwrap();
+        assert_eq!(old.from_user, None);
+        let mut with = base;
+        with["from_user"] = json!(0x1e24_b13cu32);
+        let new: RestoreFileBody = serde_json::from_value(with).unwrap();
+        assert_eq!(new.from_user, Some(0x1e24_b13c));
+    }
+
     /// A backup says whose save it is; one of another user's is refused, unknown never.
     #[test]
     fn a_backup_names_the_user_whose_save_it_is() {
@@ -3081,6 +3737,37 @@ mod tests {
 
     /// The backup taken before a restore counts apart from the automatic ones, so restoring the
     /// oldest of a full set never deletes the backup being restored.
+    /// A save stamped in the future (the PS5's clock was ahead when it was written) can't be
+    /// told to be settled by its time, and its game is not running: it is backed up, not left
+    /// waiting until this computer's clock gets there.
+    #[test]
+    fn a_save_stamped_far_in_the_future_is_not_left_waiting() {
+        let now = 1_800_000_000;
+        let save = |mtime| SaveEntry {
+            title_id: "PPSA01234".into(),
+            user_id: 1,
+            path: "/a".into(),
+            size: 10,
+            mtime,
+            kind: "ps5".into(),
+        };
+        let due = |e: &SaveEntry| {
+            needing_backup(
+                "h",
+                std::slice::from_ref(e),
+                &Done::new(),
+                now,
+                &BTreeSet::new(),
+            )
+            .len()
+        };
+        assert_eq!(due(&save(now + 365 * 86_400)), 1);
+        // Written just now (or by a clock a little ahead): still settling.
+        assert_eq!(due(&save(now - 10)), 0);
+        assert_eq!(due(&save(now + 600)), 0);
+        assert_eq!(due(&save(now - SETTLE_SECS)), 1);
+    }
+
     #[test]
     fn the_backup_before_a_restore_does_not_prune_the_one_restored() {
         let dir = make_temp_dir("prunetest").unwrap();
@@ -3093,7 +3780,7 @@ mod tests {
         let st = format!("2026-02-01_000000_{tag}");
         let slot = title.join(format!("PPSA01234_user00000001_{st}.zip"));
         std::fs::write(&slot, b"z").unwrap();
-        prune_local(&d, "PPSA01234", 1, backup_tag(&st), 1, &slot);
+        prune_local(&d, "PPSA01234", 1, backup_tag(&st), 1, None, &slot);
         assert!(title.join(oldest).exists());
         assert!(slot.exists());
         let _ = cleanup_temp_dir(&d);
@@ -3124,6 +3811,7 @@ mod tests {
             1,
             Some(tag),
             1,
+            None,
             &[made.as_path(), spelled.as_path()],
         );
         assert!(restoring.exists(), "the backup being restored was pruned");
@@ -3197,7 +3885,7 @@ mod tests {
         assert_eq!(found, newest);
         assert!(find_backup(std::slice::from_ref(&d), "PPSA01234", "../x.zip").is_none());
         // Keep 2 across both layouts: only the oldest backup of ours goes.
-        prune_local(&d, "PPSA01234", 1, None, 2, &newest);
+        prune_local(&d, "PPSA01234", 1, None, 2, None, &newest);
         assert!(!local_path(&d, "PPSA01234/PPSA01234_user00000001_2026-10-01_000000.zip").exists());
         assert!(local_path(&d, "PPSA01234/PPSA01234_user00000001_2026-10-02_000000.zip").exists());
         assert!(newest.exists() && by_hand.exists() && notes.exists() && shared.exists());
@@ -3282,6 +3970,140 @@ mod tests {
         assert_eq!(backup_console(&old), None);
         assert!(same_console(&old, Some("5C843CA8AE72")).is_ok());
         let _ = cleanup_temp_dir(&tmp.to_string_lossy());
+    }
+
+    /// Two PS5s with one backup folder (an emulator's save: the same game and profile on both),
+    /// Versions to keep: 2. Each console's keep counts its own backups only; the ones made before
+    /// 13.0.7 (in the game's folder itself) go only when their note says they are this PS5's, and
+    /// every one of them stays listed and found for a restore from either console.
+    #[test]
+    fn two_ps5s_in_one_backup_folder_prune_only_their_own() {
+        const GAME: &str = "0100000000010000";
+        const A: &str = "F8461C0A0B01";
+        const B: &str = "F8461C0A0B02";
+        let dir = make_temp_dir("perconsole").unwrap();
+        let d = dir.to_string_lossy().into_owned();
+        let src = dir.join("src");
+        std::fs::create_dir_all(src.join(GAME)).unwrap();
+        std::fs::write(src.join(GAME).join("save.bin"), b"x").unwrap();
+        let name = |day: u32| format!("{GAME}_user00000000_2026-11-{day:02}_000000.zip");
+        let made = |rel: &str, day: u32, console: Option<&str>| {
+            let folder = local_path(&d, rel);
+            std::fs::create_dir_all(&folder).unwrap();
+            let z = folder.join(name(day));
+            zip_folder_noted(&src, GAME, &z, &backup_note(console, Some(0))).unwrap();
+            z
+        };
+        // Before 13.0.7, all in the game's folder: two noting A, two noting B, and two from
+        // before backups noted their PS5 at all (nobody's for certain).
+        let old_a = [made(GAME, 1, Some(A)), made(GAME, 3, Some(A))];
+        let old_b = [made(GAME, 2, Some(B)), made(GAME, 4, Some(B))];
+        let unknown = [made(GAME, 5, None), made(GAME, 6, None)];
+        // Since: where a new backup of each console goes.
+        let owner = |c: &str| Owner {
+            title_id: GAME.into(),
+            console: Some(c.into()),
+            ..Owner::default()
+        };
+        let rel = |c: &str| {
+            layout::place(&local_list(&d), Layout::ByGame, Kind::Encrypted, &owner(c)).unwrap()
+        };
+        assert_eq!(rel(A), format!("{GAME}/PS5-{A}"));
+        let mut new_a = Vec::new();
+        let mut new_b = Vec::new();
+        for (i, day) in [10, 12, 14].into_iter().enumerate() {
+            new_a.push(made(&rel(A), day, Some(A)));
+            prune_local(&d, GAME, 0, None, 2, Some(A), &new_a[i]);
+            new_b.push(made(&rel(B), day + 1, Some(B)));
+            prune_local(&d, GAME, 0, None, 2, Some(B), &new_b[i]);
+        }
+        // Each has its two newest; its older ones went, the ones made before 13.0.7 that note
+        // it among them.
+        for gone in old_a.iter().chain(&old_b).chain([&new_a[0], &new_b[0]]) {
+            assert!(!gone.exists(), "{} was to go", gone.display());
+        }
+        for kept in new_a[1..].iter().chain(&new_b[1..]) {
+            assert!(kept.exists(), "{} was to stay", kept.display());
+        }
+        // The ones that don't say which PS5 made them are nobody's to delete.
+        for left in &unknown {
+            assert!(
+                left.exists(),
+                "{} can't be told: left alone",
+                left.display()
+            );
+        }
+        // Keeping one: still only its own.
+        prune_local(&d, GAME, 0, None, 1, Some(A), &new_a[2]);
+        assert!(!new_a[1].exists() && new_a[2].exists());
+        assert!(new_b[1].exists() && new_b[2].exists() && unknown[0].exists());
+
+        // The backups to restore from: all of them, newest first, each with its PS5 when its
+        // folder says (a console can take another's emulator save, as it always could).
+        let listed: Vec<(String, Option<String>)> = list_backups(&d, GAME)
+            .into_iter()
+            .map(|b| (b.file, b.made_on))
+            .collect();
+        assert_eq!(
+            listed,
+            [
+                (name(15), Some(B.to_string())),
+                (name(14), Some(A.to_string())),
+                (name(13), Some(B.to_string())),
+                (name(6), None),
+                (name(5), None),
+            ]
+        );
+        let dirs = std::slice::from_ref(&d);
+        assert_eq!(find_backup(dirs, GAME, &name(13)).unwrap(), new_b[1]);
+        assert_eq!(find_backup(dirs, GAME, &name(5)).unwrap(), unknown[0]);
+        assert_eq!(
+            latest_backups_in(dirs),
+            [(GAME.to_string(), 0, "2026-11-15_000000".to_string())]
+        );
+
+        // A PS5 that does not say which it is (Remote Play off) keeps its versions where they
+        // always were, in the game's folder, among the ones noting no PS5: never a console's own.
+        let mine = made(GAME, 20, None);
+        prune_local(&d, GAME, 0, None, 2, None, &mine);
+        assert!(!unknown[0].exists() && unknown[1].exists() && mine.exists());
+        assert!(new_a[2].exists() && new_b[1].exists() && new_b[2].exists());
+        let _ = cleanup_temp_dir(&d);
+    }
+
+    /// A Back up now lists what it still waits for, step by step, and nothing once it is over,
+    /// even when it fails (#1039: the button span on while the copy to the PS5 drive went).
+    #[test]
+    fn back_up_now_lists_its_step_until_it_ends() {
+        let mine = |b: &[Value]| -> Vec<(String, Option<String>)> {
+            b.iter()
+                .filter(|v| v["title_id"] == "PPSA91039" && v["user_id"] == 7)
+                .map(|v| {
+                    (
+                        v["step"].as_str().unwrap().to_string(),
+                        v["drive"].as_str().map(str::to_string),
+                    )
+                })
+                .collect()
+        };
+        {
+            let run = NowRun::begin("ppsa91039", 7);
+            assert_eq!(mine(&now_busy()), [("saving".to_string(), None)]);
+            run.step(
+                crate::save_backup_console::CopyStep::Copying.as_str(),
+                Some("/mnt/usb0"),
+            );
+            assert_eq!(
+                mine(&now_busy()),
+                [("copying".to_string(), Some("/mnt/usb0".to_string()))]
+            );
+            run.step(
+                crate::save_backup_console::CopyStep::Checking.as_str(),
+                Some("/mnt/usb0"),
+            );
+            assert_eq!(mine(&now_busy())[0].0, "checking");
+        }
+        assert!(mine(&now_busy()).is_empty());
     }
 
     /// Save Data's "Backed up …" line: the newest of each game and user, tags left off.
@@ -3479,7 +4301,7 @@ mod tests {
             save("/d", 0),
         ];
         let mut done = Done::new();
-        done.insert(done_key("h", "/a"), 1000); // already backed up at this mtime
+        done.insert(done_key("h", "/a"), Seen::of(&saves[0])); // backed up as it is now
         let due: Vec<&str> = needing_backup("h", &saves, &done, 2000, &BTreeSet::new())
             .iter()
             .map(|e| e.path.as_str())
@@ -3491,6 +4313,50 @@ mod tests {
             needing_backup("other", &saves, &done, 2000, &BTreeSet::new()).len(),
             2
         );
+    }
+
+    /// "Changed" is "not what was backed up", whichever way the time moved, and a record made
+    /// before 13.0.7 (the time alone) still reads.
+    #[test]
+    fn a_save_is_changed_when_it_differs_from_its_record_either_way() {
+        let now = 1_800_000_000;
+        let s = save("/a", 1_700_000_000);
+        let due = |e: &SaveEntry, done: &Done| {
+            needing_backup("h", std::slice::from_ref(e), done, now, &BTreeSet::new()).len()
+        };
+        let mut done = Done::new();
+        done.insert(done_key("h", "/a"), Seen::of(&s));
+        assert_eq!(due(&s, &done), 0);
+        // Later, earlier (the PS5's clock was set back), or the same time and another size.
+        assert_eq!(due(&save("/a", 1_700_000_500), &done), 1);
+        assert_eq!(due(&save("/a", 1_600_000_000), &done), 1);
+        let mut grown = s.clone();
+        grown.size += 1;
+        assert_eq!(due(&grown, &done), 1);
+
+        // The state file of an earlier version: `{"<console>|<save>": <time>}`.
+        let old: Done = serde_json::from_str(r#"{"h|/a":1700000000,"h|/b":1900000000}"#).unwrap();
+        assert_eq!(old[&done_key("h", "/a")], Seen::Time(1_700_000_000));
+        // Same time as on record: not backed up again just for the update.
+        assert_eq!(due(&s, &old), 0);
+        assert_eq!(
+            due(&grown, &old),
+            0,
+            "an old record has no size to differ from"
+        );
+        // /b was recorded while the PS5's clock was ahead; played since, with the clock right.
+        assert_eq!(due(&save("/b", 1_750_000_000), &old), 1);
+        // Backed up once, the whole record is kept, and it is quiet from then on.
+        let b = save("/b", 1_750_000_000);
+        let mut new = old.clone();
+        new.insert(done_key("h", "/b"), Seen::of(&b));
+        assert_eq!(due(&b, &new), 0);
+        let text = serde_json::to_string(&new).unwrap();
+        assert_eq!(
+            text,
+            r#"{"h|/a":1700000000,"h|/b":{"mtime":1750000000,"size":1}}"#
+        );
+        assert_eq!(serde_json::from_str::<Done>(&text).unwrap(), new);
     }
 
     /// A running game's save waits (it may be mid-write); due again once the game closed.

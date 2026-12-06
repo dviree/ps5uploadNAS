@@ -1,44 +1,34 @@
-// state/lang for the /join page (vite.join.config.ts swaps it in): the page is one file the
-// host's engine serves, so instead of every locale (megabytes) it carries only the strings its
-// own components use, in every language, picked at build time from src/i18n/locales. The
-// friend's browser language chooses (or the app's saved choice, on a device that has it).
+// state/lang for the guest pages (vite.join.config.ts and the others swap it in): a page is one
+// file the host's engine serves, so instead of every locale (megabytes) it carries only the
+// strings its own components use, picked at build time from src/i18n/locales. The friend's
+// browser language chooses (or the app's saved choice, on a device that has it).
+// The /join page carries English only and fetches its language's file (langPreload.ts) before it
+// draws (`langReady`); the others carry every language.
 
-import strings from "virtual:join-strings";
+import packed from "virtual:join-strings";
+import { pageLangFor, pageLangTexts } from "./langPreload";
+import { unpack } from "./unpackStrings";
 
 type Vars = Record<string, string | number>;
 
 const RTL = new Set(["ar", "fa"]);
 
-function pickLang(): string {
-  const have = Object.keys(strings);
-  try {
-    const saved = localStorage.getItem("ps5upload.lang");
-    if (saved && have.includes(saved)) return saved;
-  } catch {
-    // No storage: the browser's language.
-  }
-  const wanted = typeof navigator === "undefined" ? [] : [...(navigator.languages ?? []), navigator.language];
-  for (const w of wanted) {
-    if (!w) continue;
-    if (have.includes(w)) return w;
-    const prefix = w.split("-")[0];
-    const exactPrefix = have.find((c) => c === prefix);
-    if (exactPrefix) return exactPrefix;
-    // zh-HK → zh-TW, zh → zh-CN, pt-PT → pt-BR.
-    if (prefix === "zh") return /TW|HK|MO|Hant/i.test(w) ? "zh-TW" : "zh-CN";
-    const near = have.find((c) => c.split("-")[0] === prefix);
-    if (near) return near;
-  }
-  return "en";
-}
-
-const lang = pickLang();
+const lang = pageLangFor(packed.c ?? Object.keys(packed.l));
 if (typeof document !== "undefined") {
   document.documentElement.lang = lang;
   document.documentElement.dir = RTL.has(lang) ? "rtl" : "ltr";
 }
-const dict = strings[lang] ?? {};
-const en = strings.en ?? {};
+const en = unpack(packed, "en");
+let dict = lang in packed.l ? unpack(packed, lang) : en;
+
+/** The page's language is in: draw after this. At once when the page carries it; else when its
+ *  file came (or could not be had: English then). */
+export const langReady: Promise<void> =
+  lang in packed.l
+    ? Promise.resolve()
+    : pageLangTexts(lang).then((texts) => {
+        if (texts) dict = texts;
+      });
 
 const fill = (s: string, vars?: Vars) => (vars ? s.replace(/\{(\w+)\}/g, (m, k) => (k in vars ? String(vars[k]) : m)) : s);
 

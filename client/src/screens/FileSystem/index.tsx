@@ -7,9 +7,18 @@ import { rememberDestination } from "../../lib/moveTo";
 import { LinkToFolder } from "./LinkToFolder";
 import { MoveToDialog, type MoveItem } from "./MoveToDialog";
 import { ExtractDialog, extractDest, type ExtractAfter, type ExtractChoice } from "./ExtractDialog";
-import { extractCause, isExtractableArchive, needsPassword } from "../../lib/archiveName";
+import { extractCause, isExtractableArchive, needsPassword, partlyFreed } from "../../lib/archiveName";
 import { extractedNext } from "../../lib/extractNext";
 import { SendToConsoleDialog } from "./SendToConsoleDialog";
+import { BulkInstallDialog } from "./BulkInstallDialog";
+import {
+  hasInstallable,
+  installAllInOrder,
+  planBulkInstall,
+  summarizeOutcomes,
+  type BulkPkg,
+  type BulkPlan,
+} from "../../lib/bulkPkgInstall";
 import { RenameFromTitleDialog } from "./RenameFromTitleDialog";
 import { hiddenName, nameOverLimit, shownName } from "../../lib/nameFormats";
 import {
@@ -80,7 +89,13 @@ import {
   ListChecks,
   Server,
   Columns2,
+  Ruler,
+  Square,
+  PackagePlus,
 } from "lucide-react";
+import { useFolderSizes, useFolderSizesStore } from "../../state/folderSizes";
+import { queueActive } from "../../api/folderSizes";
+import { FolderSizeCell, folderSizeState, knownFolderBytes, knownFolderSize } from "./FolderSizeCell";
 import { TwoPanesFrame, type PsSide } from "./TwoPanes";
 import { readTwoPanes, TWO_PANES_QUERY, writeTwoPanes, type CopyOutcome } from "./panePlan";
 import { useMediaQuery } from "../../lib/phoneLayout";
@@ -101,6 +116,8 @@ import {
 } from "./fsBrowse";
 import {
   archiveFullyExtracted,
+  fsDragNames,
+  fsDragPayload,
   listingIsCurrent,
   planPaste,
   type FsPlace,
@@ -211,8 +228,11 @@ import { formatBytes } from "../../lib/format";
 import { useWindowedRows } from "../../lib/useWindowedRows";
 import { formatEtaSeconds } from "../../lib/uploadEta";
 import { useRateEta } from "../../lib/useRateEta";
+import { RateFigures } from "../../components/RateFigures";
 import { resumedShown } from "../../lib/resumedProgress";
 import { humanizePs5Error, humanizeCaught } from "../../lib/humanizeError";
+import { leaseRefusalText } from "../../lib/consoleLeases";
+import { consoleChangeRefusal } from "../../state/consoleSync";
 
 /**
  * PS5 file explorer with multi-select + cut/copy/paste.
@@ -432,7 +452,7 @@ const DRIVES_FRESH_MS = 30_000;
 /** The same for a dialog that says whether something fits on a drive. */
 const DIALOG_FRESH_MS = 5_000;
 
-/** The in-app drag of rows to move them (the row names, as JSON). */
+/** The in-app drag of rows to move them (their folder and names: fsGuards.fsDragPayload). */
 const FS_DRAG_MIME = "application/x-ps5upload-fs-move";
 
 function crumbs(p: string): { label: string; path: string }[] {
@@ -1135,6 +1155,51 @@ export default function FileSystemScreen() {
     }
   };
 
+  // Install selected (#1121): the packages among the ticks, asked about in one dialog, then each
+  // queued as its own install through the same path as a row's Install.
+  const [bulkInstall, setBulkInstall] = useState<{ dir: string; plan: BulkPlan } | null>(null);
+  const canInstallSelected =
+    !!host?.trim() && hasInstallable(selectedEntries.map((e) => e.name), entries ?? []);
+  const startInstallSelected = () => {
+    setBulkInstall({ dir: path, plan: planBulkInstall(selectedEntries.map((e) => e.name), entries ?? []) });
+  };
+  const runInstallSelected = async (dir: string, ordered: BulkPkg[]) => {
+    setBulkInstall(null);
+    if (!host || ordered.length === 0) return;
+    setSelected(new Set());
+    setSelectMode(false);
+    const n = ordered.length;
+    pushNotification(
+      "info",
+      tr("fs_install_sel_queued", { n }, `Queued to install: ${n}`),
+      { link: queueLinkFor(host, host) },
+    );
+    const outcomes = await installAllInOrder(ordered, (p) =>
+      installFromConsolePath(joinPath(dir, p.name), host, { sizeBytes: p.size }),
+    );
+    const sum = summarizeOutcomes(outcomes);
+    const result = tr(
+      "fs_install_sel_result",
+      { ok: sum.installed, n },
+      `Installed: ${sum.installed} of ${n}`,
+    );
+    if (sum.failed.length === 0 && sum.unverified.length === 0) {
+      pushNotification("success", result, { jobOutcome: true });
+      return;
+    }
+    const lines = [
+      ...sum.failed.map(
+        (f) => `${f.name}: ${f.message || tr("fs_install_failed", { name: f.name }, "Install failed")}`,
+      ),
+      ...sum.unverified.map((u) => tr("pkg.check_the_ps5", { label: u.name }, "{label}: check the PS5")),
+    ];
+    pushNotification(
+      sum.failed.length > 0 ? "error" : "warning",
+      result,
+      { body: lines.join("; "), jobOutcome: true },
+    );
+  };
+
   const runLoadPayload = async (entry: DirEntry) => {
     if (!host) return;
     const fullPath = joinPath(path, entry.name);
@@ -1189,7 +1254,17 @@ export default function FileSystemScreen() {
     )}`;
   };
 
+  /** Another device (or the PS5 itself) is using one of `paths`: say who, and do nothing. An
+   *  engine or helper without leases answers nothing here, and the action goes on as before. */
+  const refusedByLease = async (paths: string[]): Promise<boolean> => {
+    if (!host) return false;
+    const why = await consoleChangeRefusal(host, paths, (k, v) => tr(k, v));
+    if (why) setError(why);
+    return !!why;
+  };
+
   const runDelete = async (name: string) => {
+    if (await refusedByLease([joinPath(path, name)])) return;
     const kraken = await krakenWarning([name]);
     const ok = await confirmDialog({
       title: tr("fs_delete_confirm_title", { name }, `Delete "${name}"?`),
@@ -1236,6 +1311,7 @@ export default function FileSystemScreen() {
     } catch (e) {
       okOutcome = false;
       errMsg = e instanceof Error ? e.message : String(e);
+      errMsg = leaseRefusalText(errMsg, (k, v) => tr(k, v)) ?? errMsg;
       setError(errMsg);
       pushNotification(
         "error",
@@ -1301,6 +1377,7 @@ export default function FileSystemScreen() {
       );
       return;
     }
+    if (await refusedByLease([joinPath(path, oldName)])) return;
     setBusyEntry({ name: oldName, op: "rename" });
     setError(null);
     try {
@@ -1448,6 +1525,7 @@ export default function FileSystemScreen() {
         return;
       }
     }
+    if (await refusedByLease(renames.map((r) => joinPath(path, r.from)))) return;
     const preview = renames
       .slice(0, 10)
       .map((r) => `  ${r.from} → ${r.to}`)
@@ -1605,6 +1683,7 @@ export default function FileSystemScreen() {
   /** Toolbar: pick one or more local files and copy them into this folder. */
   const addFilesHere = async () => {
     const picked = await pickPaths({
+      purpose: "files-upload",
       title: tr(
         "fs_add_files_dialog_title",
         undefined,
@@ -1617,6 +1696,7 @@ export default function FileSystemScreen() {
 
   const addFolderHere = async () => {
     const picked = await pickPath({
+      purpose: "files-upload",
       mode: "folder",
       title: tr(
         "fs_add_folder_dialog_title",
@@ -1767,6 +1847,7 @@ export default function FileSystemScreen() {
   /** Row action: overwrite one existing file with a local one. */
   const replaceEntry = async (entry: DirEntry) => {
     const picked = await pickPath({
+      purpose: "files-upload",
       mode: "file",
       title: tr(
         "fs_replace_dialog_title",
@@ -1800,6 +1881,7 @@ export default function FileSystemScreen() {
     if (fsBulk.op !== null) return;
     const names = [...selected];
     if (names.length === 0) return;
+    if (await refusedByLease(names.map((n) => joinPath(path, n)))) return;
     const kraken = await krakenWarning(names);
     const ok = await confirmDialog({
       title: tr(
@@ -1956,12 +2038,52 @@ export default function FileSystemScreen() {
   // Cut / Copy: stage selection into the shared clipboard. Clears local
   // selection so the UI reflects that the items are "in flight" via
   // the toolbar instead of by highlighting.
-  // ── FileZilla-style browsing: sort columns, keyboard, row menu, typed path ──
+  // ── File-manager browsing: sort columns, keyboard, row menu, typed path ──
   const [sort, setSort] = useState<SortState>({ key: "name", desc: false });
+  // Folder sizes already known (#974): measured on request, by What takes space?, or by a transfer.
+  // Fetched once per listing; nothing is measured unless asked.
+  const sizesAddr = host?.trim() ? consoleAddr(host) : null;
+  const { sizes: folderSizes, queue: measureQueue } = useFolderSizes(sizesAddr, path, entries);
+  // (Kept per console and folder, so these are always the open folder's.)
+  const sizeChildren = folderSizes?.children;
   const sortedEntries = useMemo(
-    () => (entries ? sortEntries(entries, sort) : []),
-    [entries, sort],
+    () =>
+      entries
+        ? sortEntries(entries, sort, (name) => knownFolderBytes(sizeChildren, name))
+        : [],
+    [entries, sort, sizeChildren],
   );
+  const measuringHere = queueActive(measureQueue);
+  /** Measure these folders of the open one, in the background. */
+  const measureFolders = (names: string[]) => {
+    if (!sizesAddr || names.length === 0) return;
+    useFolderSizesStore
+      .getState()
+      .measure(sizesAddr, names.map((n) => joinPath(path, n)))
+      .catch((e) =>
+        pushNotification("error", tr("fs_measure_failed", undefined, "Could not measure the folder size"), {
+          body: humanizeCaught(e),
+        }),
+      );
+  };
+  const measureAllHere = () => {
+    if (!sizesAddr) return;
+    useFolderSizesStore
+      .getState()
+      .measureAllIn(sizesAddr, path)
+      .catch((e) =>
+        pushNotification("error", tr("fs_measure_failed", undefined, "Could not measure the folder size"), {
+          body: humanizeCaught(e),
+        }),
+      );
+  };
+  const stopMeasuring = () => {
+    if (!sizesAddr) return;
+    useFolderSizesStore
+      .getState()
+      .cancel(sizesAddr)
+      .catch(() => {});
+  };
   // A folder can hold 100,000 entries: only those near the screen are rendered.
   const rowsListRef = useRef<HTMLUListElement | null>(null);
   // The phone layout (#936).
@@ -2068,7 +2190,7 @@ export default function FileSystemScreen() {
       ev.preventDefault();
       return;
     }
-    ev.dataTransfer.setData(FS_DRAG_MIME, JSON.stringify(names));
+    ev.dataTransfer.setData(FS_DRAG_MIME, fsDragPayload({ host: hostOf(host), path }, names));
     ev.dataTransfer.effectAllowed = "move";
   };
   const dropProps = (dest: string) => ({
@@ -2084,12 +2206,9 @@ export default function FileSystemScreen() {
       setDropTarget(null);
       if (!raw) return;
       ev.preventDefault();
-      let names: string[];
-      try {
-        names = JSON.parse(raw) as string[];
-      } catch {
-        return;
-      }
+      // Only this pane's own drag: one from another tab or pane names another folder's rows.
+      const names = fsDragNames(raw, { host: hostOf(host), path });
+      if (!names) return;
       const byName = new Map((entries ?? []).map((x) => [x.name, x]));
       const items = names
         .map((n) => byName.get(n))
@@ -2108,7 +2227,7 @@ export default function FileSystemScreen() {
     },
   });
   // Set permissions to 777 (folders recursively): what games and payload folders need to be
-  // readable and runnable, and what users reached for FileZilla to do (#411).
+  // readable and runnable, and what users reached for an FTP client to do (#411).
   const [chmodBusy, setChmodBusy] = useState(false);
 
   // Decompressing a .ffpfsc on the console (#453): one at a time, followed by its op id.
@@ -2263,6 +2382,7 @@ export default function FileSystemScreen() {
         merge: choice.merge,
         replace: choice.replace,
         top: choice.top,
+        ...(after.freeArchive ? { free: true } : {}),
       });
       task.done();
       // Another folder than the archive's: offer it again next time, under Recent.
@@ -2294,6 +2414,10 @@ export default function FileSystemScreen() {
         extra.push(tr("fs_extract_kept_archive", undefined, "The archive was kept, since not every entry came out."));
       }
       if (deleted) extra.push(tr("fs_extract_deleted", undefined, "The archive was deleted."));
+      if (after.freeArchive && out.partsFreed > 0)
+        extra.push(
+          tr("fs_extract_freed", { size: formatBytes(out.bytesFreed) }, `The archive was deleted as it unpacked (${formatBytes(out.bytesFreed)} freed).`),
+        );
       // What came out decides the next step: packages to install, or a game folder to register.
       // Not for Extract here: the folder held other things before.
       const next = choice.here ? { packages: 0, game: false } : await extractedNext(addr, into);
@@ -2317,7 +2441,10 @@ export default function FileSystemScreen() {
       void refresh();
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
-      if (msg.includes("cancelled")) {
+      // Part of the archive is gone (it was deleted as it unpacked): never a quiet stop, and the
+      // folder with everything unpacked so far is one click away.
+      const gone = partlyFreed(msg);
+      if (msg.includes("cancelled") && !gone) {
         task.done();
         void refresh();
       } else if (needsPassword(msg)) {
@@ -2335,7 +2462,10 @@ export default function FileSystemScreen() {
         pushNotification(
           "error",
           withConsolePrefix(host, tr("fs_extract_failed", { name: entry.name }, `Couldn't extract ${entry.name}`)),
-          { body: humanizePs5Error(msg) || msg },
+          {
+            body: humanizePs5Error(msg) || msg,
+            ...(gone ? { link: `/files?path=${encodeURIComponent(gone.folder)}` } : {}),
+          },
         );
         void refresh();
       }
@@ -2483,6 +2613,8 @@ export default function FileSystemScreen() {
       setError(refused.join(" · "));
       return;
     }
+    // A move changes its sources: none may be in use elsewhere.
+    if (op === "cut" && (await refusedByLease(items.map((i) => i.path)))) return;
 
     // Name conflicts: the payload refuses to touch an existing destination
     // unless we explicitly ask it to merge, so find the collisions up front
@@ -2956,6 +3088,7 @@ export default function FileSystemScreen() {
             ),
           })
         : await pickPath({
+            purpose: "files-download",
             mode: "folder",
             title: !isTauriEnv()
               ? tr(
@@ -3321,6 +3454,7 @@ export default function FileSystemScreen() {
     remove: (e) => void runDelete(e.name),
     snapshot: (e) => snapshotPaths([joinPath(path, e.name)]),
     space: (e) => openSpace(joinPath(path, e.name)),
+    measure: sizesAddr ? (e) => measureFolders([e.name]) : undefined,
   };
   const actionsMenuEntry =
     actionsMenu && actionsMenu.path === path
@@ -3349,6 +3483,21 @@ export default function FileSystemScreen() {
       run: () => snapshotPaths([path]),
       disabled: !host?.trim() || path === "/",
     },
+    {
+      icon: Ruler,
+      label: tr("fs_measure_all_here", undefined, "Measure everything here"),
+      run: measureAllHere,
+      disabled: !sizesAddr || !(entries ?? []).some((x) => x.kind === "dir"),
+    },
+    ...(measuringHere
+      ? [
+          {
+            icon: Square,
+            label: tr("fs_measure_stop", undefined, "Stop measuring"),
+            run: stopMeasuring,
+          },
+        ]
+      : []),
   ];
 
   /** The page's ⋯ menu: the folder's views, a link download, the drive's tools and search. */
@@ -3405,6 +3554,15 @@ export default function FileSystemScreen() {
    *  button offers (BrowseButton), in the same order. The app reads this device; the web UI the
    *  server or the device the browser runs on. Files can come from a saved server too. */
   const app = isTauriEnv();
+  /** Pick a file on a saved server and copy it into the open folder on the PS5. */
+  const copyFromServer = (connectionId: string) =>
+    void pickPath({
+      mode: "file",
+      title: tr("fs_add_files_dialog_title", undefined, "Pick files to copy onto the PS5"),
+      source: { connectionId },
+    }).then((p) => {
+      if (typeof p === "string") void addPicked([p], "file");
+    });
   const addSources: Record<"file" | "folder", RowMenuItem[]> = {
     file: [
       ...(app
@@ -3418,14 +3576,7 @@ export default function FileSystemScreen() {
       ...savedServers.map((c) => ({
         icon: Network,
         label: c.name,
-        run: () =>
-          void pickPath({
-            mode: "file",
-            title: tr("fs_add_files_dialog_title", undefined, "Pick files to copy onto the PS5"),
-            source: { connectionId: c.id },
-          }).then((p) => {
-            if (typeof p === "string") void addPicked([p], "file");
-          }),
+        run: () => copyFromServer(c.id),
       })),
     ],
     folder: [
@@ -3510,6 +3661,15 @@ export default function FileSystemScreen() {
           run: () => void ejectUsb(v.path),
           disabled: ejectingPath !== null,
         })),
+      // Saved servers (Shared Folders): pick a file there and it is copied into the folder open
+      // here, the same as Add files › the server (#1068).
+      ...savedServers.map((c, i) => ({
+        icon: Network,
+        label: tr("fs_copy_here_from_server", { name: c.name }, `Copy here from ${c.name}…`),
+        run: () => copyFromServer(c.id),
+        disabled: addBusy,
+        separator: i === 0,
+      })),
     ],
     "add-file": addSources.file,
     "add-folder": addSources.folder,
@@ -3539,8 +3699,26 @@ export default function FileSystemScreen() {
         run: () => void runChmod777(),
         disabled: bulkOp.op !== null || chmodBusy,
       },
+      ...(sizesAddr && selectedEntries.some((x) => x.kind === "dir")
+        ? [
+            {
+              icon: Ruler,
+              label: tr("fs_measure_size", undefined, "Measure size"),
+              run: () => measureFolders(selectedEntries.filter((x) => x.kind === "dir").map((x) => x.name)),
+            },
+          ]
+        : []),
     ],
     several: [
+      ...(canInstallSelected
+        ? [
+            {
+              icon: PackagePlus,
+              label: tr("fs_install_selected", undefined, "Install selected"),
+              run: startInstallSelected,
+            },
+          ]
+        : []),
       {
         icon: Archive,
         label: tr("fs_snapshot_action", undefined, "Snapshot…"),
@@ -3590,6 +3768,15 @@ export default function FileSystemScreen() {
             {tr("fs_drop_here", { path }, `Drop to copy into ${path}`)}
           </div>
         </div>
+      )}
+      {bulkInstall && host && (
+        <BulkInstallDialog
+          host={host}
+          dir={bulkInstall.dir}
+          plan={bulkInstall.plan}
+          onCancel={() => setBulkInstall(null)}
+          onConfirm={(ordered) => void runInstallSelected(bulkInstall.dir, ordered)}
+        />
       )}
       {sendItems && (
         <SendToConsoleDialog
@@ -3736,6 +3923,18 @@ export default function FileSystemScreen() {
                     label: tr("fs_space_action", undefined, "What takes space?"),
                     run: () => openSpace(joinPath(path, menuEntry.name)),
                     disabled: !host?.trim(),
+                  },
+                  {
+                    icon: Ruler,
+                    label: tr("fs_measure_size", undefined, "Measure size"),
+                    // Right-clicking one of several ticked rows measures every ticked folder.
+                    run: () =>
+                      measureFolders(
+                        selected.has(menuEntry.name)
+                          ? selectedEntries.filter((x) => x.kind === "dir").map((x) => x.name)
+                          : [menuEntry.name],
+                      ),
+                    disabled: !sizesAddr,
                   },
                 ]
               : []),
@@ -3922,6 +4121,7 @@ export default function FileSystemScreen() {
               />
             </form>
             <BrowseButton
+              purpose="files-upload"
               mode="file"
               remote
               icon={<Upload size={12} />}
@@ -3955,6 +4155,7 @@ export default function FileSystemScreen() {
               </Button>
             ) : (
               <BrowseButton
+                purpose="files-upload"
                 mode="folder"
                 icon={<FolderUp size={12} />}
                 label={tr("fs_add_folder", undefined, "Add folder")}
@@ -4289,7 +4490,7 @@ export default function FileSystemScreen() {
                 searchLabel={tr("search", undefined, "Search")}
                 onSearch={runToolbarSearch}
                 driveIcon={
-                  volumes?.length || meshDrives.length
+                  volumes?.length || meshDrives.length || savedServers.length
                     ? currentVolumePath?.startsWith("/mnt/usb") || currentVolumePath?.startsWith("/mnt/ext")
                       ? Usb
                       : HardDrive
@@ -4471,6 +4672,17 @@ export default function FileSystemScreen() {
               // A phone has the count in the header and the actions at the bottom (#936).
               className="phone:hidden"
             >
+              {canInstallSelected && (
+                <button
+                  type="button"
+                  onClick={startInstallSelected}
+                  data-testid="fs-install-selected"
+                  className={`${SELECTION_ACTION} border-[color-mix(in_srgb,var(--color-accent)_40%,transparent)] font-medium`}
+                >
+                  <PackagePlus size={12} />
+                  {tr("fs_install_selected", undefined, "Install selected")}
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => startMove()}
@@ -4712,6 +4924,9 @@ export default function FileSystemScreen() {
                 {tr("fs_unpack_running", { name: unpackOp.name }, `Decompressing ${unpackOp.name}`)}
                 {unpackOp.total > 0 &&
                   ` · ${formatBytes(unpackOp.done)} / ${formatBytes(unpackOp.total)} (${Math.floor((unpackOp.done / unpackOp.total) * 100)}%)`}
+                {unpackOp.total > 0 && !unpackOp.stopping && (
+                  <RateFigures id={`unpack:${unpackOp.name}`} done={unpackOp.done} total={unpackOp.total} prefix=" · " />
+                )}
               </span>
               <Button variant="secondary" size="sm" disabled={unpackOp.stopping} onClick={() => void stopUnpack()}>
                 {tr("fs_unpack_stop", undefined, "Stop")}
@@ -4726,6 +4941,9 @@ export default function FileSystemScreen() {
                 {tr("fs_extract_running", { name: extractOp.name }, `Extracting ${extractOp.name}`)}
                 {extractOp.total > 0 &&
                   ` · ${formatBytes(extractOp.done)} / ${formatBytes(extractOp.total)} (${Math.min(100, Math.floor((extractOp.done / extractOp.total) * 100))}%)`}
+                {extractOp.total > 0 && !extractOp.stopping && (
+                  <RateFigures id={`extract:${extractOp.name}`} done={extractOp.done} total={extractOp.total} prefix=" · " />
+                )}
               </span>
               <Button variant="secondary" size="sm" disabled={extractOp.stopping} onClick={() => void stopExtract()}>
                 {tr("fs_extract_stop", undefined, "Stop")}
@@ -5031,6 +5249,8 @@ export default function FileSystemScreen() {
                     draggable={!phone && (canDragOut || dragMoveWorks)}
                     {...(isDir ? dropProps(joinPath(path, e.name)) : {})}
                     onDragStart={dragStart(e, isSelected)}
+                    // A drag let go outside any folder gets no drop or leave: clear the highlight.
+                    onDragEnd={() => setDropTarget(null)}
                     onDoubleClick={(ev) => {
                       if ((ev.target as HTMLElement).closest("input,button"))
                         return;
@@ -5060,7 +5280,7 @@ export default function FileSystemScreen() {
                       toggleSelected(e.name);
                     }}
                     className={
-                      "list-row-contain-sm flex items-center gap-2 rounded-[var(--radius-card)] border px-2.5 py-1 text-sm transition-colors focus-visible:outline-2 focus-visible:outline-[var(--color-accent)] sm:gap-3 sm:px-3.5 sm:py-2.5 phone:select-none phone:[-webkit-touch-callout:none] " +
+                      "flex items-center gap-2 rounded-[var(--radius-card)] border px-2.5 py-1 text-sm transition-colors focus-visible:outline-2 focus-visible:outline-[var(--color-accent)] sm:gap-3 sm:px-3.5 sm:py-2.5 phone:select-none phone:[-webkit-touch-callout:none] " +
                       (isRevealed ? "fs-reveal " : "") +
                       (isDir && dropTarget === joinPath(path, e.name)
                         ? "ring-2 ring-[var(--color-accent)] "
@@ -5136,15 +5356,23 @@ export default function FileSystemScreen() {
                               </span>
                             );
                           })()}
-                          <span
-                            className={
-                              "shrink-0 text-xs text-[var(--color-muted)] tabular-nums " +
-                              // A folder's dash would be a line of its own on a phone.
-                              (isDir ? "phone:hidden" : "")
-                            }
-                          >
-                            {isDir ? "—" : formatBytes(e.size)}
-                          </span>
+                          {isDir ? (
+                            (() => {
+                              const st = folderSizeState(joinPath(path, e.name), knownFolderSize(sizeChildren, e.name), measureQueue);
+                              return (
+                                <FolderSizeCell
+                                  state={st}
+                                  tr={tr}
+                                  // A folder's dash would be a line of its own on a phone.
+                                  className={st.kind === "unknown" ? "phone:hidden" : ""}
+                                />
+                              );
+                            })()
+                          ) : (
+                            <span className="shrink-0 text-xs text-[var(--color-muted)] tabular-nums">
+                              {formatBytes(e.size)}
+                            </span>
+                          )}
                         </div>
                       </div>
                     )}
@@ -5756,7 +5984,6 @@ function DownloadOpBanner({
     startedAtMs > 0 ? Math.max(0, (now - startedAtMs) / 1000) : 0;
   const pct =
     totalBytes > 0 ? Math.min(100, (bytesReceived / totalBytes) * 100) : 0;
-  const speed = elapsedSec > 0 ? bytesReceived / elapsedSec : 0;
 
   return (
     <div className="mb-3 rounded-[var(--radius-card)] border border-[color-mix(in_srgb,var(--color-accent)_35%,transparent)] bg-[var(--color-accent-soft)] p-3 text-xs">
@@ -5796,11 +6023,13 @@ function DownloadOpBanner({
             {formatBytes(bytesReceived)}
           </span>
         )}
-        {speed > 0 && (
-          <span className="text-[var(--color-muted)]">
-            {formatBytes(speed)}/s
-          </span>
-        )}
+        {/* Speed over the last seconds and the time left (#981), not an average since the start. */}
+        <RateFigures
+          id={`download:${rootName}:${startedAtMs}`}
+          done={bytesReceived}
+          total={totalBytes}
+          className="text-[var(--color-muted)]"
+        />
       </div>
 
       {lostContact && (

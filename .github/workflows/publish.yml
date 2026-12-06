@@ -67,8 +67,9 @@ jobs:
   build-payload:
     name: build-payload
     runs-on: ubuntu-24.04
-    # 45: the converter's Docker toolchain is built here when engine-ci's cache of it is gone.
-    timeout-minutes: 45
+    # 45: the converter's Docker toolchain is built here when engine-ci's cache of it is gone; +20
+    # for PS5Upload Play's Docker build when its cache is gone too.
+    timeout-minutes: 65
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -76,7 +77,7 @@ jobs:
           submodules: true
           ref: ${{ github.event.inputs.tag || github.ref_name }}
 
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: 22
           # Always the newest 22.x (security releases; the runner image can lag).
@@ -212,6 +213,63 @@ jobs:
             payload/ps5upload.elf payload/ps5upload.elf.gz \
             payload/installer/ps5upload-installer.elf payload/installer/ps5upload-installer.elf.gz
 
+      # PS5Upload Play (apps/play), the native PS5 app: built in Docker by its own Makefile, checked
+      # against VERSION, and handed on with the ELFs as payload/play/PS5Upload-Play-FAKE99261-<v>.zip.
+      # The engine embeds it from there (engine build.rs) in every build that downloads this
+      # artifact, and create-release attaches it. Skipped while the app is not in the tree.
+      - name: Is PS5Upload Play in this tree?
+        id: play
+        run: scripts/play-app-ci.sh present | tee -a "$GITHUB_OUTPUT"
+
+      # engine-ci's cache of the app's toolchain when main has saved one (same key); not saved here.
+      - name: Restore PS5Upload Play's toolchain
+        id: play-cache
+        if: steps.play.outputs.present == 'true'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: |
+            ${{ runner.temp }}/play-toolchain.tar
+            apps/play/.deps
+          key: ${{ runner.os }}-${{ runner.arch }}-play-toolchain-${{ hashFiles('apps/play/docker/**', 'apps/play/tooling/**', 'apps/play/tools/**', 'apps/play/Makefile') }}
+
+      - name: Load PS5Upload Play's toolchain image
+        if: steps.play.outputs.present == 'true' && steps.play-cache.outputs.cache-hit == 'true'
+        run: if [ -s "$RUNNER_TEMP/play-toolchain.tar" ]; then docker load -i "$RUNNER_TEMP/play-toolchain.tar"; fi
+
+      - name: Build PS5Upload Play
+        if: steps.play.outputs.present == 'true'
+        timeout-minutes: 30
+        env:
+          DOCKER_BUILDKIT: 1
+        run: |
+          scripts/play-app-ci.sh build payload/play
+          ls -la payload/play
+
+      # The same app folder as a PS5 package (PS5Upload-Play-FAKE99261-<v>.pkg) for consoles that
+      # install fake packages: the engine's package builder (ps5upload-fpkg, bin app-pkg) packs it
+      # with its blocks stored, reads it back, and checks the title id, version and files.
+      - name: Setup Rust (PS5Upload Play package)
+        if: steps.play.outputs.present == 'true'
+        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: 1.100.1 # rust-toolchain.toml
+
+      - name: Build PS5Upload Play package
+        if: steps.play.outputs.present == 'true'
+        timeout-minutes: 20
+        run: |
+          scripts/play-app-ci.sh pkg payload/play
+          ls -la payload/play
+
+      # PS5Upload Play PS4 (title FAKE99262): the same app built for the PS4 with the OpenOrbis
+      # toolchain (scripts/play-app-ci.sh ps4, pinned and checked), packed by our own PS4 writer.
+      - name: Build PS5Upload Play PS4 package
+        if: steps.play.outputs.present == 'true'
+        timeout-minutes: 30
+        run: |
+          scripts/play-app-ci.sh ps4 payload/play
+          ls -la payload/play
+
       - name: Upload payload artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
@@ -221,6 +279,8 @@ jobs:
             payload/ps5upload.elf.gz
             payload/installer/ps5upload-installer.elf
             payload/installer/ps5upload-installer.elf.gz
+            payload/play/*.zip
+            payload/play/*.pkg
           if-no-files-found: error
 
   # No `needs: build-payload`: setup (checkout, Node, Rust, npm ci, apt) runs while the payload
@@ -240,6 +300,9 @@ jobs:
       # "true" once the Azure Artifact Signing secrets are set (scripts/release/azure-sign.ps1).
       # A step cannot read secrets in its `if`, so the switch is here.
       WINDOWS_SIGNING: ${{ secrets.AZURE_SIGNING_ACCOUNT != '' }}
+      # "true" once the project's own macOS signing certificate is a secret (#1022,
+      # scripts/release/macos-sign.sh). Without it the Mac app stays ad-hoc signed as before.
+      MACOS_SIGNING: ${{ secrets.MACOS_SIGNING_P12_BASE64 != '' }}
     strategy:
       fail-fast: false
       matrix:
@@ -281,7 +344,7 @@ jobs:
           ref: ${{ github.event.inputs.tag || github.ref_name }}
 
       - name: Setup Node
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: 22
           # Always the newest 22.x (security releases; the runner image can lag).
@@ -295,7 +358,7 @@ jobs:
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
         with:
-          toolchain: stable
+          toolchain: 1.100.1 # rust-toolchain.toml
           targets: ${{ matrix.rust_target }}
 
       # Compile cache, read-only. A cache a tag run saves is visible to that tag alone, so
@@ -326,7 +389,7 @@ jobs:
           restore-keys: ${{ runner.os }}-cargo-registry-
 
       - name: Install sccache
-        uses: taiki-e/install-action@b80e2bb2635f28eb98b9fce1e2f0887e1535c6b2 # v2
+        uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2
         with:
           tool: sccache@0.18.0
 
@@ -471,6 +534,8 @@ jobs:
           test -s payload/ps5upload.elf.gz
           test -s payload/installer/ps5upload-installer.elf.gz
           ls -la payload/ps5upload.elf.gz payload/installer/ps5upload-installer.elf.gz
+          # PS5Upload Play rides along once the app is in the tree (the engine embeds it).
+          if [ -f apps/play/Makefile ]; then ls -la payload/play/PS5Upload-Play-FAKE99261-*.zip; fi
 
       - name: Build engine sidecar binary
         shell: bash
@@ -502,6 +567,32 @@ jobs:
           helper="$target_root/ps5upload-unrar"
           [ "$RUNNER_OS" = "Windows" ] && helper="$helper.exe"
           "$helper" --version || [ "$RUST_TARGET" = x86_64-apple-darwin ]
+
+      # macOS signing with the project's own certificate (#1022) — only when the secret exists;
+      # otherwise releases are ad-hoc signed exactly as before. Signed with the same certificate
+      # every release, an update is the same app to macOS, so the folder access users allowed
+      # stays (an ad-hoc signature is pinned to one build's hash). No Apple account: the
+      # certificate is self-made, and nothing is notarized (scripts/release/macos-sign.sh).
+      # The engine and the RAR helper are signed here because the app embeds them.
+      - name: Set up macOS signing (when signing is set up)
+        if: runner.os == 'macOS' && env.MACOS_SIGNING == 'true'
+        shell: bash
+        env:
+          MACOS_SIGNING_P12_BASE64: ${{ secrets.MACOS_SIGNING_P12_BASE64 }}
+          MACOS_SIGNING_P12_PASSWORD: ${{ secrets.MACOS_SIGNING_P12_PASSWORD }}
+        run: scripts/release/macos-sign.sh setup
+
+      - name: Sign the engine (macOS, when signing is set up)
+        if: runner.os == 'macOS' && env.MACOS_SIGNING == 'true'
+        shell: bash
+        env:
+          RUST_TARGET: ${{ matrix.rust_target }}
+        run: |
+          root="engine/target/$RUST_TARGET/release"
+          scripts/release/macos-sign.sh binary "$root/ps5upload-engine" com.phantomptr.ps5upload.engine
+          scripts/release/macos-sign.sh binary "$root/ps5upload-unrar" com.phantomptr.ps5upload.unrar
+          # Still runs once signed (not on the x64 leg, cross-built: see above).
+          "$root/ps5upload-unrar" --version || [ "$RUST_TARGET" = x86_64-apple-darwin ]
 
       # Windows signing (Azure Artifact Signing) — only when the secrets exist; otherwise
       # releases ship unsigned exactly as before. The engine exe and the RAR helper exe are signed
@@ -572,7 +663,8 @@ jobs:
           AZURE_SIGNING_ENDPOINT: ${{ secrets.AZURE_SIGNING_ENDPOINT }}
           AZURE_SIGNING_ACCOUNT: ${{ secrets.AZURE_SIGNING_ACCOUNT }}
           AZURE_SIGNING_PROFILE: ${{ secrets.AZURE_SIGNING_PROFILE }}
-          APPLE_SIGNING_IDENTITY: "-"
+          # The project's certificate (set by "Set up macOS signing"), else ad-hoc.
+          APPLE_SIGNING_IDENTITY: ${{ env.MACOS_SIGNING_IDENTITY || '-' }}
           CSC_IDENTITY_AUTO_DISCOVERY: "false"
           RUST_TARGET: ${{ matrix.rust_target }}
           PLATFORM: ${{ matrix.platform }}
@@ -615,6 +707,31 @@ jobs:
             sleep $((try * 30))
           done
           exit 1
+
+      # A release signed with the certificate must carry its designated requirement (identifier
+      # and certificate), never a fallback to ad-hoc: that would reset every user's grants again.
+      - name: Check the macOS signature (when signing is set up)
+        if: runner.os == 'macOS' && env.MACOS_SIGNING == 'true'
+        shell: bash
+        env:
+          RUST_TARGET: ${{ matrix.rust_target }}
+        run: |
+          # The app as it ships: the one inside the .dmg (the bundle targets build only the
+          # .dmg, so no .app is left under bundle/macos). Read-only, never shown in Finder.
+          bundle="client/src-tauri/target/$RUST_TARGET/release/bundle"
+          dmg="$(find "$bundle" -type f -name '*.dmg' | head -n1)"
+          [ -n "$dmg" ] || { echo "::error::no .dmg produced by tauri"; exit 1; }
+          mnt="$(mktemp -d)"
+          hdiutil attach -nobrowse -readonly -noautoopen -mountpoint "$mnt" "$dmg" >/dev/null
+          trap 'hdiutil detach "$mnt" -force >/dev/null 2>&1 || true' EXIT
+          app="$(find "$mnt" -maxdepth 1 -name '*.app' | head -n1)"
+          [ -n "$app" ] || { echo "::error::no .app inside $dmg"; exit 1; }
+          scripts/release/macos-sign.sh check "$app"
+
+      - name: Remove the signing keychain (macOS)
+        if: always() && runner.os == 'macOS' && env.MACOS_SIGNING == 'true'
+        shell: bash
+        run: scripts/release/macos-sign.sh cleanup
 
       - name: Compile cache stats
         if: always()
@@ -777,7 +894,7 @@ jobs:
           submodules: true
           ref: ${{ github.event.inputs.tag || github.ref_name }}
 
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: 22
           # Always the newest 22.x (security releases; the runner image can lag).
@@ -789,7 +906,7 @@ jobs:
         run: node scripts/update-version.js
 
       - name: Setup JDK 17
-        uses: actions/setup-java@b843ebf9b913146b38da2eaa7aeddf76074ae1ad # v6
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6
         with:
           distribution: temurin
           java-version: "17"
@@ -818,7 +935,7 @@ jobs:
       - name: Setup Rust + Android targets
         uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
         with:
-          toolchain: stable
+          toolchain: 1.100.1 # rust-toolchain.toml
           targets: aarch64-linux-android,armv7-linux-androideabi
 
       - name: Install client deps
@@ -842,6 +959,8 @@ jobs:
           test -s payload/ps5upload.elf.gz
           test -s payload/installer/ps5upload-installer.elf.gz
           ls -la payload/ps5upload.elf.gz payload/installer/ps5upload-installer.elf.gz
+          # PS5Upload Play rides along once the app is in the tree (the engine embeds it).
+          if [ -f apps/play/Makefile ]; then ls -la payload/play/PS5Upload-Play-FAKE99261-*.zip; fi
 
       - name: Resolve NDK
         shell: bash
@@ -879,14 +998,29 @@ jobs:
       - name: Patch manifest (loopback cleartext + backup rules)
         run: bash scripts/release/android-postinit-patch.sh
 
-      # ~11 min on v7.1.19; a hang fails the step (and only the step, see the
-      # job's continue-on-error note) well inside the job's 40.
+      # ~19 min warm on v13.1.5; v13.1.6 ran past 25 after library updates
+      # emptied the build cache. A hang fails the step (and only the step, see
+      # the job's continue-on-error note) well inside the job's 90.
       - name: Build release APKs (arm64, armv7)
         working-directory: client
-        timeout-minutes: 25
+        timeout-minutes: 45
         env:
           CARGO_PROFILE_RELEASE_STRIP: symbols
-        run: npx tauri android build --apk --split-per-abi --target aarch64 --target armv7
+        shell: bash
+        # 13.0.11's APK build died in Gradle's lint task while saving its configuration cache
+        # ("error writing value of type DefaultConfigurableFileCollection"): a Gradle-side
+        # flake, not our code. The cache is turned off for this one-shot build, and a failed
+        # build is tried again, since the compile is already done by then.
+        run: |
+          mkdir -p "$HOME/.gradle"
+          echo "org.gradle.configuration-cache=false" >> "$HOME/.gradle/gradle.properties"
+          for try in 1 2 3; do
+            if npx tauri android build --apk --split-per-abi --target aarch64 --target armv7; then exit 0; fi
+            [ "$try" = 3 ] && break
+            echo "::warning::Android build failed (try $try of 3), trying again"
+            sleep $((try * 20))
+          done
+          exit 1
 
       - name: Sign APK
         shell: bash
@@ -946,7 +1080,7 @@ jobs:
           submodules: true
           ref: ${{ github.event.inputs.tag || github.ref_name }}
 
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: 22
           check-latest: true
@@ -959,7 +1093,7 @@ jobs:
       - name: Setup Rust + iOS target
         uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
         with:
-          toolchain: stable
+          toolchain: 1.100.1 # rust-toolchain.toml
           targets: aarch64-apple-ios
 
       - name: Apple toolchain
@@ -988,6 +1122,7 @@ jobs:
         run: |
           test -s payload/ps5upload.elf.gz
           test -s payload/installer/ps5upload-installer.elf.gz
+          if [ -f apps/play/Makefile ]; then ls -la payload/play/PS5Upload-Play-FAKE99261-*.zip; fi
 
       - name: Scaffold iOS project (gen/ is gitignored)
         working-directory: client
@@ -1061,7 +1196,7 @@ jobs:
             scripts/release/scan-artifacts.mjs
           sparse-checkout-cone-mode: false
 
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: 22
           check-latest: true
@@ -1226,6 +1361,20 @@ jobs:
             cp -v artifacts/ps5upload-payload/ps5upload.elf \
               "release/ps5upload-${TAG_VERSION}.elf"
           fi
+          # PS5Upload Play, the native PS5 app (title FAKE99261), once it is in the tree.
+          for f in artifacts/ps5upload-payload/play/PS5Upload-Play-FAKE99261-*.zip; do
+            cp -v "$f" "release/PS5Upload-Play-FAKE99261-${TAG_VERSION}.zip"
+          done
+          # PS5Upload Play PS4 (title FAKE99262), the same app for the PS4.
+          for f in artifacts/ps5upload-payload/play/PS5Upload-Play-PS4-FAKE99262-*.pkg; do
+            [ -f "$f" ] || continue
+            cp -v "$f" "release/PS5Upload-Play-PS4-FAKE99262-${TAG_VERSION}.pkg"
+          done
+          # Its PS5 package build, for consoles that install fake packages.
+          for f in artifacts/ps5upload-payload/play/PS5Upload-Play-FAKE99261-*.pkg; do
+            [ -f "$f" ] || continue
+            cp -v "$f" "release/PS5Upload-Play-FAKE99261-${TAG_VERSION}.pkg"
+          done
           if [ -f artifacts/ps5upload-android/PS5Upload-android.apk ]; then
             cp -v artifacts/ps5upload-android/PS5Upload-android.apk \
               "release/PS5Upload-${TAG_VERSION}-android.apk"
@@ -1285,6 +1434,24 @@ jobs:
               missing=$((missing + 1))
             fi
           done
+          # PS5Upload Play is required once the app is in the tree (scripts/release/verify-release.sh
+          # reads the same rule from the tag).
+          if [ -f apps/play/Makefile ] && [ ! -s "release/PS5Upload-Play-FAKE99261-${TAG_VERSION}.zip" ]; then
+            echo "::error::release asset missing or empty: PS5Upload-Play-FAKE99261-${TAG_VERSION}.zip"
+            missing=$((missing + 1))
+          fi
+          # Its package too, once apps/play/Makefile has the pkg target (verify-release.sh: same rule).
+          if [ -f apps/play/Makefile ] && grep -q '^pkg:' apps/play/Makefile \
+            && [ ! -s "release/PS5Upload-Play-FAKE99261-${TAG_VERSION}.pkg" ]; then
+            echo "::error::release asset missing or empty: PS5Upload-Play-FAKE99261-${TAG_VERSION}.pkg"
+            missing=$((missing + 1))
+          fi
+          # PS5Upload Play PS4, once apps/play/Makefile has the ps4-spike target (verify-release.sh: same rule).
+          if [ -f apps/play/Makefile ] && grep -q '^ps4-spike:' apps/play/Makefile \
+            && [ ! -s "release/PS5Upload-Play-PS4-FAKE99262-${TAG_VERSION}.pkg" ]; then
+            echo "::error::release asset missing or empty: PS5Upload-Play-PS4-FAKE99262-${TAG_VERSION}.pkg"
+            missing=$((missing + 1))
+          fi
           if [ "$missing" -gt 0 ]; then
             echo "::error::$missing expected release asset(s) missing — not creating the release"
             exit 1
@@ -1452,6 +1619,8 @@ jobs:
           | Linux | `PS5Upload-@V@-linux-x64.AppImage`, `.deb` (Debian, Ubuntu) or `.rpm` (Fedora, Bazzite); ARM: the `linux-arm64` files |
           | Android | `PS5Upload-@V@-android.apk` (older 32-bit phones: `PS5Upload-@V@-android-armv7.apk`) |
           | iPhone | `PS5Upload-@V@-ios-unsigned.ipa`, installed with AltStore or Sideloadly (see the README) |
+          | PS5Upload Play PS5 (on a PS5) | `PS5Upload-Play-FAKE99261-@V@.pkg`, for consoles set up to install packages (most people install it from ProsperoStore or from PS5Upload) |
+          | PS5Upload Play PS4 (on a PS4) | `PS5Upload-Play-PS4-FAKE99262-@V@.pkg`, for a PS4 set up to install packages: joins Play Rooms, can't host. Don't install it on a PS5 |
           | Engine only (servers, Docker, advanced) | `ps5upload-engine-@V@-<system>`: not the app, it has no window |
 
           <!-- /downloads -->
@@ -1518,7 +1687,7 @@ jobs:
           fi
 
       - name: Create GitHub release
-        uses: softprops/action-gh-release@efb35369e0ad2afab669f228072c1b0d510eae64 # v3
+        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3
         with:
           tag_name: ${{ steps.tag.outputs.tag }}
           name: ${{ steps.tag.outputs.tag }}

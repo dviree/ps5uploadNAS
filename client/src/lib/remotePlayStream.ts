@@ -1,6 +1,6 @@
 // Remote Play in the app: one stream from the engine's /api/ps5/rp/ws, decoded with WebCodecs.
 //
-// The engine runs the session with the console (ps5upload_core::rp_stream, a port of chiaki-ng)
+// The engine runs the session with the console (ps5upload_core::rp_stream)
 // and relays it over a WebSocket: binary records out ([kind][payload]: 0 video header, 1 video
 // access unit, 3 audio header, 4 audio frame, 6 haptics, 7 video access unit after the engine's
 // u64 BE µs time it had it whole — sent only because this page asks with "timing": an older
@@ -8,10 +8,11 @@
 // turns that into pixels on a canvas, sound, and input; the screen only drives it.
 
 import { isPasscode } from "./passcode";
-import { DEFAULT_PICTURE, PicturePass, PlaneReader, chromaBlank, cropRect, isPlaneFormat, needsPass, sharpens, upscaleSize, upscales, type PictureTools } from "./rpPicture";
+import { friendsRecentlyConfirmed } from "./friendsGuard";
+import { DEFAULT_PICTURE, PADDED_STRIDE_ALIGN, PicturePass, PlaneReader, chromaBlank, paddingChangesStride, cropRect, isPlaneFormat, needsPass, sharpens, upscaleSize, upscales, type PictureTools } from "./rpPicture";
 import { isLinuxDesktop } from "./platform";
-import { linuxCompositingOff } from "./linuxGraphics";
-import { decoderStarting, linuxSoftwareVideo, withDecoderStart, type DecoderStart } from "./videoDecoderGuard";
+import { gstDecoderFor, gstHardwareFor, linuxCompositingOff, linuxVideoProbe } from "./linuxGraphics";
+import { decoderStarting, linuxSoftwareVideo, noteHardwarePicture, withDecoderStart, type DecoderStart } from "./videoDecoderGuard";
 import { isTauriEnv } from "./tauriEnv";
 import { HdrPresenter, hdrSupport, isHdrFrame, pickCodec, supportedHevcMain10, type CodecPref, type StreamCodec } from "./rpHdr";
 import type { MotionReading } from "./motion";
@@ -20,17 +21,27 @@ import { getEngineUrl } from "../state/engine";
 import { log } from "../state/logs";
 import { hevcCodecString, spsVisibleRect, visibleFix, type VisibleRect } from "./rpSps";
 import { safeGetItem, safeRemoveItem, safeSetItem } from "./safeStorage";
-import { ClockSync, inputEstimate, LatencyStages, stagesLogText, type StageSummary } from "./rpLatency";
+import { ClockSync, inputEstimate, LatencyStages, percentile, stagesLogText, type StageSummary } from "./rpLatency";
 import { decoderVerdict, FED_RECENT_MS, MAX_REBUILDS } from "./rpDecoderWatch";
 import type { RpKeyboardMsg, RpKeyboardSend } from "./rpKeyboard";
 import { parseSnapshotRequest, takeSnapshot } from "./rpSnapshot";
 import { OpusPipe } from "./rpAudioPipe";
 import { wasmOpusCodecs } from "./rpOpusWasm";
 import { relayoutElement, watchRestore } from "./repaintOnRestore";
+import { probeWebgl2 } from "./mediaProbe";
+import {
+  decodeFactsLine,
+  decodeOverBudget,
+  frameBudgetMs,
+  probeFacts,
+  softwareDecodeReason,
+  type DecodeFacts,
+  type SoftwareDecode,
+} from "./softwareDecode";
 // A file of the app's own: the apps' Content-Security-Policy refuses a worklet from a blob: URL.
 import audioWorkletUrl from "./rpAudioWorklet.js?url&no-inline";
 
-/** Button bits, as the console (and chiaki) number them. */
+/** Button bits, as the console numbers them. */
 export const PadButton = {
   CROSS: 1,
   CIRCLE: 2,
@@ -296,14 +307,16 @@ export function sourceValue(g: Gamepad, src: PadSource, analog = false): number 
 }
 
 /** A controller the browser lays out the standard way, or one it does not recognize: then the
- *  standard order is the best guess (most controllers follow it), until it is mapped. */
+ *  standard order is the best guess (most controllers follow it), until it is mapped. A guess is
+ *  known as one ([`isGuessedProfile`]): its right stick is checked for an axis that is no stick
+ *  ([`stickAxisAtRest`]). */
 export function guessProfile(g: Gamepad): PadProfile {
   if (g.mapping === "standard") return STANDARD_PROFILE;
   const known = hatGuesses.get(g.id);
   if (known) return known;
   // Only a hat at rest reads outside -1..1: one seen once is that pad's for this run.
   const hat = g.axes.findIndex((v) => Math.abs(v) > 1.05);
-  if (hat < 0) return STANDARD_PROFILE;
+  if (hat < 0) return GUESSED_PROFILE;
   const prof: PadProfile = {
     ...STANDARD_PROFILE,
     buttons: [
@@ -314,34 +327,231 @@ export function guessProfile(g: Gamepad): PadProfile {
       [PadButton.LEFT, { h: hat, at: HAT_LEFT }],
     ],
   };
+  guessed.add(prof);
   hatGuesses.set(g.id, prof);
   return prof;
+}
+
+/** The standard order as a guess, for a controller the browser did not lay out. */
+const GUESSED_PROFILE: PadProfile = { ...STANDARD_PROFILE };
+
+/** The profiles that are guesses. Kept beside them, not in them: a mapping saved from one is the
+ *  player's own and no guess. */
+const guessed = new WeakSet<PadProfile>([GUESSED_PROFILE]);
+
+/** `prof` is the standard order taken as a guess, not a layout anything vouches for. */
+export function isGuessedProfile(prof: PadProfile): boolean {
+  return guessed.has(prof);
 }
 
 /** The usual layout plus a hat d-pad, per controller seen with one. */
 const hatGuesses = new Map<string, PadProfile>();
 
+/** An axis this far out is at its end. */
+const AXIS_END = 0.98;
+/** Held at an end this long without ever having come back to the middle: it rests there. */
+export const AXIS_END_REST_MS = 2000;
+/** Within this of the middle, for this long, after moving: a stick let go. */
+const AXIS_MIDDLE = 0.3;
+export const AXIS_MIDDLE_MS = 300;
+/** Not read for this long (the stream was not on show): what it was doing before does not count. */
+const AXIS_READ_GAP_MS = 500;
+
+interface AxisRest {
+  /** When it was last read. */
+  seenAt: number;
+  /** Since when it has been at an end without a break. */
+  endAt: number | null;
+  /** Since when it has been in the middle, after moving. */
+  middleAt: number | null;
+  moved: boolean;
+  /** It came back to the middle by itself: a stick, for as long as it is connected. */
+  stick: boolean;
+  /** It rests at an end: read as centered. */
+  rests: boolean;
+}
+
+/** What is known of each guessed axis, by controller (index and id) and axis. */
+const axisRests = new Map<string, AxisRest>();
+
+const restKey = (g: Gamepad, a: number) => `${g.index}|${g.id}|${a}`;
+
+/**
+ * An axis of a guessed layout that is taken for a stick: `v` while it behaves like one, 0 once it
+ * shows it rests at an end. A stick rests in the middle; an analog trigger reported as an axis
+ * rests at -1 (or 1). Guessed in the standard order, a controller whose third or fourth axis is a
+ * trigger (or some other device the browser lists as a controller, with an axis parked at an end)
+ * would hold the right stick all the way over for good: the camera turns and never stops, and
+ * with several controllers the one pushed furthest wins, so the real one cannot stop it. So an
+ * axis that stays at an end for [`AXIS_END_REST_MS`] before it has ever come back to the middle
+ * and stayed is read as centered, until it does come back to the middle and stay (a stick let
+ * go). One that has done that once is a stick from then on, however long it is held over.
+ */
+export function stickAxisAtRest(g: Gamepad, a: number, v: number, now: number): number {
+  const key = restKey(g, a);
+  let s = axisRests.get(key);
+  if (!s) {
+    s = { seenAt: now, endAt: null, middleAt: null, moved: false, stick: false, rests: false };
+    axisRests.set(key, s);
+  }
+  if (now - s.seenAt > AXIS_READ_GAP_MS) {
+    s.endAt = null;
+    s.middleAt = null;
+  }
+  s.seenAt = now;
+  const mag = Math.abs(v);
+  if (mag >= AXIS_END) {
+    s.moved = true;
+    s.middleAt = null;
+    if (!s.stick) {
+      s.endAt ??= now;
+      if (now - s.endAt >= AXIS_END_REST_MS) s.rests = true;
+    }
+  } else {
+    s.endAt = null;
+    if (mag >= AXIS_MIDDLE) {
+      s.moved = true;
+      s.middleAt = null;
+    } else if (s.moved) {
+      s.middleAt ??= now;
+      if (now - s.middleAt >= AXIS_MIDDLE_MS) {
+        // Out of a rest at an end it gets another look; otherwise it has shown it is a stick.
+        if (s.rests) s.rests = false;
+        else s.stick = true;
+        s.moved = false;
+        s.middleAt = null;
+      }
+    }
+  }
+  return s.rests ? 0 : v;
+}
+
+/** A stick axis has moved once its readings are this far apart (about the usual dead zone: a
+ *  resting axis's jitter is far smaller, and a stick pushed at all goes past it at once). */
+const AXIS_MOVED = 0.1;
+
+interface AxisSpan {
+  min: number;
+  max: number;
+  moved: boolean;
+  /** Left out of the last read while at an end (several controllers, never moved). */
+  heldBack: boolean;
+}
+
+/** The readings each stick axis has given since its controller was first read, by controller
+ *  (index and id) and axis. */
+const axisSpans = new Map<string, AxisSpan>();
+
+/**
+ * Whether stick axis `a` of `g` has moved since the controller was first read. With several
+ * controllers the stick pushed furthest wins, so one axis that sits still away from the middle
+ * (a wheel's pedal or a throttle at its end, a flight stick's lever, a virtual controller's
+ * axis) held the stick over for good and the controller in the player's hands could not bring it
+ * back. Such an axis has never moved; a stick in use has, from its first push. So while several
+ * controllers are read, an axis counts only once it has moved (`several`), in any layout and for
+ * both sticks. One controller alone is read as it always was.
+ */
+function stickAxisMoved(g: Gamepad, a: number, several: boolean): boolean {
+  const v = g.axes[a];
+  if (v === undefined || !Number.isFinite(v)) return true;
+  const key = restKey(g, a);
+  let s = axisSpans.get(key);
+  if (!s) {
+    s = { min: v, max: v, moved: false, heldBack: false };
+    axisSpans.set(key, s);
+  }
+  if (!s.moved) {
+    s.min = Math.min(s.min, v);
+    s.max = Math.max(s.max, v);
+    s.moved = s.max - s.min > AXIS_MOVED;
+  }
+  s.heldBack = several && !s.moved && Math.abs(v) >= AXIS_END;
+  return s.moved;
+}
+
+/** The axes of `g` read as centered for resting at an end (see [`stickAxisAtRest`] and
+ *  [`stickAxisMoved`]). */
+export function axesAtRestEnd(g: Gamepad): number[] {
+  const out: number[] = [];
+  for (let a = 0; a < (g.axes?.length ?? 0); a++) {
+    const key = restKey(g, a);
+    if (axisRests.get(key)?.rests || axisSpans.get(key)?.heldBack) out.push(a);
+  }
+  return out;
+}
+
+/** For tests: forget what every axis showed. */
+export function resetAxisRests(): void {
+  axisRests.clear();
+  axisSpans.clear();
+}
+
+/** A controller's own stick dead zones, 0-1 of the way out (0: the usual small one). For a worn
+ *  stick that drifts: one resting at 80% plays as centered with 0.85. */
+export interface StickDeadzones {
+  left: number;
+  right: number;
+}
+
+/** The largest dead zone kept: past it, a stick could not reach anything but full. */
+export const MAX_STICK_DEADZONE = 0.95;
+
+/** The usual dead zone, on each axis: a controller's own zone is never smaller. */
+export const USUAL_STICK_DEADZONE = 0.08;
+
+/** A stick through a round dead zone `dz` (0-1): inside it reads centered; outside, the rest of
+ *  the way is stretched back in the same direction, so the edge is still all the way and a small
+ *  push past the zone is a small move, not a jump. Not clamped: a square gate's corner or a hat's
+ *  diagonal goes past 1 and is clamped on each axis by the caller, so it stays full on both. */
+export function stickDeadzone(x: number, y: number, dz: number): [number, number] {
+  const mag = Math.hypot(x, y);
+  if (!(dz > 0)) return [x, y];
+  if (mag <= dz) return [0, 0];
+  const k = (mag - dz) / (1 - dz) / mag;
+  return [x * k, y * k];
+}
+
 /** The pad the connected controllers amount to (all of them, merged), each read through its
- *  profile. */
+ *  profile, and its own stick dead zones when it has them. */
 export function padFromGamepads(
   pads: ReadonlyArray<Gamepad | null>,
   profileOf: (g: Gamepad) => PadProfile = guessProfile,
+  deadzonesOf: (g: Gamepad) => StickDeadzones | null = () => null,
+  now: number = globalThis.performance?.now?.() ?? Date.now(),
 ): PadState {
   const p = { ...IDLE_PAD };
-  const axis = (v: number) => (Math.abs(v) < 0.08 ? 0 : clampAxis(v * 32767));
+  const axis = (v: number) => (Math.abs(v) < USUAL_STICK_DEADZONE ? 0 : clampAxis(v * 32767));
   // Several pads: the stick pushed furthest wins, so a resting pad does not cancel another.
   const pick = (cur: number, v: number) => (Math.abs(v) > Math.abs(cur) ? v : cur);
-  const stick = (g: Gamepad, ax: PadAxis | null) => (ax ? axis(axisValue(g, ax)) : 0);
+  // And an axis of theirs that has never moved is not a stick in use (stickAxisMoved).
+  const several = pads.reduce((n, g) => n + (g?.connected ? 1 : 0), 0) > 1;
+  // `checked`: a guessed layout's right stick, whose axes may be no stick at all (stickAxisAtRest).
+  const read = (g: Gamepad, ax: PadAxis | null, checked: boolean) => {
+    if (!ax) return 0;
+    const raw = axisValue(g, ax);
+    const v = checked && !ax.hat ? stickAxisAtRest(g, ax.a, raw, now) : raw;
+    return !ax.hat && !stickAxisMoved(g, ax.a, several) && several ? 0 : v;
+  };
+  const stick = (g: Gamepad, ax: PadAxis | null, ay: PadAxis | null, dz: number, checked = false): [number, number] => {
+    const x = read(g, ax, checked);
+    const y = read(g, ay, checked);
+    if (!(dz > 0)) return [axis(x), axis(y)];
+    const [dx, dy] = stickDeadzone(x, y, Math.min(Math.max(dz, USUAL_STICK_DEADZONE), MAX_STICK_DEADZONE));
+    return [clampAxis(dx * 32767), clampAxis(dy * 32767)];
+  };
   for (const g of pads) {
     if (!g || !g.connected) continue;
     const prof = profileOf(g);
+    const dz = deadzonesOf(g);
     for (const [bit, src] of prof.buttons) if (sourceValue(g, src) > 0.5) p.buttons |= bit;
     if (prof.l2) p.l2 = Math.max(p.l2, Math.round(sourceValue(g, prof.l2, true) * 255));
     if (prof.r2) p.r2 = Math.max(p.r2, Math.round(sourceValue(g, prof.r2, true) * 255));
-    p.lx = pick(p.lx, stick(g, prof.lx));
-    p.ly = pick(p.ly, stick(g, prof.ly));
-    p.rx = pick(p.rx, stick(g, prof.rx));
-    p.ry = pick(p.ry, stick(g, prof.ry));
+    const [lx, ly] = stick(g, prof.lx, prof.ly, dz?.left ?? 0);
+    const [rx, ry] = stick(g, prof.rx, prof.ry, dz?.right ?? 0, isGuessedProfile(prof));
+    p.lx = pick(p.lx, lx);
+    p.ly = pick(p.ly, ly);
+    p.rx = pick(p.rx, rx);
+    p.ry = pick(p.ry, ry);
   }
   return p;
 }
@@ -370,12 +580,12 @@ export function playRumble(
   /** The browser's own list: the app's controller readers (lib/nativePad.ts) have no motors, and
    *  the browser may see the same controller and be able to shake it. */
   browserPads: () => ReadonlyArray<Gamepad | null> = () => globalThis.navigator?.getGamepads?.() ?? [],
-): void {
-  const actuator = (g: Gamepad | null) =>
-    (g as (Gamepad & { vibrationActuator?: GamepadHapticActuator | null }) | null)?.vibrationActuator;
-  for (const g of pads.some(actuator) ? pads : browserPads()) {
-    const act = actuator(g);
+): number {
+  let played = 0;
+  for (const g of pads.some(vibrationActuator) ? pads : browserPads()) {
+    const act = vibrationActuator(g);
     if (!act) continue;
+    played++;
     if (strong === 0 && weak === 0) {
       void act.reset?.();
       continue;
@@ -386,14 +596,53 @@ export function playRumble(
       weakMagnitude: weak / 255,
     });
   }
+  return played;
+}
+
+/** A pad's vibration actuator, if the browser gives it one. */
+function vibrationActuator(g: Gamepad | null): GamepadHapticActuator | null | undefined {
+  return (g as (Gamepad & { vibrationActuator?: GamepadHapticActuator | null }) | null)?.vibrationActuator;
+}
+
+/** Where one rumble level went: written to the DualSense by the app ("hid"), played through the
+ *  browser's vibration ("browser"), or nowhere ("none"). */
+export type RumblePath = "hid" | "browser" | "none";
+
+/** Play a rumble level (#1009). In DualSense mode the app writes it to the pad over HID: the
+ *  browser's vibration cannot reach a pad the app holds open, and some systems' web views never
+ *  vibrate a DualSense. When the app has no pad to write to, and for every other controller, the
+ *  browser's vibration plays it. */
+export async function sendRumble(
+  sink: { rumble?(strong: number, weak: number): Promise<boolean> } | undefined,
+  pads: ReadonlyArray<Gamepad | null>,
+  strong: number,
+  weak: number,
+  browserPads?: () => ReadonlyArray<Gamepad | null>,
+): Promise<RumblePath> {
+  if (sink?.rumble) {
+    const ok = await sink.rumble(strong, weak).catch(() => false);
+    if (ok) return "hid";
+  }
+  return playRumble(pads, strong, weak, browserPads) > 0 ? "browser" : "none";
+}
+
+/** The pads seen and how many of them have a vibration actuator, for the log and the report. */
+export function rumblePads(pads: ReadonlyArray<Gamepad | null>): { pads: number; actuators: number; names: string } {
+  const real = pads.filter((g): g is Gamepad => !!g);
+  const names = real
+    .map((g) => `${(g.id || "?").slice(0, 60)}${vibrationActuator(g) ? "" : " (no vibration)"}`)
+    .join("; ");
+  return { pads: real.length, actuators: real.filter((g) => !!vibrationActuator(g)).length, names };
 }
 
 export { avcCodecString, isKeyframe, supportedHevc } from "./rpCodec";
 import { avcCodecString, isKeyframe, noPictureStep, supportedHevc } from "./rpCodec";
 import { avcDescription, lengthPrefixed } from "./fmp4";
+import { PressLatch } from "./psButton";
 import { HOST_MSE_EDGE, MsePlayer, MseSound, mseJumpsText, mseOpusSupported } from "../pad/watchPlayer";
 import {
   beginRpClientSession,
+  seenWebcodecsPath,
   videoConfigFacts,
   webcodecsPath,
   type RpClientSessionHandle,
@@ -565,6 +814,93 @@ export function ps5SendMbps(st: { quality?: unknown; video_bytes?: unknown } | n
   return null;
 }
 
+/** Where the frames go, for the log (#972): what the PS5 sent the engine last second and the
+ *  pictures the engine skipped since the start because this page fell behind. */
+export function flowLogText(consoleFps: number | null, pageSkips: number | null): string {
+  const sent = consoleFps === null ? "PS5 frames ?/s" : `PS5 sent ${consoleFps} frames/s`;
+  const skips = pageSkips === null ? "page skips ?" : `skipped for a slow page ${pageSkips}`;
+  return `${sent}, ${skips}`;
+}
+
+/** How PlaneReader copies a frame out (rpPicture.ts). */
+export type PlaneMode = "visible" | "coded" | "padded";
+
+/** After a few copies in a row stopped short of the last rows: the next way to copy, or null to
+ *  draw frames as they are. The whole coded frame first when it is larger than the picture, then
+ *  rows padded to PADDED_STRIDE_ALIGN when that changes the strides (#996: a 1080p copy came back
+ *  1080 × (1 − 1920/2048) rows short and the WebGL frame path behind it was too slow for 60 fps,
+ *  where 720p, whose rows are already a multiple, copied whole). Each mode once. */
+export function nextPlaneMode(mode: PlaneMode, codedDiffers: boolean, w: number, tried: ReadonlySet<PlaneMode>): PlaneMode | null {
+  if (mode === "visible" && codedDiffers && !tried.has("coded")) return "coded";
+  if (mode !== "padded" && paddingChangesStride(w) && !tried.has("padded")) return "padded";
+  return null;
+}
+
+/** A short copy's rows, for the log: "luma rows 1013 of 1080, chroma rows 506 of 540". */
+export function writtenRowsText(w: { luma: number; chroma: number; lumaRows: number; chromaRows: number } | undefined): string {
+  if (!w) return "rows written unknown";
+  return `luma rows ${w.luma} of ${w.lumaRows}, chroma rows ${w.chroma} of ${w.chromaRows}`;
+}
+
+/** How long the page's main thread was held up, measured by how late a short timer fires. The
+ *  socket's sound goes through the main thread on its way to the worker and the worklet, so a
+ *  page busy for longer than the sound buffer is a gap in the sound, and a decoder whose output
+ *  waits there falls behind (#996). */
+export class StallMeter {
+  static readonly EVERY_MS = 50;
+  /** Later than this past its time: a stall. */
+  static readonly STALL_MS = 50;
+  stalls = 0;
+  longestMs = 0;
+  totalMs = 0;
+  private last: number | null = null;
+
+  /** The timer fired at `now` (ms). */
+  tick(now: number): void {
+    if (this.last !== null) {
+      const late = now - this.last - StallMeter.EVERY_MS;
+      if (late > StallMeter.STALL_MS) {
+        this.stalls++;
+        this.totalMs += late;
+        if (late > this.longestMs) this.longestMs = late;
+      }
+    }
+    this.last = now;
+  }
+
+  /** The timer did not run on purpose (a hidden page): the next tick is not compared. */
+  pause(): void {
+    this.last = null;
+  }
+}
+
+/** The page's own side of a low frame rate, for the log: frames that reached it, the times its
+ *  decoder was so far behind that it skipped to the next keyframe (and the frames that cost),
+ *  and how often the page was held up. */
+export function pageLogText(p: {
+  received: number;
+  decoded: number;
+  behindSkips: number;
+  behindFrames: number;
+  /** Short backlogs the decoder worked through by itself (no skip), and its frames' format. */
+  behindAvoided?: number;
+  frameFormat?: string | null;
+  stalls: StallMeter;
+}): string {
+  const s = p.stalls;
+  const busy =
+    s.stalls === 0
+      ? `page held up over ${StallMeter.STALL_MS} ms: never`
+      : `page held up over ${StallMeter.STALL_MS} ms: ${s.stalls} times, longest ${Math.round(s.longestMs)} ms, ${(s.totalMs / 1000).toFixed(1)} s in all`;
+  return (
+    `page got ${p.received} frames, decoded ${p.decoded}; decoder behind ${p.behindSkips} times (${p.behindFrames} frames skipped to a keyframe)` +
+    (p.behindAvoided === undefined ? "" : `, caught up by itself ${p.behindAvoided} times`) +
+    (p.frameFormat ? `, frames come out as ${p.frameFormat}` : "") +
+    "; " +
+    busy
+  );
+}
+
 /** Whether the engine's stats say no sound reaches this device, and why. Engines before 11.5
  *  don't report it (no audio_frames_total), and then nothing is said. */
 export function soundMissingFrom(
@@ -614,8 +950,21 @@ export interface StreamStats {
   stages?: StageSummary | null;
   /** Times the video decoder was rebuilt because it stopped giving pictures (rpDecoderWatch.ts). */
   decoderRestarts?: number;
+  /** Frames the PS5's stream brought to the engine in the last second (null: not reported yet,
+   *  or an older engine). Next to `fps` (what this device decoded) it says whether a low frame
+   *  rate comes from the console or from this device (#972). */
+  consoleFps?: number | null;
+  /** Pictures the engine skipped since the start because this page fell behind (each one waits
+   *  for the next keyframe). null: an older engine that does not say. */
+  pageSkips?: number | null;
+  /** The user in front on the PS5 when the stream started is the one it plays as (the engine
+   *  compared their accounts, #1041): picking that user on a controller at the PS5 ends it. */
+  sameUserInFront?: boolean;
   /** How the sound has played since the start. */
   audio?: AudioHealth;
+  /** The Linux app decodes the picture on the processor where it can stutter (#996): the reason,
+   *  or null. Raised once per session and kept. */
+  softwareDecode?: SoftwareDecode | null;
 }
 
 /** How the sound plays and has played since the start (rpAudioWorklet.js). */
@@ -633,6 +982,9 @@ export interface AudioHealth {
   concealed: number;
   /** Sound dropped to catch up after the page stalled, ms. */
   trimmedMs: number;
+  /** The buffer the player keeps now, ms: above the size set while the sound comes in bursts and
+   *  ran dry between them (rpAudioWorklet.js); 0 when not said (no worklet). */
+  targetNowMs?: number;
 }
 
 /** A video record's picture bytes, for the Mbit/s: what follows its kind byte (1: an access unit),
@@ -652,9 +1004,10 @@ export function audioLogText(h: AudioHealth, underruns: number, targetMs: number
         ? "decoded on the page, played by the worklet"
         : "decoded on the page, each frame scheduled (no worklet)";
   const s = (ms: number) => (ms >= 1000 ? `${(ms / 1000).toFixed(1)} s` : `${Math.round(ms)} ms`);
+  const raised = Math.round(h.targetNowMs ?? 0) > Math.round(targetMs);
   return (
     `sound ${where}: ${underruns} underruns, buffer avg ${Math.round(h.avgMs)} / min ${Math.round(h.minMs)} ms ` +
-    `(target ${Math.round(targetMs)}), speed corrected for ${s(h.corrMs)}, ${h.concealed} frames covered` +
+    `(target ${Math.round(targetMs)}${raised ? `, raised to ${Math.round(h.targetNowMs ?? 0)} as the sound came in bursts` : ""}), speed corrected for ${s(h.corrMs)}, ${h.concealed} frames covered` +
     (h.trimmedMs > 0 ? `, ${s(h.trimmedMs)} dropped after stalls` : "")
   );
 }
@@ -694,6 +1047,18 @@ export interface StreamError {
   /** console_ended: the Play Together player (2-4) who most likely ended it by putting this
    *  stream's PS5 user on their controller ("Who's using this controller?"). */
   guestPicked?: number;
+  /** console_ended as taken over: the stream's own PS5 user is in front on the console now.
+   *  `picked`: it came to the front right at the end (someone picked it at the PS5); `in_front`:
+   *  it already was, so that is only the likely cause (#1041). */
+  sameUser?: SameUserEnd;
+}
+
+/** How the engine explained a takeover by the stream's own PS5 user (#1041). */
+export type SameUserEnd = "picked" | "in_front";
+
+/** The engine's `same_user`, or undefined for anything else (an older engine sends none). */
+export function sameUserOf(v: unknown): SameUserEnd | undefined {
+  return v === "picked" || v === "in_front" ? v : undefined;
 }
 
 /** The console waits for the user's sign-in passcode. */
@@ -708,6 +1073,9 @@ export interface StreamOptions {
   host: string;
   registKey: string;
   rpKey: string;
+  /** The PSN account id (base64) of the PS5 user this pairing is for, when known: the engine
+   *  compares it with the user in front on the PS5 (#1041). */
+  accountId?: string;
   width: number;
   height: number;
   fps?: number;
@@ -727,6 +1095,13 @@ export interface StreamOptions {
   /** A DualSense is attached (desktop app): start the session in DualSense mode and hand its
    *  trigger effects and haptics here (lib/dualSense.ts). Absent, the session is as before. */
   dualSense?: DualSenseSink;
+  /** The desktop app's HID rumble writer for a session without DualSense mode (#1009,
+   *  lib/dualSense.ts `PadRumble`): tried first for each rumble level, so a DualSense the app
+   *  opens after the start vibrates; when it takes none the browser's vibration plays it. */
+  padRumble?: Pick<DualSenseSink, "rumble">;
+  /** The desktop app's HID light-bar writer (#1013, lib/dualSense.ts `PadLight`): each light-bar
+   *  colour the console sends goes to it (it hands only changes to the app). True: handed over. */
+  padLight?: { light(rgb: readonly number[]): boolean; player?(index: number): void };
   /** Picture tools to start with (rpPicture.ts). */
   picture?: PictureTools;
   /** "software": never the hardware decoder; "mse": the system's media player from the start,
@@ -754,11 +1129,14 @@ export interface StreamOptions {
   onPictureHere?: (on: boolean) => void;
   /** False: the console's rumble is not played on the controllers. */
   rumble?: () => boolean;
+  /** What the app's controller readers did for this stream, asked once as it ends, for the
+   *  session's record (lib/dualSense.ts `nativePadStats`). */
+  padStats?: () => Promise<Record<string, number> | null>;
   onPhase: (p: StreamPhase) => void;
   onStats: (s: StreamStats) => void;
   onError: (e: StreamError) => void;
-  /** The console's light-bar colour for this pad. Browsers cannot set a controller's light
-   *  bar (the Gamepad API has no such control), so the screen shows it. */
+  /** The console's light-bar colour for this pad, for the screen (the desktop app also writes it
+   *  to a DualSense, `padLight`; browsers cannot set a controller's light bar). */
   onLight?: (rgb: [number, number, number]) => void;
   /** The page went to the background: let go of what only it can let go of. */
   onHidden?: () => void;
@@ -795,9 +1173,161 @@ const MAX_QUEUED_FRAMES = 600;
 const FRAME_SLOTS = 128;
 /** A "latency:" line in the logs this often while playing (and so in a bug report's logs). */
 const LATENCY_LOG_MS = 60_000;
-/** The decoder this far behind: skip to the next keyframe rather than show old pictures. */
+/** The decoder this many frames behind, and staying there (BacklogGate): skip to the next
+ *  keyframe rather than show old pictures. */
 const VIDEO_BACKLOG = 4;
 const VIDEO_BACKLOG_LOW_LATENCY = 2;
+
+/** Decides when a decoder's waiting frames mean it cannot keep up (#996).
+ *
+ *  A skip to the next keyframe is a freeze of up to a second (every frame until that keyframe is
+ *  thrown away), so it is kept for a decoder that is really too slow. One look at the queue
+ *  cannot tell: when the page is held up for 50-100 ms, the 3-6 frames that waited (one every
+ *  16.7 ms at 60 fps) are handed to the decoder in one go, the queue is over the limit for that
+ *  moment, and a decoder with time to spare has worked through them a few frames later.
+ *
+ *  So the queue has to stay over the limit:
+ *  - for SUSTAINED_MS (200 ms, 12 frames at 60 fps), seen frame after frame. A decoder that
+ *    keeps up empties a burst well inside that; one that does not is still over the limit, and
+ *    the picture is then about that far behind, no more, when the skip comes.
+ *  - Only time the page saw counts: each frame adds the time since the one before, at most
+ *    WATCH_STEP_MS (two frames at 60 fps). The frames of one burst arrive together and add
+ *    nothing, and a page held up twice in a row does not count its own pauses against the
+ *    decoder.
+ *  - HARD_CAP frames waiting (half a second of picture at 60 fps) is a skip at once: working
+ *    through that many takes about as long as the skip, and shows old pictures all the while. */
+export class BacklogGate {
+  static readonly SUSTAINED_MS = 200;
+  static readonly WATCH_STEP_MS = 34;
+  static readonly HARD_CAP = 30;
+  /** Times the queue was over the limit and came back under it by itself: skips not taken. */
+  avoided = 0;
+  private last: number | null = null;
+  private heldMs = 0;
+
+  /** One frame arriving at `now` with `queue` frames waiting in the decoder. True: skip. */
+  check(queue: number, limit: number, now: number): boolean {
+    if (queue <= limit) {
+      if (this.last !== null) this.avoided++;
+      this.reset();
+      return false;
+    }
+    if (queue > BacklogGate.HARD_CAP) {
+      this.reset();
+      return true;
+    }
+    if (this.last === null) {
+      this.last = now;
+      this.heldMs = 0;
+      return false;
+    }
+    this.heldMs += Math.min(Math.max(0, now - this.last), BacklogGate.WATCH_STEP_MS);
+    this.last = now;
+    if (this.heldMs < BacklogGate.SUSTAINED_MS) return false;
+    this.reset();
+    return true;
+  }
+
+  /** Nothing is being watched (a skip was taken, or no frames are going to the decoder). */
+  reset(): void {
+    this.last = null;
+    this.heldMs = 0;
+  }
+}
+
+/** The newest decoded frame, waiting for the window's next animation frame to draw it (#996).
+ *
+ *  The Linux app's frames each cost the page a colour conversion on the processor when drawn
+ *  (WebKitGTK's 2D canvas or texImage2D): at 1080p the plane copy that avoids it stops short
+ *  (rpPicture.ts PlaneReader). WebKitGTK also finishes each decode() on the page's main thread,
+ *  so a page held up gets several frames in one go, and drawing every one of them held it up
+ *  longer: the decoder's queue grew until the page skipped to a keyframe (a freeze). Only the
+ *  last frame drawn before the browser paints is ever seen, so the older ones are closed
+ *  undrawn. */
+export class NewestFrame<F extends { close(): void }> {
+  /** Frames a newer one replaced before they were drawn. */
+  superseded = 0;
+  private f: F | null = null;
+
+  /** Hold `f` for the next draw (closing one still waiting). True when nothing was waiting, so
+   *  the caller arranges a draw. */
+  put(f: F): boolean {
+    const first = this.f === null;
+    if (this.f) {
+      this.f.close();
+      this.superseded++;
+    }
+    this.f = f;
+    return first;
+  }
+
+  /** The frame to draw now, or null; it is the caller's to close. */
+  take(): F | null {
+    const f = this.f;
+    this.f = null;
+    return f;
+  }
+
+  /** The waiting frame goes undrawn (the stream reset or ended). */
+  drop(): void {
+    this.f?.close();
+    this.f = null;
+  }
+}
+
+/** The log's words for the page's draw time and the frames replaced before drawing (#996). */
+export function drawLogText(cost: { p50: number; p95: number } | null, superseded: number | null): string {
+  const t = cost ? `${cost.p50.toFixed(1)}/${cost.p95.toFixed(1)} ms (median/95th)` : "?";
+  return `drawing a frame ${t}` + (superseded === null ? "" : `, ${superseded} frames replaced by a newer one before drawing`);
+}
+
+/** A waiting frame is drawn after this long even with no animation frame (a window whose
+ *  animation frames are paused while it is still visible). */
+const NEWEST_FRAME_FALLBACK_MS = 50;
+
+/** The time each draw call took over the last frames, for the bug report (#996). */
+export class DrawCost {
+  static readonly KEEP = 256;
+  private v = new Float64Array(DrawCost.KEEP);
+  private n = 0;
+
+  add(ms: number): void {
+    if (!Number.isFinite(ms)) return;
+    this.v[this.n++ % DrawCost.KEEP] = Math.max(0, ms);
+  }
+
+  /** Median and 95th percentile, ms, or null before any draw. */
+  summary(): { p50: number; p95: number } | null {
+    const k = Math.min(this.n, DrawCost.KEEP);
+    if (k === 0) return null;
+    const s = this.v.slice(0, k).sort();
+    return { p50: percentile(s, 0.5), p95: percentile(s, 0.95) };
+  }
+
+  clear(): void {
+    this.n = 0;
+  }
+}
+
+/** The host's Play Room chat and voice on this socket (lib/room/hostRoom registers it; the phone
+ *  link's page, which shares this module, never does, so it carries none of it). */
+export interface RoomTap {
+  text(t: string): boolean;
+  binary(d: ArrayBuffer): boolean;
+  attach(ws: WebSocket | null): void;
+}
+let roomTap: RoomTap | null = null;
+let roomWs: WebSocket | null = null;
+export function setRoomTap(t: RoomTap | null): void {
+  roomTap = t;
+  if (t && roomWs && roomWs.readyState === WebSocket.OPEN) t.attach(roomWs);
+}
+
+/** `{"stop": true}`, with `confirm_friends` when the person just said yes to ending friends' game
+ *  (the engine's guard answers a plain stop with friends in by asking, and stops nothing). */
+export function stopMessage(): { stop: true; confirm_friends?: true } {
+  return friendsRecentlyConfirmed() ? { stop: true, confirm_friends: true } : { stop: true };
+}
 
 /** End the session the engine runs for `host` without showing it (it moved to another window,
  *  or this page was reloaded). */
@@ -805,7 +1335,7 @@ export function stopEngineSession(host: string): void {
   const ws = new WebSocket(getEngineUrl().replace(/^http/, "ws") + "/api/ps5/rp/ws");
   ws.onopen = () => {
     ws.send(JSON.stringify({ host, regist_key: "", rp_key: "", attach_only: true }));
-    ws.send(JSON.stringify({ stop: true }));
+    ws.send(JSON.stringify(stopMessage()));
     window.setTimeout(() => ws.close(), 1000);
   };
 }
@@ -856,6 +1386,48 @@ export class RemotePlayStream {
   private codecChoice: StreamCodec = "h264";
   /** This session in the report's list of the page's sessions (lib/rpClientSessions). */
   private diag: RpClientSessionHandle | null = null;
+  /** The console's controller effects as they came and were passed on, for the session's record. */
+  private feedback: {
+    rumble_received: number;
+    rumble_played: number;
+    triggers_received: number;
+    intensity_received: number;
+    haptics_received: number;
+    rumble_hid: number;
+    rumble_browser: number;
+    rumble_none: number;
+    rumble_pads?: number;
+    rumble_actuators?: number;
+    /** Light-bar colours from the console, those handed to the app's writer (changes only), and
+     *  the last colour (#rrggbb). */
+    light_received: number;
+    light_sent: number;
+    light_last?: string;
+  } = {
+    rumble_received: 0,
+    rumble_played: 0,
+    triggers_received: 0,
+    intensity_received: 0,
+    haptics_received: 0,
+    rumble_hid: 0,
+    rumble_browser: 0,
+    rumble_none: 0,
+    light_received: 0,
+    light_sent: 0,
+  };
+  /** The motors were last asked to run (a stop is due when the stream pauses or the window goes). */
+  private rumbling = false;
+  /** Where rumble went last, and how many times the log was told it changed (bounded). */
+  private rumblePath: RumblePath | null = null;
+  private rumblePathLines = 0;
+  /** #996: the probe's answer for this stream's codec (null: unknown, as outside the Linux app),
+   *  the decoded picture's height, ticks in a row with decode p95 over the frame budget, the
+   *  reason the "decoding on the processor" note was raised, and the session's decoder facts. */
+  private gstHardware: boolean | null = null;
+  private frameH = 0;
+  private slowTicks = 0;
+  private softwareNote: SoftwareDecode | null = null;
+  private decodeFacts: DecodeFacts | null = null;
   /** The config the video decoder was given last, for its failures' report. */
   private lastVideoCfg: VideoDecoderConfig | null = null;
   /** Why the session ended, when something said (the first one counts). */
@@ -874,6 +1446,13 @@ export class RemotePlayStream {
   private clock = new ClockSync();
   /** A picture given by the decoder and not yet shown (the time it came out), for "draw". */
   private outputPending = 0;
+  /** The Linux app draws only the newest decoded frame, at the next animation frame
+   *  (NewestFrame, #996); elsewhere each frame is drawn as it comes. */
+  private readonly drawOnTick = isTauriEnv() && isLinuxDesktop();
+  private newest = new NewestFrame<VideoFrame>();
+  private newestTimer = 0;
+  /** How long each frame's draw call took (DrawCost), for the bug report. */
+  private drawCost = new DrawCost();
   /** The decoder watchdog (rpDecoderWatch.ts). */
   private lastFedAt = 0;
   private waitingSince = 0;
@@ -928,6 +1507,9 @@ export class RemotePlayStream {
   private volume = 1;
   private lastPad = "";
   private lastPadFrom = "";
+  /** PS held a moment after a quick tap (lib/psButton.ts). */
+  private psLatch = new PressLatch();
+  private psTimer: ReturnType<typeof setTimeout> | null = null;
   private raf = 0;
   /** The window whose animation frames poll the pad: this page's, or a picture-in-picture
    *  window's, which keeps them coming while this page is hidden or minimized. */
@@ -935,6 +1517,22 @@ export class RemotePlayStream {
   private rafWin: Window = window;
   private ticking = false;
   private decoded = 0;
+  /** Video frames that reached this page, and its decoder's skips to a keyframe for being
+   *  behind (each one, and the frames it cost): next to `decoded`, where a low rate is lost. */
+  private received = 0;
+  private behindSkips = 0;
+  private behindFrames = 0;
+  private behind = false;
+  /** Tells a burst the decoder works through from a decoder that cannot keep up. */
+  private backlog = new BacklogGate();
+  /** The decoded frames' pixel format, as the decoder gives it ("I420", "NV12", …; "opaque" for a
+   *  frame with none, which stays on the GPU). A software decoder usually gives I420, so I420
+   *  next to a "webcodecs-hw" path hints at software decoding under a hardware label. */
+  private frameFormat: string | null = null;
+  private frameFormatChanges = 0;
+  /** How often the page's main thread was held up (StallMeter), and its timer. */
+  private stalls = new StallMeter();
+  private stallTimer = 0;
   private bytes = 0;
   private decodeMs = 0;
   private codec = "";
@@ -942,6 +1540,12 @@ export class RemotePlayStream {
   private lastLoss = { lossPct: 0, rebuilt: 0, lost: 0 };
   private consoleRttMs: number | null = null;
   private ps5Mbps: number | null = null;
+  /** The engine saw the stream's own PS5 user in front on the console when it started (#1041). */
+  private sameUserInFront = false;
+  /** The engine's own count of frames from the PS5 last second, and of pictures it skipped
+   *  because this page fell behind (StreamStats). */
+  private consoleFps: number | null = null;
+  private pageSkips: number | null = null;
   /** The console's last connection-quality report, raw (engine rp_stream proto.rs), for logs. */
   private quality: unknown = null;
   private rttMs: number | null = null;
@@ -1073,6 +1677,10 @@ export class RemotePlayStream {
   }
 
   /** The video's codec string as its decoder was set up with ("" before the first picture). */
+  /** The picture's shape (width / height) as it is shown: 16:9 until a frame says otherwise. */
+  get pictureShape(): number {
+    return this.shape;
+  }
   get videoCodec(): string {
     return this.codec;
   }
@@ -1120,6 +1728,8 @@ export class RemotePlayStream {
    *  under a Linux app's 1080p picture): a few and the reader copies the whole coded frame, a
    *  few more and frames go as frames. */
   private planesShort = 0;
+  /** The copy modes tried after a short copy (nextPlaneMode), each once per picture start. */
+  private planesTried = new Set<PlaneMode>();
   /** How the last frame reached WebGL, for the log: "frame" (texImage2D) or "<format>-planes". */
   private input = "";
 
@@ -1357,6 +1967,7 @@ export class RemotePlayStream {
    *  The session and everyone else's stream go on; back on needs no restart (the engine sends
    *  the headers again and the next keyframe). */
   setPictureHere(on: boolean): void {
+    if (this.ended) return;
     if (on === this.pictureOn) return;
     this.pictureAsked = on;
     this.applyPicture(on);
@@ -1369,12 +1980,17 @@ export class RemotePlayStream {
   }
 
   private applyPicture(on: boolean): void {
+    // Over: nothing is opened again (a new AudioContext and the draw loop would outlive the
+    // stream, with nothing left to close them).
+    if (this.ended) return;
     if (on === this.pictureOn) return;
     this.pictureOn = on;
     if (on) {
       this.reopenPicture();
     } else {
       this.dropPicture();
+      // Paused here: no rumble plays while the picture is off, and none is left running.
+      this.stopRumble();
     }
     this.o.onPictureHere?.(on);
   }
@@ -1411,6 +2027,7 @@ export class RemotePlayStream {
   private reopenPicture(): void {
     this.planes = isTauriEnv() && isLinuxDesktop() ? new PlaneReader() : null;
     this.planesShort = 0;
+    this.planesTried.clear();
     this.openSound();
     this.ticking = true;
     this.schedule();
@@ -1502,8 +2119,21 @@ export class RemotePlayStream {
     this.watchHidden();
     let lastDecoded = 0;
     let lastBytes = 0;
+    // A hidden page's timers are slowed on purpose: not a stall.
+    this.stallTimer = window.setInterval(() => {
+      // The page is gone (a window torn down under a stream that was never stopped): no meter.
+      if (typeof document === "undefined") {
+        clearInterval(this.stallTimer);
+        return;
+      }
+      if (document.visibilityState === "hidden") this.stalls.pause();
+      else this.stalls.tick(performance.now());
+    }, StallMeter.EVERY_MS);
     this.statsTimer = window.setInterval(() => {
+      const stages = this.stages.summary(performance.now());
+      const softwareDecode = this.watchSoftwareDecode(stages.decode);
       this.o.onStats({
+        softwareDecode,
         soundBlocked: this.soundBlocked(),
         soundUnavailable: this.soundUnavailable,
         soundMissing: this.soundMissing,
@@ -1519,7 +2149,10 @@ export class RemotePlayStream {
         rttMs: this.rttMs,
         consoleRttMs: this.consoleRttMs,
         ps5Mbps: this.ps5Mbps,
-        stages: this.stages.summary(performance.now()),
+        sameUserInFront: this.sameUserInFront,
+        consoleFps: this.consoleFps,
+        pageSkips: this.pageSkips,
+        stages,
         decoderRestarts: this.decoderRestarts,
         ...this.lastLoss,
       });
@@ -1538,14 +2171,21 @@ export class RemotePlayStream {
    *  was held when it went away would stay held on the console until it comes back. */
   private watchHidden(): void {
     const away = () => {
-      if (document.visibilityState === "hidden") this.o.onHidden?.();
+      if (document.visibilityState === "hidden") {
+        this.o.onHidden?.();
+        this.stopRumble();
+      }
       this.sendPad();
     };
+    // The window left (another app in front): a rumble playing must not go on shaking the pad.
+    const blur = () => this.stopRumble();
     document.addEventListener("visibilitychange", away);
     window.addEventListener("pagehide", away);
+    window.addEventListener("blur", blur);
     this.hiddenOff = () => {
       document.removeEventListener("visibilitychange", away);
       window.removeEventListener("pagehide", away);
+      window.removeEventListener("blur", blur);
     };
   }
 
@@ -1712,6 +2352,7 @@ export class RemotePlayStream {
     h.minMs = n(s.minMs);
     h.corrMs = n(s.corrMs);
     h.trimmedMs = n(s.trimmedMs);
+    h.targetNowMs = n(s.targetMs);
   }
 
   private currentAudioHealth(): AudioHealth {
@@ -1843,6 +2484,8 @@ export class RemotePlayStream {
           host: this.o.host,
           regist_key: this.o.registKey,
           rp_key: this.o.rpKey,
+          // An older engine ignores this.
+          ...(this.o.accountId ? { account_id: this.o.accountId } : {}),
           width,
           height,
           fps: this.o.fps,
@@ -1865,10 +2508,17 @@ export class RemotePlayStream {
       );
       // Attaching turns the console's mic off in the engine: a page that has it on says so.
       if (this.micOn) ws.send(JSON.stringify({ mic: true }));
+      // The host's own chat and voice in their Play Room ride this socket (lib/room/hostRoom).
+      roomWs = ws;
+      roomTap?.attach(ws);
     };
     ws.onmessage = (m) => {
       if (ws !== this.ws) return;
-      if (typeof m.data === "string") return this.onStatus(m.data);
+      if (typeof m.data === "string") {
+        if (roomTap?.text(m.data)) return;
+        return this.onStatus(m.data);
+      }
+      if (roomTap?.binary(m.data as ArrayBuffer)) return;
       const recv = performance.now();
       const b = new Uint8Array(m.data as ArrayBuffer);
       const kind = b[0];
@@ -1892,7 +2542,10 @@ export class RemotePlayStream {
         const off = this.clock.offsetMs;
         this.onVideo(1, b.subarray(9), recv, off === null ? NaN : us / 1000 - off);
       }
-      else if (kind === 6) this.o.dualSense?.haptics(payload);
+      else if (kind === 6) {
+        this.feedback.haptics_received++;
+        this.o.dualSense?.haptics(payload);
+      }
       else if (kind === 3 || kind === 4) this.onAudio(kind, payload, m.data as ArrayBuffer);
     };
     // What a close means is decided in onclose; an error alone says nothing more.
@@ -1933,11 +2586,16 @@ export class RemotePlayStream {
     const wait = RECONNECT_WAITS_MS[Math.min(this.reconnectTry++, RECONNECT_WAITS_MS.length - 1)];
     this.reconnectTimer = window.setTimeout(() => {
       this.resetMedia();
+      // A new connection, maybe a restarted engine with a new clock: measure it afresh.
+      this.clock.reset();
       this.connect(true);
     }, wait);
   }
 
   private readonly tick = (): void => {
+    // The pad first: a frame's draw (the Linux app's, NewestFrame) can take a while.
+    this.sendPad();
+    this.drawNewest();
     if (this.outputPending) {
       // The browser shows what was drawn at this frame. A page that was hidden has no frames: a
       // wait that long is not drawing time.
@@ -1945,7 +2603,6 @@ export class RemotePlayStream {
       if (ms < 500) this.stages.add("draw", ms, performance.now());
       this.outputPending = 0;
     }
-    this.sendPad();
     this.schedule();
   };
 
@@ -1973,6 +2630,7 @@ export class RemotePlayStream {
     if (this.ended || this.ws) return;
     this.moved = false;
     this.resetMedia();
+    this.clock.reset();
     this.setPhase("starting");
     this.connect(true);
   }
@@ -1999,6 +2657,8 @@ export class RemotePlayStream {
     this.gaveUp = false;
     this.planesNext?.close();
     this.planesNext = null;
+    window.clearTimeout(this.newestTimer);
+    this.newest.drop();
     this.audioPipe?.reset();
     this.audioWorker?.postMessage({ reset: true });
     this.worklet?.port.postMessage({ reset: true });
@@ -2013,7 +2673,10 @@ export class RemotePlayStream {
     const input = inputEstimate({ pageRttMs: this.rttMs, consoleRttMs: this.consoleRttMs, stages });
     return (
       `${stagesLogText(stages)}; round trip to the engine ${ms(this.rttMs)}, engine to PS5 ${ms(this.consoleRttMs)}; ` +
-      `input ≈ ${ms(input)} + the game; PS5 report ${this.quality ? JSON.stringify(this.quality) : "none yet"}` +
+      `input ≈ ${ms(input)} + the game; ${flowLogText(this.consoleFps, this.pageSkips)}; ` +
+      `${pageLogText({ received: this.received, decoded: this.decoded, behindSkips: this.behindSkips, behindFrames: this.behindFrames, behindAvoided: this.backlog.avoided, frameFormat: this.frameFormat, stalls: this.stalls })}; ` +
+      `PS5 report ${this.quality ? JSON.stringify(this.quality) : "none yet"}; ` +
+      drawLogText(this.drawCost.summary(), this.drawOnTick ? this.newest.superseded : null) +
       this.mseLogText()
     );
   }
@@ -2096,7 +2759,18 @@ export class RemotePlayStream {
   sendPad(): void {
     const ws = this.ws;
     if (!ws || ws.readyState !== WebSocket.OPEN || !this.pictureOn) return;
-    const p = this.o.readPad();
+    const read = this.o.readPad();
+    // A tap of PS shorter than the console can see, or let go before it went out: kept down a
+    // moment (lib/psButton.ts), and sent again when it lets go.
+    const kept = this.psLatch.apply(read.buttons, performance.now());
+    const p = kept.buttons === read.buttons ? read : { ...read, buttons: kept.buttons };
+    if (kept.again !== null && kept.again > 0) {
+      if (this.psTimer) clearTimeout(this.psTimer);
+      this.psTimer = setTimeout(() => {
+        this.psTimer = null;
+        this.sendPad();
+      }, kept.again + 1);
+    }
     const s = JSON.stringify(p);
     if (s === this.lastPad) return;
     this.lastPad = s;
@@ -2104,9 +2778,11 @@ export class RemotePlayStream {
     if (from && from.key !== this.lastPadFrom) {
       this.lastPadFrom = from.key;
       ws.send(JSON.stringify({ pad: p, pad_from: from.value }));
-      return;
+    } else {
+      ws.send(JSON.stringify({ pad: p }));
     }
-    ws.send(JSON.stringify({ pad: p }));
+    // PS pressed again while the last tap was held out: that went out let go, this presses again.
+    if (kept.again === 0) this.sendPad();
   }
 
   /** Native keyboard & mouse (lib/kbmInput.ts): `{"kbm": …}` or a binary `[8][report]`. False
@@ -2155,7 +2831,41 @@ export class RemotePlayStream {
    *  a DualSense's haptics where they cannot be played (lib/dualSense.ts). */
   vibrate(strong: number, weak: number): void {
     if (!this.pictureOn || (this.o.rumble && !this.o.rumble())) return;
-    playRumble(this.o.gamepads?.() ?? navigator.getGamepads?.() ?? [], strong, weak);
+    this.rumbleOut(strong, weak, false);
+  }
+
+  /** One rumble level to the pads (sendRumble). `counted`: the console's own rumble, counted in
+   *  the session's record as played only where it really went to a pad. */
+  private rumbleOut(strong: number, weak: number, counted: boolean): void {
+    this.rumbling = strong > 0 || weak > 0;
+    const pads = this.o.gamepads?.() ?? navigator.getGamepads?.() ?? [];
+    if (counted && this.feedback.rumble_pads === undefined) {
+      const seen = rumblePads(pads);
+      this.feedback.rumble_pads = seen.pads;
+      this.feedback.rumble_actuators = seen.actuators;
+    }
+    void sendRumble(this.o.dualSense ?? this.o.padRumble, pads, strong, weak).then((path) => {
+      if (counted) {
+        this.feedback[`rumble_${path}`]++;
+        if (path !== "none") this.feedback.rumble_played++;
+      }
+      if (path === this.rumblePath || this.rumblePathLines >= 6) return;
+      this.rumblePath = path;
+      this.rumblePathLines++;
+      const seen = rumblePads(pads);
+      const where =
+        path === "hid"
+          ? "written to the DualSense by the app"
+          : path === "browser"
+            ? `played through the browser's vibration (${seen.actuators} of ${seen.pads} pads can vibrate: ${seen.names || "none"})`
+            : `played nowhere: no pad here can vibrate (${seen.pads} pads${seen.names ? `: ${seen.names}` : ""})`;
+      log.info("remote-play", `rumble: ${where}${this.o.dualSense ? " (DualSense mode)" : ""}`);
+    });
+  }
+
+  /** Stop the motors (the stream paused, the window was left, the page went away). */
+  private stopRumble(): void {
+    if (this.rumbling) this.rumbleOut(0, 0, false);
   }
 
   /** One `[5][Opus packet]` mic frame; dropped while the socket is down. */
@@ -2189,19 +2899,42 @@ export class RemotePlayStream {
       if (!ws || ws.readyState !== WebSocket.OPEN) stopEngineSession(this.o.host);
       return;
     }
-    ws.send(JSON.stringify({ stop: true }));
+    ws.send(JSON.stringify(stopMessage()));
     window.setTimeout(() => ws.close(), 3000);
   }
 
   private finish(): void {
     if (this.ended) return;
     this.ended = true;
+    this.stopRumble();
     if (this.diag) {
       if (!this.mseAudio && !this.mseSound && !(this.wasmAudio && !this.soundUnavailable)) {
         this.diag.set({ audio_path: this.soundUnavailable ? "none" : this.audioHealth.path });
       }
-      this.diag.set({ frames_decoded: this.decoded });
+      this.diag.set({
+        frames_decoded: this.decoded,
+        frames_received: this.received,
+        behind_skips: this.behindSkips,
+        behind_frames: this.behindFrames,
+        behind_avoided: this.backlog.avoided,
+        frame_format: this.frameFormat,
+        ...(this.decodeFacts
+          ? { decode_facts: { ...this.decodeFacts, ...(this.drawOnTick ? { frames_superseded: this.newest.superseded } : {}) } }
+          : {}),
+        picture_input: this.input || null,
+        page_stalls: { over_ms: StallMeter.STALL_MS, count: this.stalls.stalls, longest_ms: Math.round(this.stalls.longestMs), total_ms: Math.round(this.stalls.totalMs) },
+      });
       this.diag.end(this.endReason ?? (this.stopping ? "stopped" : this.engineEnded ? "ended" : "closed"));
+      // The controller effects: what came, and (the desktop app) what its readers did with it.
+      const diag = this.diag;
+      const fed = { dualsense: !!this.o.dualSense, ...this.feedback };
+      diag.set({ pad_feedback: fed });
+      // Taken again once the readers answer: a rumble's path is known only once its write is
+      // answered, which may be after the end.
+      void this.o.padStats?.().then(
+        (native) => native && diag.set({ pad_feedback: { dualsense: !!this.o.dualSense, ...this.feedback, native } }),
+        () => {},
+      );
     }
     this.stopMse();
     this.stopMseAudio();
@@ -2213,8 +2946,12 @@ export class RemotePlayStream {
       // That window is gone.
     }
     window.clearInterval(this.statsTimer);
+    window.clearInterval(this.stallTimer);
     window.clearTimeout(this.reconnectTimer);
     window.clearTimeout(this.glLostTimer);
+    if (this.psTimer) clearTimeout(this.psTimer);
+    this.psTimer = null;
+    this.psLatch.reset();
     if (this.decoded) {
       log.info(
         "remote-play",
@@ -2243,6 +2980,7 @@ export class RemotePlayStream {
       host?: string;
       rumble?: [number, number];
       light?: [number, number, number];
+      pad_player?: number;
       pong?: unknown;
       engine_us?: unknown;
       triggers?: { left: number[]; right: number[] };
@@ -2255,6 +2993,8 @@ export class RemotePlayStream {
       snapshot?: unknown;
       reason?: unknown;
       guest_picked?: unknown;
+      same_user?: unknown;
+      same_user_in_front?: unknown;
       picture?: unknown;
     };
     try {
@@ -2286,19 +3026,30 @@ export class RemotePlayStream {
       return;
     }
     if (s.rumble) {
+      this.feedback.rumble_received++;
       if (!this.pictureOn || (this.o.rumble && !this.o.rumble())) return;
-      playRumble(this.o.gamepads?.() ?? navigator.getGamepads?.() ?? [], s.rumble[0], s.rumble[1]);
+      this.rumbleOut(s.rumble[0], s.rumble[1], true);
       return;
     }
     if (s.light) {
+      this.feedback.light_received++;
+      if (Array.isArray(s.light)) this.feedback.light_last = `#${s.light.map((v) => (Number(v) & 255).toString(16).padStart(2, "0")).join("")}`;
+      // Not while the controller is not played here (as rumble).
+      if (this.pictureOn && this.o.padLight?.light(s.light)) this.feedback.light_sent++;
       this.o.onLight?.(s.light);
       return;
     }
+    if (typeof s.pad_player === "number") {
+      this.o.padLight?.player?.(s.pad_player);
+      return;
+    }
     if (s.triggers) {
+      this.feedback.triggers_received++;
       this.o.dualSense?.triggers(s.triggers.left, s.triggers.right);
       return;
     }
     if (s.ds_intensity) {
+      this.feedback.intensity_received++;
       this.o.dualSense?.intensity(s.ds_intensity[0], s.ds_intensity[1]);
       return;
     }
@@ -2344,6 +3095,10 @@ export class RemotePlayStream {
         this.consoleRttMs = typeof st.console_rtt_ms === "number" && Number.isFinite(st.console_rtt_ms) ? st.console_rtt_ms : null;
         if (st.quality && typeof st.quality === "object") this.quality = st.quality;
         this.ps5Mbps = ps5SendMbps(st);
+        this.sameUserInFront = s.same_user_in_front === true;
+        const numOrNull = (v: unknown) => (typeof v === "number" && Number.isFinite(v) ? v : null);
+        this.consoleFps = numOrNull(st.frames);
+        this.pageSkips = numOrNull(st.page_skips);
         if (this.audioMs > 0) this.soundEverPlayed = true;
         const silent = num(st.audio_frames_total) === 0 || !this.soundEverPlayed;
         this.silentSeconds = num(st.frames) > 0 && silent && this.pictureOn ? this.silentSeconds + 1 : 0;
@@ -2369,7 +3124,14 @@ export class RemotePlayStream {
           // says which player when one was picking a user on the TV).
           const p = s.guest_picked;
           const guestPicked = typeof p === "number" && p >= 2 && p <= 4 ? p : undefined;
-          this.o.onError({ code: "console_ended", detail: why, ...(guestPicked ? { guestPicked } : {}) });
+          // Or the stream's own PS5 user is the one in front on the console now (#1041).
+          const sameUser = sameUserOf(s.same_user);
+          this.o.onError({
+            code: "console_ended",
+            detail: why,
+            ...(guestPicked ? { guestPicked } : {}),
+            ...(sameUser && !guestPicked ? { sameUser } : {}),
+          });
         }
         break;
       }
@@ -2415,16 +3177,31 @@ export class RemotePlayStream {
       return;
     }
     this.bytes += payload.length;
+    this.received++;
     // No WebCodecs, and the media player not started yet (see `openVideo`): nothing takes frames.
     if (typeof EncodedVideoChunk === "undefined") return;
     const key = isKeyframe(payload, this.hevc);
-    // Behind: old pictures are no use to someone playing. Skip to a keyframe.
+    // Behind, and staying behind (BacklogGate): old pictures are no use to someone playing.
+    // Skip to a keyframe, and ask the console for one now.
     const backlog = this.o.lowLatency ? VIDEO_BACKLOG_LOW_LATENCY : VIDEO_BACKLOG;
-    if (!key && this.video && this.video.decodeQueueSize > backlog) {
-      this.sawKey = false;
-      this.ws?.send(JSON.stringify({ keyframe: true }));
+    if (!key && this.video) {
+      const waiting = this.video.decodeQueueSize;
+      if (!this.sawKey) {
+        // Already waiting for a keyframe: nothing goes in, so there is nothing to judge.
+        this.backlog.reset();
+        if (waiting > backlog) this.ws?.send(JSON.stringify({ keyframe: true }));
+      } else if (this.backlog.check(waiting, backlog, performance.now())) {
+        this.behindSkips++;
+        this.behind = true;
+        this.sawKey = false;
+        this.ws?.send(JSON.stringify({ keyframe: true }));
+      }
     }
-    if (!this.sawKey && !key) return;
+    if (!this.sawKey && !key) {
+      if (this.behind) this.behindFrames++;
+      return;
+    }
+    this.behind = false;
     this.sawKey = true;
     let data = payload;
     if (!this.hevc && !this.annexB) {
@@ -2531,6 +3308,21 @@ export class RemotePlayStream {
       if (held) this.pictureHolds--;
       held = false;
     };
+  }
+
+  /** The newest decoded frame, drawn now (the animation frame, or the fallback timer). */
+  private readonly drawNewest = (): void => {
+    window.clearTimeout(this.newestTimer);
+    const f = this.newest.take();
+    if (f) this.timedDraw(f);
+  };
+
+  /** drawFrame, its time kept for the report (the planes path's copy is asynchronous: only the
+   *  part on this call is in it). */
+  private timedDraw(frame: VideoFrame): void {
+    const t0 = performance.now();
+    this.drawFrame(frame);
+    this.drawCost.add(performance.now() - t0);
   }
 
   private drawFrame(frame: VideoFrame): void {
@@ -2650,13 +3442,18 @@ export class RemotePlayStream {
         if (!planes.complete) {
           if (++this.planesShort >= 3) {
             this.planesShort = 0;
-            const what = `${planes.format} ${planes.w}x${planes.h} (coded ${frame.codedWidth}x${frame.codedHeight})`;
-            if (reader.mode === "visible" && PlaneReader.codedDiffers(frame)) {
-              log.warn("remote-play", `picture: copying the frame's ${what} planes left the last rows empty: copying the whole coded frame`);
-              reader.mode = "coded";
+            const what = `${planes.format} ${planes.w}x${planes.h} (coded ${frame.codedWidth}x${frame.codedHeight}, ${reader.mode} copy, row strides ${planes.layout.map((l) => l.stride).join("/")})`;
+            const rows = writtenRowsText(planes.written);
+            const next = nextPlaneMode(reader.mode, PlaneReader.codedDiffers(frame), planes.w, this.planesTried);
+            if (next) {
+              const how = next === "coded" ? "copying the whole coded frame" : `copying into ${PADDED_STRIDE_ALIGN}-byte rows`;
+              log.warn("remote-play", `picture: copying the frame's ${what} planes left the last rows empty (${rows}): ${how}`);
+              this.planesTried.add(next);
+              reader.mode = next;
               frame.close();
             } else {
-              log.warn("remote-play", `picture: copying the frame's ${what} planes left the last rows empty: drawing frames as they are`);
+              log.warn("remote-play", `picture: copying the frame's ${what} planes left the last rows empty (${rows}): drawing frames as they are`);
+              this.diag?.fallback(`plane copy short at ${planes.w}x${planes.h} (${rows}): frames drawn as they are`);
               this.planes = null;
               this.drawFrame(frame);
             }
@@ -2677,7 +3474,7 @@ export class RemotePlayStream {
           this.glFailed(String(e));
           return;
         }
-        this.input = `${planes.format.toLowerCase()}-planes${reader.mode === "coded" ? "-coded" : ""}`;
+        this.input = `${planes.format.toLowerCase()}-planes${reader.mode === "visible" ? "" : `-${reader.mode}`}`;
         this.checkSlow(t0, tools);
         this.drawn(fw, fh, out, fw / band);
         frame.close();
@@ -2733,6 +3530,7 @@ export class RemotePlayStream {
   private drawn(fw: number, fh: number, out: { w: number; h: number }, shape: number): void {
     this.frameSeq++;
     this.frameAt = Date.now();
+    this.frameH = fh;
     if (this.frameWaiters.size) for (const w of [...this.frameWaiters]) w();
     // The shape on its own too: upscaled, the canvas keeps the box's size while Crop to 21:9
     // changes the shape.
@@ -2750,6 +3548,92 @@ export class RemotePlayStream {
   private endDecoderStart(): void {
     this.decoderStart?.end();
     this.decoderStart = null;
+  }
+
+  /** The decoded frames' pixel format, kept for the bug report and logged when it changes (the
+   *  first few times: a decoder restart may change it, nothing should change it per frame). */
+  private noteFrameFormat(format: string | null | undefined): void {
+    const f = format || "opaque";
+    if (f === this.frameFormat) return;
+    this.frameFormat = f;
+    // The Linux app: NV12 is the graphics card at work, which the crash recovery takes into
+    // account (#996).
+    noteHardwarePicture(f);
+    if (this.frameFormatChanges++ >= 8) return;
+    this.diag?.set({ frame_format: f });
+    // The Linux app: which GStreamer decoder WebKit really took, since it accepts prefer-hardware
+    // whatever it then uses (#996). Elsewhere the probe is null and the asked path stands.
+    const cfg = this.lastVideoCfg;
+    const diag = this.diag;
+    void linuxVideoProbe().then((p) => {
+      const path = seenWebcodecsPath(cfg?.hardwareAcceleration, gstHardwareFor(p, cfg?.codec));
+      if (p) diag?.set({ video_path: path });
+      const dec = gstDecoderFor(p, cfg?.codec);
+      log.info("remote-play", `video frames come out of the decoder as ${f} (${path}${dec ? `, GStreamer's ${dec}` : ""})`);
+    });
+  }
+
+  /** A decoder was configured: the report's `video_path` says what it asked for at once, then,
+   *  in the Linux app, what GStreamer really decodes with (#996). Done on every configure, so a
+   *  decoder rebuilt with frames of the same format is labelled as its log line says (the
+   *  frame-format line alone is written only when the format changes). The session's decoder
+   *  facts (GPU, VA-API, GStreamer's pick) are logged once. */
+  private noteVideoPath(cfg: VideoDecoderConfig): void {
+    const diag = this.diag;
+    diag?.set({ video_path: webcodecsPath(cfg.hardwareAcceleration) });
+    void linuxVideoProbe().then((p) => {
+      if (this.lastVideoCfg !== cfg) return;
+      this.gstHardware = gstHardwareFor(p, cfg.codec);
+      const path = seenWebcodecsPath(cfg.hardwareAcceleration, this.gstHardware);
+      if (p) diag?.set({ video_path: path });
+      if (this.decodeFacts) return;
+      this.decodeFacts = {
+        gpu: probeWebgl2()?.renderer ?? null,
+        ...probeFacts(p),
+        decode_p50: null,
+        decode_p95: null,
+        frame_budget_ms: Math.round(frameBudgetMs(this.o.fps) * 10) / 10,
+        software_note: null,
+      };
+      log.info("remote-play", decodeFactsLine(this.decodeFacts, cfg.codec, path));
+    });
+  }
+
+  /** Once a second: decode time against the frame budget, and whether the picture is decoded on
+   *  the processor where that can stutter (#996). The reason is raised once per session. */
+  private watchSoftwareDecode(decode: { p50: number; p95: number } | null | undefined): SoftwareDecode | null {
+    if (this.mse || !this.decoded) return this.softwareNote;
+    if (decode && this.decodeFacts) {
+      this.decodeFacts.decode_p50 = Math.round(decode.p50 * 10) / 10;
+      this.decodeFacts.decode_p95 = Math.round(decode.p95 * 10) / 10;
+    }
+    const draw = this.drawCost.summary();
+    if (draw && this.decodeFacts) {
+      this.decodeFacts.draw_p50 = Math.round(draw.p50 * 10) / 10;
+      this.decodeFacts.draw_p95 = Math.round(draw.p95 * 10) / 10;
+    }
+    if (this.decodeFacts && this.drawOnTick) this.decodeFacts.frames_superseded = this.newest.superseded;
+    this.slowTicks = decodeOverBudget(decode?.p95, this.o.fps) ? this.slowTicks + 1 : 0;
+    // Only where the probe answers (the Linux app): elsewhere the system picks its own decoder,
+    // and the note's advice is for Linux.
+    if (this.softwareNote || this.gstHardware === null) return this.softwareNote;
+    const why = softwareDecodeReason({
+      hardware: this.gstHardware,
+      frameFormat: this.frameFormat,
+      height: this.frameH || this.o.height,
+      slowTicks: this.slowTicks,
+    });
+    if (!why) return null;
+    this.softwareNote = why;
+    if (this.decodeFacts) this.decodeFacts.software_note = why;
+    const budget = frameBudgetMs(this.o.fps).toFixed(1);
+    log.warn(
+      "remote-play",
+      why === "software"
+        ? `the picture is decoded on the processor (${this.frameFormat ?? "?"} frames, ${this.frameH || this.o.height}p): told the player`
+        : `decoding takes longer than a frame (p95 ${decode ? decode.p95.toFixed(1) : "?"} ms, budget ${budget} ms, ${this.slowTicks} s in a row): told the player`,
+    );
+    return why;
   }
 
   private openVideo(): void {
@@ -2789,10 +3673,16 @@ export class RemotePlayStream {
         this.waitingSince = 0;
         this.rebuilds = 0;
         this.gaveUp = false;
+        this.noteFrameFormat(decoded.format);
         const frame = this.withRealVisibleRect(decoded);
         // Decoding has to go on (the next frames build on this one); showing it does not.
         if (this.pictureUnseen()) frame.close();
-        else this.drawFrame(frame);
+        else if (this.drawOnTick) {
+          if (this.newest.put(frame)) {
+            window.clearTimeout(this.newestTimer);
+            this.newestTimer = window.setTimeout(this.drawNewest, NEWEST_FRAME_FALLBACK_MS);
+          }
+        } else this.timedDraw(frame);
         this.outputPending = now;
         this.decoded++;
       },
@@ -2842,7 +3732,7 @@ export class RemotePlayStream {
       this.lastVideoCfg = cfg;
       try {
         video.configure(cfg);
-        this.diag?.set({ video_path: webcodecsPath(cfg.hardwareAcceleration) });
+        this.noteVideoPath(cfg);
         this.videoDecoderEvent("configure");
       } catch (e) {
         this.videoDecoderEvent("configure_error", String(e));

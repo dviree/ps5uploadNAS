@@ -7,7 +7,8 @@
 //! the server runs inside the app process). The `windows_subsystem`
 //! console suppression lives on the binary (`main.rs`), not here.
 //!
-//! Listens on 0.0.0.0:19113 by default (set PS5UPLOAD_ENGINE_PORT env var to override). Peers
+//! Listens on 0.0.0.0:19113 by default (set PS5UPLOAD_ENGINE_PORT env var to override, and
+//! PS5UPLOAD_BIND_LOOPBACK=1 for 127.0.0.1 only, as tests that start the binary do). Peers
 //! are gated by the `loopback_guard` middleware: loopback and the IPs in PS5UPLOAD_ALLOW_IP
 //! (comma-separated, for remote clients) reach everything; any other peer only the few routes
 //! `loopback_allows` names. PS5 address defaults to 192.168.137.2 (set PS5_ADDR to override).
@@ -15,14 +16,17 @@
 //! The API is the route table in `build_app`, plus the sub-routers it merges.
 
 mod activity;
+// Thanks & Support for PS5Upload Play and Minion: GET /api/support (public, from the client's data).
 mod ampr_emu_api;
 mod ampr_index_api;
 mod ampr_trace;
 mod api_errors;
+mod api_types;
 mod app_dump_api;
 mod app_icon;
 #[cfg(test)]
 mod archive_build_tests;
+mod archive_choose;
 mod archive_free;
 mod archive_tree;
 mod ava1_api;
@@ -34,14 +38,18 @@ mod collection;
 mod collection_api;
 mod collection_check_api;
 mod collection_tidy_api;
+mod console_automation_api;
 mod console_backup;
 mod console_cleanup_api;
+mod console_download;
 mod console_files_api;
 mod console_move;
+mod console_pad;
 mod console_payload;
 mod console_read;
 mod console_shares_api;
 mod console_snapshot;
+mod console_sync_api;
 mod console_tasks_api;
 mod console_tools_api;
 mod consoles_api;
@@ -61,9 +69,11 @@ mod fakelibs_api;
 mod fan_boost;
 mod ffmpeg_tool;
 mod folder_build;
+mod folder_sizes;
 mod fpkg_api;
 mod fpkg_firmware;
 mod frame_decode;
+mod game_doctor;
 mod game_fps_api;
 mod games_api;
 mod golive_dest;
@@ -71,8 +81,12 @@ mod golive_ffmpeg;
 mod helper_copies_api;
 mod helper_mirror;
 mod helper_send;
+mod helper_silence;
 mod helper_stop;
+mod home_restart_api;
 mod host_guard;
+mod https_serve;
+mod hub_status;
 mod icon_cache;
 mod image_browse;
 mod image_build;
@@ -80,10 +94,21 @@ mod image_edit_in_place;
 mod inspect;
 mod install;
 mod join;
+mod join_chat;
+mod join_comms;
+mod join_friends;
+mod join_history;
+mod join_lang;
+mod join_names;
 mod join_net;
+mod join_room;
+mod join_route;
+mod join_test_guest;
+mod join_voice;
 mod link;
 mod link_drops;
 mod link_lz4;
+mod local_access;
 mod local_fs;
 mod log_dedup;
 mod log_levels;
@@ -103,23 +128,33 @@ mod ops;
 mod pad_link;
 mod payload_updates_api;
 mod payloads_api;
+#[cfg(test)]
+mod perf_probe;
 mod pkg_install;
 mod pkg_name_api;
 mod pkg_sidecar;
+mod play_app;
+mod play_app_install;
+mod play_discovery;
 mod pldmgr_api;
 mod profile_image;
 mod ps2_saves;
+mod public_limit;
 mod queue_api;
 mod remote;
 mod remote_download;
 mod remote_pkg;
 mod remove_backport;
+mod room_art;
+mod room_seal;
+mod rp_dev_replay;
 mod rp_diag;
 mod rp_golive;
 mod rp_keyboard;
 mod rp_live_ts;
 mod rp_replay;
 mod rp_stream_api;
+mod rp_user_watch;
 mod save_backup;
 mod save_backup_console;
 mod save_backup_pass;
@@ -129,23 +164,33 @@ mod save_copy;
 mod save_folders;
 mod save_layout;
 mod save_sync;
+mod save_sync_auto;
+mod save_sync_console;
 mod self_host;
 mod server_out;
 mod settings_api;
 mod settings_backup;
+mod settings_store;
 mod share;
 mod shared_state;
 mod source_removal;
+mod space_check;
 mod state_io;
+mod support_api;
 mod tailnet_api;
 mod tailnet_discover;
 pub(crate) mod tailnet_engine;
+mod tailnet_guest;
 pub(crate) mod tailnet_system;
 mod telemetry;
 mod title_restore_api;
+mod together_guard;
 mod trophy_fix_routes;
+mod unfinished_api;
 mod uninstall_source;
 mod unpack_packs;
+mod usbnet_api;
+pub(crate) mod usbnet_engine;
 mod vinput_api;
 mod wake_login_api;
 mod web_pages;
@@ -167,6 +212,8 @@ mod ava1_only_tests;
 mod event_hooks_tests;
 #[cfg(test)]
 mod queue_api_tests;
+#[cfg(test)]
+mod together_guard_tests;
 
 use axum::http::HeaderMap;
 use axum::{
@@ -609,6 +656,7 @@ fn extract_payload_error(err: &anyhow::Error) -> (Option<String>, Option<String>
 }
 
 pub(crate) use ps5upload_convert_core::lz4_packs;
+pub(crate) use ps5upload_convert_core::plain_emulator;
 /// Sum file sizes recursively under `root`. Used by transfer_dir_handler
 /// to pre-compute `total_bytes` for progress rendering — transfer_dir
 /// itself walks too but doesn't expose the total before sending starts,
@@ -935,15 +983,33 @@ fn loopback_allows(cfg: &LoopbackGuardConfig, peer: std::net::IpAddr, path: &str
         // A friend joining Play Together (join.rs): the guest page and its socket, which checks
         // the invite or the resume token itself. The rest of /api/join is the host's.
         || path == "/join"
+        // …and its other languages, one small file each (join_lang.rs): exactly those names.
+        || join_lang::is_lang_path(path)
         || path == "/api/join/ws"
+        // PS5Upload Play on the host's PS5 (play_app.rs): its socket, which checks the app's
+        // token itself and tells an app without one only that the engine is there.
+        || path == "/api/play/app"
         // …and an internet invite's signalling straight to this engine (join_net/local_signal),
         // for this engine's own rooms only: the guest still checks the certificate and the key.
         || path == "/api/join/signal"
+        // …and the checks socket a guest's app measures each way to this engine with before it
+        // joins and, gently, while it plays (join_route.rs): echoes only, no guest state.
+        || path == "/api/join/probe"
+        // …and a Play Room's preview (Details before joining, join_room_api.rs): what the host
+        // chose to show, never an address; rate-limited per address.
+        || path == "/api/join/preview"
+        // …and PS5Upload Play on a PS5 joining a friend's internet room through this engine
+        // (join_net/bridge.rs): it must be reachable from LAN peers (the PS5). It reaches only
+        // the hub in the settings and the engine answering there, checked against the link's
+        // fingerprint; a few at once per address.
+        || path == "/api/join/bridge"
         // A friend receiving a Share (share/mod.rs) on the home network: the page and its
         // socket, which serves only what the sender allowed. The rest of /api/share is the
         // sender's.
         || path == "/share"
         || path == "/api/share/ws"
+        // Thanks & Support (support_api.rs): public names and links for PS5Upload Play on the PS5.
+        || path == "/api/support"
         || peer.is_loopback()
         || allow_rules_contain(&cfg.allowed_ips, peer)
 }
@@ -1640,7 +1706,9 @@ fn attach_live_notes(cfg: &mut TransferConfig, job_id: Uuid) {
 
 /// Adds a running job's live notes to its snapshot JSON: `phase` (`"skipping"` with
 /// `skip_done_bytes` / `skip_total_bytes`), `bottleneck` (AVA1's word), `settling`,
-/// `verifying` (the console reads its last large files back, #783) and, once the console has
+/// `verifying` (the console reads its last large files back, #783), `link` (`usb` with
+/// `link_mbps`, or `console`: which of the console's links the job's session went through, only
+/// for a console that has reported a USB Ethernet adapter) and, once the console has
 /// every byte, `all_sent_ms` / `console_quiet_ms` (#873). Fields
 /// that do not apply are absent, so the client shows nothing for them. A snapshot that is not
 /// `running` is returned as it is.
@@ -1713,6 +1781,18 @@ pub(crate) fn merge_live_notes(
             {
                 o.insert("route_reason".into(), why.into());
             }
+        }
+        _ => {}
+    }
+    // Which of the console's links the job's session went through, only for a console that
+    // has reported a USB Ethernet adapter: `usb` with its speed, or `console` (its own address).
+    match n.link.load(Relaxed) {
+        ps5upload_core::transfer::LIVE_LINK_USB => {
+            o.insert("link".into(), "usb".into());
+            o.insert("link_mbps".into(), n.link_mbps.load(Relaxed).into());
+        }
+        ps5upload_core::transfer::LIVE_LINK_CONSOLE => {
+            o.insert("link".into(), "console".into());
         }
         _ => {}
     }
@@ -2163,6 +2243,12 @@ struct TransferDirReq {
     /// exact name its kept name stands for (`ps5upload_core::host_names`, #729).
     #[serde(default)]
     unescape_names: bool,
+    /// Takes up the console's unfinished upload `tx_id` from `src_dir`, which may be another
+    /// folder than the one it started from (#1120, `GET /api/transfer/unfinished`): the files
+    /// must have the same paths and sizes, each is hashed here, and the console keeps only what
+    /// matches. `dest_root` is ignored: the upload goes where it was going.
+    #[serde(default)]
+    recover: bool,
 }
 
 /// Upload a `.zip`'s contents, decompressing on the host so files land
@@ -2227,6 +2313,7 @@ async fn ps5_to_ps5_handler(
         return helper_stop::stopping_refusal();
     };
     let busy = (from_busy, to_busy);
+    folder_sizes::changed(&req.to, &[&req.dest]);
     let route_options = {
         let mode = match ps5upload_ava1::c2c::RouteMode::parse(req.route.as_deref()) {
             Ok(m) => m,
@@ -2751,10 +2838,7 @@ async fn ps5_list_dir(
             .and_then(|inner| inner);
     match result {
         Ok(v) => (StatusCode::OK, Json(v)).into_response(),
-        Err(e) => {
-            let msg = format!("{e:#}");
-            json_err(list_dir_error_status(&msg), msg).into_response()
-        }
+        Err(e) => api_types::payload_error(list_dir_error_status(&format!("{e:#}")), &e),
     }
 }
 
@@ -2915,6 +2999,8 @@ async fn ps5_fs_delete(
     let Some(busy) = helper_stop::try_enter(&addr) else {
         return helper_stop::stopping_refusal();
     };
+    // Our own write there: the folder sizes it touches are no longer right (#974).
+    folder_sizes::changed(&addr, &[&req.path]);
     let path = req.path;
     let op_id = req.op_id;
     let started = std::time::Instant::now();
@@ -2982,7 +3068,7 @@ async fn ps5_fs_delete(
                 "fs_delete failed: {path_for_log} in {} ms: {e}",
                 started.elapsed().as_millis()
             );
-            json_err(StatusCode::BAD_GATEWAY, format!("{e:#}")).into_response()
+            api_types::payload_error(StatusCode::BAD_GATEWAY, &e)
         }
     }
 }
@@ -3003,6 +3089,8 @@ async fn ps5_fs_unpack(
     let Some(busy) = helper_stop::try_enter(&addr) else {
         return helper_stop::stopping_refusal();
     };
+    // Our own write there: the folder sizes it touches are no longer right (#974).
+    folder_sizes::changed(&addr, &[&req.path]);
     let (path, op_id) = (req.path, req.op_id);
     let started = std::time::Instant::now();
     crate::log_at!(
@@ -3063,6 +3151,10 @@ struct FsExtractReq {
     /// Top-level entries to rename (`to`) or leave out (`to` empty or absent) while extracting.
     #[serde(default)]
     top: Vec<FsExtractTop>,
+    /// Delete the archive as it is unpacked (opt-in; the archive can't be used again). With
+    /// `list`, only how that would go (`free` in the answer).
+    #[serde(default)]
+    free: bool,
     #[serde(default)]
     op_id: u64,
 }
@@ -3074,12 +3166,21 @@ struct FsExtractTop {
     to: Option<String>,
 }
 
-/// POST /api/ps5/fs/extract `{addr, path, dest, password?, merge?, replace?, list?, top?, op_id}`
+/// POST /api/ps5/fs/extract `{addr, path, dest, password?, merge?, replace?, list?, top?, free?, op_id}`
 /// — extract an archive on the console into `dest` there (the helper's extractor payload does the
 /// decoding). Progress and cancel go through `op-status`/`op-cancel` with the same `op_id`. 200
 /// `{ok, path, files, dirs, bytes, skipped, unsafe, links}`; 409 when cancelled; 502 with the
 /// helper's cause otherwise (`fs_extract_password_required`, `fs_extract_no_space: ...`, ...).
 /// The password is never logged.
+///
+/// `free: true` deletes the archive as it is unpacked, so the game needs about its own size of
+/// free space: a set of parts (`.part1.rar`, `.7z.001`, ...) is checked whole first, then each part
+/// goes once everything in it is out and on the drive; anything else goes once the unpack is done.
+/// The answer adds `parts_freed`, `bytes_freed`. A failure after a part went is 502
+/// `fs_extract_partly_freed: <freed> <left> <first part left> | <folder kept> | <cause>`: the
+/// folder is kept and the parts left are renamed `.partial-deleted`. With `list`, the answer adds
+/// `free: {mode: "parts"|"end"|"", parts, archive_bytes, unpacked, peak, same_drive, known, why,
+/// saves}` (`saves`: how much less free space it needs than without freeing).
 ///
 /// "Extract here" (#891): `list: true` only reads the archive's top-level names and answers
 /// `{ok, path, listed: true, top: [names], top_dirs: [the folders among them], top_more}` (`dest` is the folder, `merge` false: a
@@ -3098,6 +3199,8 @@ async fn ps5_fs_extract(
     let Some(busy) = helper_stop::try_enter(&addr) else {
         return helper_stop::stopping_refusal();
     };
+    // Our own write there: the folder sizes it touches are no longer right (#974).
+    folder_sizes::changed(&addr, &[&req.dest]);
     let op_id = req.op_id;
     let pairs: Vec<(String, String)> = req
         .top
@@ -3118,18 +3221,20 @@ async fn ps5_fs_extract(
         replace: req.replace && !list,
         list,
         top: if list { None } else { top },
+        free_archive: req.free,
     };
     let started = std::time::Instant::now();
     crate::log_at!(
         Info,
         "files",
-        "fs_extract: addr={addr} path={} dest={} merge={} replace={} list={} renames={} password={} op_id={op_id}",
+        "fs_extract: addr={addr} path={} dest={} merge={} replace={} list={} renames={} free={} password={} op_id={op_id}",
         x.path,
         x.dest,
         x.merge,
         x.replace,
         x.list,
         pairs.len(),
+        x.free_archive,
         x.password.is_some()
     );
     let path_for_log = x.path.clone();
@@ -3150,15 +3255,20 @@ async fn ps5_fs_extract(
                 return json_err(StatusCode::NOT_IMPLEMENTED, "fs_extract_list_unsupported")
                     .into_response();
             }
-            Json(serde_json::json!({
+            let mut out = serde_json::json!({
                 "ok": true,
                 "path": done.path,
                 "listed": true,
                 "top": done.top_names(),
                 "top_dirs": done.top_dir_names(),
                 "top_more": done.top_more,
-            }))
-            .into_response()
+            });
+            if let Some(plan) = &done.free {
+                let mut p = serde_json::to_value(plan).unwrap_or_default();
+                p["saves"] = plan.saves().into();
+                out["free"] = p;
+            }
+            Json(out).into_response()
         }
         Ok(done) => {
             crate::log_at!(Info, "files",
@@ -3171,6 +3281,11 @@ async fn ps5_fs_extract(
                 done.links,
                 started.elapsed().as_millis()
             );
+            if done.parts_freed > 0 {
+                crate::log_at!(Info, "files",
+                    "fs_extract: freed {} part(s), {} bytes, of {path_for_log} ({} could not be deleted)",
+                    done.parts_freed, done.bytes_freed, done.free_not_removed);
+            }
             Json(serde_json::json!({
                 "ok": true,
                 "path": done.path,
@@ -3180,6 +3295,9 @@ async fn ps5_fs_extract(
                 "skipped": done.skipped,
                 "unsafe": done.unsafe_entries,
                 "links": done.links,
+                "parts_freed": done.parts_freed,
+                "bytes_freed": done.bytes_freed,
+                "free_not_removed": done.free_not_removed,
             }))
             .into_response()
         }
@@ -3206,6 +3324,8 @@ async fn ps5_fs_move(
     let Some(busy) = helper_stop::try_enter(&addr) else {
         return helper_stop::stopping_refusal();
     };
+    // Our own write there: the folder sizes it touches are no longer right (#974).
+    folder_sizes::changed(&addr, &[&req.from, &req.to]);
     let from = req.from;
     let to = req.to;
     let started = std::time::Instant::now();
@@ -3299,6 +3419,8 @@ async fn ps5_fs_copy(
     let Some(busy) = helper_stop::try_enter(&addr) else {
         return helper_stop::stopping_refusal();
     };
+    // Our own write there: the folder sizes it touches are no longer right (#974).
+    folder_sizes::changed(&addr, &[&req.to]);
     let from = req.from;
     let to = req.to;
     let started = std::time::Instant::now();
@@ -3452,12 +3574,28 @@ struct AppLaunchReq {
     #[serde(alias = "console", alias = "host")]
     addr: Option<String>,
     title_id: String,
+    /// Go ahead even though friends are playing through Play Together (together_guard.rs).
+    #[serde(default, deserialize_with = "together_guard::de_confirm")]
+    confirm_friends: bool,
 }
 
-async fn ps5_app_launch(Json(req): Json<AppLaunchReq>) -> impl IntoResponse {
+/// Launch an installed title on the console.
+///
+/// A launch replaces the game running now: with friends playing through Play Together, 409
+/// `friends_playing` unless confirmed (together_guard.rs).
+async fn ps5_app_launch(
+    headers: HeaderMap,
+    Query(confirm): Query<together_guard::ConfirmQuery>,
+    Json(req): Json<AppLaunchReq>,
+) -> axum::response::Response {
     let Some(addr) = required_console_addr(req.addr) else {
         return missing_console_addr();
     };
+    if let Some(r) =
+        together_guard::check(Some(&addr), &headers, req.confirm_friends || confirm.yes())
+    {
+        return r;
+    }
     let title_id = req.title_id;
     let started = std::time::Instant::now();
     crate::log_at!(Info, "files", "app_launch: addr={addr} title_id={title_id}");
@@ -3581,7 +3719,9 @@ struct AppUnregisterReq {
     registration_only: bool,
     /// Also delete what the title plays from: the `path` `GET /api/ps5/app/uninstall-source`
     /// named (a folder, or a disk image whose mount is taken down first). Refused with 409
-    /// before anything is touched when that is no longer what the title plays from. The
+    /// before anything is touched when that is no longer what the title plays from
+    /// (`source_changed`), or when a walk of the whole folder, made again here, finds another
+    /// game in it, a folder it can't read or no end (`source_not_deletable: <reason>`). The
     /// uninstall is then registration-only, and the path is deleted only once it succeeded:
     /// `source_deleted`, and `source_error` when it was kept.
     #[serde(default)]
@@ -3654,17 +3794,22 @@ async fn ps5_app_unregister(
             return helper_stop::stopping_refusal();
         };
         busy = Some(b);
+        folder_sizes::changed(&addr, &[&want]);
         let (a, t) = (addr.clone(), title_id.clone());
-        let refusal =
-            match tokio::task::spawn_blocking(move || uninstall_source::current(&a, &t)).await {
-                Ok(Ok(src)) if src.path == want => {
-                    source = Some(src);
-                    None
-                }
-                Ok(Ok(src)) => Some(format!("source_changed: the title plays from {}", src.path)),
-                Ok(Err(reason)) => Some(format!("source_not_deletable: {reason}")),
-                Err(e) => Some(e.to_string()),
-            };
+        // A folder is walked again, whole (it may hold another game the answer of
+        // uninstall-source did not see, or that answer may be old).
+        let refusal = match tokio::task::spawn_blocking(move || {
+            uninstall_source::checked_for_delete(&a, &t, &want)
+        })
+        .await
+        {
+            Ok(Ok(src)) => {
+                source = Some(src);
+                None
+            }
+            Ok(Err(refusal)) => Some(refusal),
+            Err(e) => Some(e.to_string()),
+        };
         if let Some(r) = refusal {
             crate::log_at!(
                 Warn,
@@ -3675,6 +3820,10 @@ async fn ps5_app_unregister(
         }
     }
     let title_for_log = title_id.clone();
+    // Sony's uninstall removes the title's own folder (#974).
+    if looks_like_title_id(&title_id) {
+        folder_sizes::changed(&addr, &[format!("/user/app/{title_id}")]);
+    }
     // Uninstalling changes which artwork exists, so drop this console's
     // cached images now rather than letting them age out — the user would
     // otherwise see a cover for a title they just removed.
@@ -3896,7 +4045,7 @@ async fn ps5_fs_chmod(
                 "fs_chmod failed: {path_for_log} in {} ms: {e}",
                 started.elapsed().as_millis()
             );
-            json_err(StatusCode::BAD_GATEWAY, format!("{e:#}")).into_response()
+            api_types::payload_error(StatusCode::BAD_GATEWAY, &e)
         }
     }
 }
@@ -4037,7 +4186,7 @@ async fn ps5_fs_mkdir(Json(req): Json<FsPathReq>) -> impl IntoResponse {
                 "fs_mkdir failed: {path_for_log} in {} ms: {e}",
                 started.elapsed().as_millis()
             );
-            json_err(StatusCode::BAD_GATEWAY, format!("{e:#}")).into_response()
+            api_types::payload_error(StatusCode::BAD_GATEWAY, &e)
         }
     }
 }
@@ -4049,12 +4198,17 @@ async fn ps5_hw_info(
     Query(q): Query<AddrQuery>,
 ) -> impl IntoResponse {
     let addr = console_addr_or_default(q.addr, &state.default_ps5_addr);
+    let console = addr.clone();
     let r: Result<HwInfo, anyhow::Error> = tokio::task::spawn_blocking(move || hw_info(&addr))
         .await
         .map_err(anyhow::Error::from)
         .and_then(|r| r);
     match r {
-        Ok(v) => (StatusCode::OK, Json(v)).into_response(),
+        Ok(v) => {
+            // Firmware and model, for a helper_send_silence record (helper_silence.rs).
+            helper_silence::note_hw(&console, &v);
+            (StatusCode::OK, Json(v)).into_response()
+        }
         Err(e) => json_err(StatusCode::BAD_GATEWAY, format!("{e:#}")).into_response(),
     }
 }
@@ -4430,13 +4584,18 @@ async fn ps5_process_list(
     Query(q): Query<AddrQuery>,
 ) -> impl IntoResponse {
     let addr = console_addr_or_default(q.addr, &state.default_ps5_addr);
+    let console = addr.clone();
     let r: Result<ProcessListResult, anyhow::Error> =
         tokio::task::spawn_blocking(move || process_list(&addr))
             .await
             .map_err(anyhow::Error::from)
             .and_then(|r| r);
     match r {
-        Ok(v) => (StatusCode::OK, Json(v)).into_response(),
+        Ok(v) => {
+            // The other payloads running, for a helper_send_silence record (helper_silence.rs).
+            helper_silence::note_processes(&console, &v);
+            (StatusCode::OK, Json(v)).into_response()
+        }
         Err(e) => json_err(StatusCode::BAD_GATEWAY, format!("{e:#}")).into_response(),
     }
 }
@@ -4448,25 +4607,30 @@ struct HostQuery {
 }
 
 /// GET /api/ps5/elfldr/health?host= — whether the loader on :9021 answers (`healthy`), took
-/// the connection and never answered (`stuck`), or isn't there (`absent`).
+/// the connection and never answered (`stuck`), or isn't there (`absent`). `probed` is false
+/// when the loader was not asked because a helper is being sent or was a moment ago (`reason`).
 async fn ps5_elfldr_health(Query(q): Query<HostQuery>) -> impl IntoResponse {
-    let health = tokio::task::spawn_blocking(move || {
-        elfldr_guard::probe(
-            q.host.trim(),
-            9021,
-            std::time::Duration::from_secs(3),
-            std::time::Duration::from_secs(5),
-        )
-    })
-    .await;
+    let health =
+        tokio::task::spawn_blocking(move || elfldr_guard::health_answer(q.host.trim(), 9021)).await;
     match health {
-        Ok(h) => (StatusCode::OK, Json(serde_json::json!({ "health": h }))).into_response(),
+        Ok(a) => {
+            let health: elfldr_guard::Health = a.health;
+            let probed: bool = a.probed;
+            let reason: Option<&str> = a.reason;
+            (
+                StatusCode::OK,
+                Json(serde_json::json!({ "health": health, "probed": probed, "reason": reason })),
+            )
+                .into_response()
+        }
         Err(e) => json_err(StatusCode::INTERNAL_SERVER_ERROR, format!("{e}")).into_response(),
     }
 }
 
 /// POST /api/ps5/elfldr/ensure {host} — swap the console's stock elfldr for the patched one
-/// (see `elfldr_guard`). Needs the helper up.
+/// (see `elfldr_guard`). One that already drops a silent connection is the patched build and is
+/// kept (`current`, reason `already_patched`); telling them apart takes about 15 s. Needs the
+/// helper up.
 async fn ps5_elfldr_ensure(Json(q): Json<HostQuery>) -> impl IntoResponse {
     let r = tokio::task::spawn_blocking(move || elfldr_guard::ensure(q.host.trim())).await;
     match r {
@@ -4481,7 +4645,7 @@ async fn ps5_elfldr_ensure(Json(q): Json<HostQuery>) -> impl IntoResponse {
 /// best-effort: it never delays or fails the status answer.
 fn spawn_console_upgrade_cleanup(console: String) {
     static RUNNING: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
-    let Some(dir) = crate::remote::store::data_dir() else {
+    let Some(dir) = ps5upload_core::state_dir::state_dir() else {
         return;
     };
     let host = console_addr(&console);
@@ -4556,7 +4720,7 @@ async fn cache_artwork_stats() -> impl IntoResponse {
         .unwrap_or((0, 0));
     (
         StatusCode::OK,
-        Json(serde_json::json!({ "files": files, "bytes": bytes })),
+        Json(api_types::ArtworkCacheStats { bytes, files }),
     )
 }
 
@@ -4570,7 +4734,10 @@ async fn cache_artwork_clear() -> impl IntoResponse {
         .unwrap_or(0);
     (
         StatusCode::OK,
-        Json(serde_json::json!({ "ok": true, "freed_bytes": freed })),
+        Json(api_types::ArtworkCacheCleared {
+            freed_bytes: freed,
+            ok: true,
+        }),
     )
 }
 
@@ -4925,6 +5092,9 @@ struct AppLifecycleReq {
     addr: Option<String>,
     action: String,
     app_id: u32,
+    /// Go ahead even though friends are playing through Play Together (together_guard.rs).
+    #[serde(default, deserialize_with = "together_guard::de_confirm")]
+    confirm_friends: bool,
 }
 
 /// POST /api/ps5/app/lifecycle — suspend / resume / kill a running app.
@@ -4933,10 +5103,15 @@ struct AppLifecycleReq {
 /// desktop app reaches this through a Tauri command that calls core
 /// directly, with no HTTP route behind it, so "Close game" simply did not
 /// exist on the web UI. Same missing-half class as fs_read_preview.
+///
+/// `kill` and `suspend` with friends playing through Play Together: 409 `friends_playing` unless
+/// confirmed (together_guard.rs).
 async fn ps5_app_lifecycle(
     State(_state): State<AppState>,
+    headers: HeaderMap,
+    Query(confirm): Query<together_guard::ConfirmQuery>,
     Json(req): Json<AppLifecycleReq>,
-) -> impl IntoResponse {
+) -> axum::response::Response {
     let action = match req.action.as_str() {
         "suspend" => AppAction::Suspend,
         "resume" => AppAction::Resume,
@@ -4953,6 +5128,13 @@ async fn ps5_app_lifecycle(
     let Some(addr) = required_console_addr(req.addr) else {
         return missing_console_addr();
     };
+    if matches!(action, AppAction::Kill | AppAction::Suspend) {
+        if let Some(r) =
+            together_guard::check(Some(&addr), &headers, req.confirm_friends || confirm.yes())
+        {
+            return r;
+        }
+    }
     let app_id = req.app_id;
     let r = tokio::task::spawn_blocking(move || app_lifecycle(&addr, action, app_id))
         .await
@@ -5044,17 +5226,28 @@ struct ProcessKillReq {
     #[serde(alias = "console", alias = "host")]
     addr: Option<String>,
     pid: i32,
+    /// Go ahead even though friends are playing through Play Together (together_guard.rs).
+    #[serde(default, deserialize_with = "together_guard::de_confirm")]
+    confirm_friends: bool,
 }
 
-/// POST /api/ps5/process/kill — SIGKILL a pid. Body: `{ addr, pid }`.
+/// POST /api/ps5/process/kill — SIGKILL a pid. Body: `{ addr, pid }`. With friends playing through
+/// Play Together: 409 `friends_playing` unless confirmed (together_guard.rs).
 async fn ps5_process_kill(
     State(_state): State<AppState>,
+    headers: HeaderMap,
+    Query(confirm): Query<together_guard::ConfirmQuery>,
     Json(req): Json<ProcessKillReq>,
-) -> impl IntoResponse {
+) -> axum::response::Response {
     // Destructive: acts only on the console the request names, never the default one.
     let Some(addr) = required_console_addr(req.addr) else {
         return missing_console_addr();
     };
+    if let Some(r) =
+        together_guard::check(Some(&addr), &headers, req.confirm_friends || confirm.yes())
+    {
+        return r;
+    }
     let pid = req.pid;
     let r: Result<ProcessKillAck, anyhow::Error> =
         tokio::task::spawn_blocking(move || process_kill(&addr, pid))
@@ -5073,6 +5266,9 @@ async fn ps5_process_kill(
 struct HelperStopReq {
     #[serde(alias = "console", alias = "host")]
     addr: Option<String>,
+    /// Go ahead even though friends are playing through Play Together (together_guard.rs).
+    #[serde(default, deserialize_with = "together_guard::de_confirm")]
+    confirm_friends: bool,
 }
 
 /// POST /api/ps5/helper/stop — Body: `{ addr }`. Asks the console's helper to exit
@@ -5082,14 +5278,23 @@ struct HelperStopReq {
 /// when nothing answered. 409 `{ "error", "reason": "busy" }` while a job runs; 502
 /// `{ "error", "reason": "refused" (not paired) | "failed" (the real error) | "still_running" }`
 /// otherwise. 409 `reason: "stopping"` while another stop or removal of that console runs.
+/// With friends playing through Play Together (the helper runs their controllers): 409
+/// `friends_playing` unless confirmed (together_guard.rs).
 async fn ps5_helper_stop(
     installs: pkg_install::PkgInstallStateHandle,
+    headers: HeaderMap,
+    confirm: together_guard::ConfirmQuery,
     req: HelperStopReq,
 ) -> axum::response::Response {
     // Disruptive: acts only on the console the request names, never the default one.
     let Some(addr) = required_console_addr(req.addr) else {
         return missing_console_addr();
     };
+    if let Some(r) =
+        together_guard::check(Some(&addr), &headers, req.confirm_friends || confirm.yes())
+    {
+        return r;
+    }
     // Marked first, then the jobs read: from here until the stop ends the queue starts nothing
     // on this console (it can take seconds), and no request starts a job there
     // (helper_stop::try_enter). A second stop or removal of it meanwhile is told one runs.
@@ -5144,6 +5349,9 @@ struct HelperUninstallReq {
     /// changes and the helper keeps running. Answers `state: "ready"`.
     #[serde(default)]
     check: bool,
+    /// Go ahead even though friends are playing through Play Together (together_guard.rs).
+    #[serde(default, deserialize_with = "together_guard::de_confirm")]
+    confirm_friends: bool,
 }
 
 /// POST /api/ps5/helper/uninstall — Body: `{ addr, keep_backups, check }`. "Remove PS5Upload from this
@@ -5158,11 +5366,21 @@ struct HelperUninstallReq {
 /// went with the folders.
 async fn ps5_helper_uninstall(
     installs: pkg_install::PkgInstallStateHandle,
+    headers: HeaderMap,
+    confirm: together_guard::ConfirmQuery,
     req: HelperUninstallReq,
 ) -> axum::response::Response {
     let Some(addr) = required_console_addr(req.addr) else {
         return missing_console_addr();
     };
+    // The helper runs friends' controllers; a check alone changes nothing.
+    if !req.check {
+        if let Some(r) =
+            together_guard::check(Some(&addr), &headers, req.confirm_friends || confirm.yes())
+        {
+            return r;
+        }
+    }
     // As for a stop: marked before the jobs are read, held for the whole call (up to 240 s).
     let Some(stopping) = helper_stop::begin_stopping(&addr) else {
         let e = helper_stop::UninstallError::AlreadyStopping;
@@ -5231,13 +5449,20 @@ struct PowerControlReq {
     addr: Option<String>,
     /// One of "reboot" | "shutdown" | "standby" | "tick".
     action: String,
+    /// Go ahead even though friends are playing through Play Together (together_guard.rs).
+    #[serde(default, deserialize_with = "together_guard::de_confirm")]
+    confirm_friends: bool,
 }
 
-/// POST /api/ps5/power/control — Body: `{ addr, action }`.
+/// POST /api/ps5/power/control — Body: `{ addr, action }`. Reboot, shutdown and standby with
+/// friends playing through Play Together: 409 `friends_playing` unless confirmed
+/// (together_guard.rs).
 async fn ps5_power_control(
     State(_state): State<AppState>,
+    headers: HeaderMap,
+    Query(confirm): Query<together_guard::ConfirmQuery>,
     Json(req): Json<PowerControlReq>,
-) -> impl IntoResponse {
+) -> axum::response::Response {
     // Destructive: acts only on the console the request names, never the default one.
     let Some(addr) = required_console_addr(req.addr) else {
         return missing_console_addr();
@@ -5255,6 +5480,13 @@ async fn ps5_power_control(
             .into_response()
         }
     };
+    if !matches!(action, PowerAction::Tick) {
+        if let Some(r) =
+            together_guard::check(Some(&addr), &headers, req.confirm_friends || confirm.yes())
+        {
+            return r;
+        }
+    }
     let r: Result<SystemControlAck, anyhow::Error> =
         tokio::task::spawn_blocking(move || system_control(&addr, action))
             .await
@@ -5900,6 +6132,7 @@ async fn ps5_fs_write_bytes(
     };
     let path = req.path;
     let create_only = req.create_only;
+    crate::folder_sizes::changed(&addr, &[&path]);
     let r = tokio::task::spawn_blocking(move || {
         ps5upload_core::diagnostics::fs_write_bytes(&addr, &path, &raw, create_only)
     })
@@ -6239,8 +6472,23 @@ async fn serve_cached_icon(
             icon_response(bytes, &etag)
         }
         Ok(None) => (StatusCode::NOT_FOUND, "no icon").into_response(),
-        Err(_) => (StatusCode::NOT_FOUND, "no icon").into_response(),
+        Err(_) => console_unreachable_response(),
     }
+}
+
+/// `503 {ok:false, error:"console_unreachable"}`: the console or its helper did not answer, so
+/// nothing is known. A client must not keep this as a result ("no cover", "no problem"): it is a
+/// moment, and the next try may answer.
+pub(crate) fn console_unreachable_response() -> axum::response::Response {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        Json(serde_json::json!({
+            "ok": false,
+            "error": "console_unreachable",
+            "message": "The PS5 or its helper did not answer. Check that it is on and the helper runs, then try again.",
+        })),
+    )
+        .into_response()
 }
 
 /// The full cover from the console, written to the cache. Ok(Some) = found; Ok(None) = every
@@ -6256,30 +6504,63 @@ async fn fetch_icon(
     identity: String,
     remote_paths: Vec<String>,
 ) -> Result<Option<Vec<u8>>, anyhow::Error> {
-    tokio::task::spawn_blocking(move || {
-        let mut transport_err = None;
-        for p in &remote_paths {
-            match fs_read(&addr, p, 0, 2 * 1024 * 1024) {
-                Ok(bytes) if !bytes.is_empty() => {
-                    icon_cache::put(&addr, kind, &identity, &bytes);
-                    return Ok(Some(bytes));
-                }
-                Ok(_) => {}
-                Err(e) if icon_cache::is_console_said_no(&e) => {}
-                Err(e) => transport_err = Some(e),
+    tokio::task::spawn_blocking(move || fetch_icon_blocking(&addr, kind, &identity, &remote_paths))
+        .await
+        .map_err(anyhow::Error::from)
+        .and_then(|inner| inner)
+}
+
+/// [`fetch_icon`] on the calling (blocking) thread.
+fn fetch_icon_blocking(
+    addr: &str,
+    kind: &str,
+    identity: &str,
+    remote_paths: &[String],
+) -> Result<Option<Vec<u8>>, anyhow::Error> {
+    let mut transport_err = None;
+    for p in remote_paths {
+        match fs_read(addr, p, 0, 2 * 1024 * 1024) {
+            Ok(bytes) if !bytes.is_empty() => {
+                icon_cache::put(addr, kind, identity, &bytes);
+                return Ok(Some(bytes));
             }
+            Ok(_) => {}
+            Err(e) if icon_cache::is_console_said_no(&e) => {}
+            Err(e) => transport_err = Some(e),
         }
-        match transport_err {
-            Some(e) => Err(e),
-            None => {
-                icon_cache::put_missing(&addr, kind, &identity);
-                Ok(None)
-            }
+    }
+    match transport_err {
+        Some(e) => Err(e),
+        None => {
+            icon_cache::put_missing(addr, kind, identity);
+            Ok(None)
         }
-    })
-    .await
-    .map_err(anyhow::Error::from)
-    .and_then(|inner| inner)
+    }
+}
+
+/// An installed title's full cover on the console at `console`, the very one
+/// `/api/ps5/app-icon` serves: from the artwork cache when it is there, else read from the
+/// console the same way (and cached). None: no cover, or the console could not be asked.
+/// Blocking (disk, and maybe the console).
+#[cfg_attr(test, allow(dead_code))]
+pub(crate) fn app_cover_blocking(console: &str, title_id: &str) -> Option<Vec<u8>> {
+    let b = title_id.as_bytes();
+    if b.len() != 9
+        || !b[..4].iter().all(u8::is_ascii_uppercase)
+        || !b[4..].iter().all(u8::is_ascii_digit)
+    {
+        return None;
+    }
+    let addr = console_addr(&consoles_api::resolve(console));
+    match icon_cache::get(&addr, "app", title_id) {
+        icon_cache::Cached::Hit { bytes, .. } => Some(bytes),
+        icon_cache::Cached::KnownMissing => None,
+        icon_cache::Cached::Unknown => {
+            fetch_icon_blocking(&addr, "app", title_id, &app_icon_paths(title_id))
+                .ok()
+                .flatten()
+        }
+    }
 }
 
 /// The sizes a grid may ask an icon route for; any other `size` serves the full cover.
@@ -6370,7 +6651,8 @@ async fn serve_icon_thumbnail(
                 Err(_) => (StatusCode::NOT_FOUND, "no icon").into_response(),
             }
         }
-        _ => (StatusCode::NOT_FOUND, "no icon").into_response(),
+        Ok(None) => (StatusCode::NOT_FOUND, "no icon").into_response(),
+        Err(_) => console_unreachable_response(),
     }
 }
 
@@ -6471,6 +6753,11 @@ struct InstalledApp {
     /// True for NPXS-prefixed system apps — the UI greys these and
     /// requires a stronger confirm before uninstalling.
     system: bool,
+    /// The title ID the game keeps its saves under when it is not its own (param.json
+    /// `savedata.titleIdForSharing`, #1119): editions of one game share one save folder, so the
+    /// Saves screen names that folder after this game. Only when the listing read param.json.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    save_title_id: Option<String>,
 }
 
 #[derive(Debug, serde::Serialize)]
@@ -6555,6 +6842,30 @@ pub(crate) fn title_name(addr: &str, title_id: &str) -> Option<String> {
 /// any failure (no metadata file — common for system apps — bad JSON,
 /// bad SFO, path denied); the caller falls back to the bare title_id.
 fn appmeta_title_name(addr: &str, title_id: &str, appdb: &mut AppDbOnce<'_>) -> Option<String> {
+    appmeta_title_meta(addr, title_id, appdb).0
+}
+
+/// A save folder another title ID names (param.json `savedata.titleIdForSharing`, #1119): Some
+/// only when it is a title ID and not the game's own.
+fn shared_save_title_id(param_json: &[u8], title_id: &str) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_slice(param_json).ok()?;
+    let id = v
+        .get("savedata")?
+        .get("titleIdForSharing")?
+        .as_str()?
+        .trim()
+        .to_ascii_uppercase();
+    (looks_like_title_id(&id) && !id.eq_ignore_ascii_case(title_id)).then_some(id)
+}
+
+/// `appmeta_title_name`, plus the title ID the game shares its saves under, read from the same
+/// param.json (#1119).
+fn appmeta_title_meta(
+    addr: &str,
+    title_id: &str,
+    appdb: &mut AppDbOnce<'_>,
+) -> (Option<String>, Option<String>) {
+    let mut shared = None;
     // /user/appmeta/<id> first; then the app's own sce_sys, which is all a
     // title installed by a homebrew installer has on FW 13.60.
     for dir in [
@@ -6563,9 +6874,12 @@ fn appmeta_title_name(addr: &str, title_id: &str, appdb: &mut AppDbOnce<'_>) -> 
     ] {
         // PS5 param.json.
         if let Ok(bytes) = fs_read(addr, &format!("{dir}/param.json"), 0, 256 * 1024) {
+            if shared.is_none() {
+                shared = shared_save_title_id(&bytes, title_id);
+            }
             if let Ok(meta) = parse_param_json_bytes(&bytes) {
                 if let Some(t) = meta.title.filter(|t| !t.trim().is_empty()) {
-                    return Some(t);
+                    return (Some(t), shared);
                 }
             }
         }
@@ -6573,7 +6887,7 @@ fn appmeta_title_name(addr: &str, title_id: &str, appdb: &mut AppDbOnce<'_>) -> 
         if let Ok(bytes) = fs_read(addr, &format!("{dir}/param.sfo"), 0, 256 * 1024) {
             if let Ok(meta) = parse_param_sfo_bytes(&bytes) {
                 if let Some(t) = meta.title.filter(|t| !t.trim().is_empty()) {
-                    return Some(t);
+                    return (Some(t), shared);
                 }
             }
         }
@@ -6585,7 +6899,7 @@ fn appmeta_title_name(addr: &str, title_id: &str, appdb: &mut AppDbOnce<'_>) -> 
     // This is the only way to resolve PS4 BC titles (CUSA IDs) whose
     // metadata lives solely in app.db — their appmeta dirs have no
     // param.sfo or param.json.
-    appdb.name_of(title_id)
+    (appdb.name_of(title_id), shared)
 }
 
 /// Titles app.db knows are installed that the /user/appmeta scan missed,
@@ -6703,12 +7017,15 @@ async fn ps5_apps_installed(
                     // Prefer the registered title_name; if it's empty or just
                     // the id (older registrations stored id-as-name), try
                     // param.json for a friendlier label.
-                    let name = if reg.title_name.trim().is_empty() || reg.title_name == tid {
-                        appmeta_title_name(&addr, &tid, &mut appdb).unwrap_or_else(|| tid.clone())
-                    } else {
-                        reg.title_name.clone()
-                    };
+                    let (name, save_title_id) =
+                        if reg.title_name.trim().is_empty() || reg.title_name == tid {
+                            let (n, shared) = appmeta_title_meta(&addr, &tid, &mut appdb);
+                            (n.unwrap_or_else(|| tid.clone()), shared)
+                        } else {
+                            (reg.title_name.clone(), None)
+                        };
                     titles.push(InstalledApp {
+                        save_title_id,
                         title_id: tid.clone(),
                         title_name: name,
                         origin: "registered".to_string(),
@@ -6717,9 +7034,10 @@ async fn ps5_apps_installed(
                         system,
                     });
                 } else {
-                    let name =
-                        appmeta_title_name(&addr, &tid, &mut appdb).unwrap_or_else(|| tid.clone());
+                    let (name, save_title_id) = appmeta_title_meta(&addr, &tid, &mut appdb);
+                    let name = name.unwrap_or_else(|| tid.clone());
                     titles.push(InstalledApp {
+                        save_title_id,
                         title_id: tid.clone(),
                         title_name: name,
                         // Always "pkg" for non-registered titles — including
@@ -6810,6 +7128,7 @@ async fn ps5_apps_installed(
                             None => ("pkg", false, String::new()),
                         };
                         titles.push(InstalledApp {
+                            save_title_id: None,
                             title_id: tid,
                             title_name: name,
                             origin: origin.to_string(),
@@ -6842,6 +7161,7 @@ async fn ps5_apps_installed(
                         reg.title_name.clone()
                     };
                     titles.push(InstalledApp {
+                        save_title_id: None,
                         system: false,
                         title_id: tid,
                         title_name: name,
@@ -7250,7 +7570,7 @@ async fn ps5_volumes(
             }
             (StatusCode::OK, Json(v)).into_response()
         }
-        Err(e) => json_err(StatusCode::BAD_GATEWAY, format!("{e:#}")).into_response(),
+        Err(e) => api_types::payload_error(StatusCode::BAD_GATEWAY, &e),
     }
 }
 
@@ -7280,8 +7600,19 @@ async fn ps5_status(
         Ok::<_, anyhow::Error>(json)
     })
     .await;
-    // The path the check took, for its connect timings.
-    let path = connect_path(&ps5upload_core::route::via(&console));
+    // The path the check took, for its connect timings: what its session's handshake dialled
+    // tells the console's USB adapter from its own address.
+    let usb = match ps5upload_ava1::pool::pool().session_dialed(&console).await {
+        Some(dialed) => matches!(
+            ps5upload_core::route::link_of(
+                &ps5upload_core::events::console_host(&console),
+                &dialed
+            ),
+            Some(ps5upload_core::route::Link::Usb { .. })
+        ),
+        None => false,
+    };
+    let path = connect_path(&ps5upload_core::route::via(&console), usb);
     ps5upload_ava1::timings::update(&console, |t| t.path = Some(path.to_string()));
 
     use ps5upload_core::events::{emit, Cat, Level};
@@ -7301,8 +7632,13 @@ async fn ps5_status(
             link_drops::after_status_ok(&console, &json);
             // After an unattended helper send: whether the console restarted on the way.
             helper_send::after_status_ok(&console, &json);
+            // After any helper send: the new helper answered (helper_silence.rs, #1006/#1016).
+            helper_silence::after_status_ok(&console, &json);
             // A helper with the converter gets the zstd runtime it needs (background, once).
             convert_runtime::after_status(console_addr(&console), &json);
+            // The console's USB adapter (experimental): what the helper says of it, so
+            // transfers can use it (usbnet_engine.rs; in the background when it asks).
+            usbnet_engine::after_status(&console, &json);
             spawn_console_upgrade_cleanup(console);
             (StatusCode::OK, Json(json)).into_response()
         }
@@ -7317,6 +7653,8 @@ async fn ps5_status(
             link_drops::after_status_failed(&console, &e);
             let power = ps5upload_ava1::console::recent_power(&console);
             helper_send::after_status_failed(&console, power);
+            // After any helper send: whether the console went silent (helper_silence.rs).
+            helper_silence::after_status_failed(&console, power);
             (
                 StatusCode::BAD_GATEWAY,
                 Json(status_failure_body(&e, power)),
@@ -7327,10 +7665,12 @@ async fn ps5_status(
     }
 }
 
-/// The connect timings' name for how a console is reached.
-fn connect_path(via: &ps5upload_core::route::Via) -> &'static str {
+/// The connect timings' name for how a console is reached (`usb`: its session went through the
+/// console's USB Ethernet adapter, which is the home network too).
+fn connect_path(via: &ps5upload_core::route::Via, usb: bool) -> &'static str {
     use ps5upload_core::route::Via;
     match via {
+        Via::Lan if usb => "usb",
         Via::Lan => "lan",
         Via::TailnetDirect { .. } => "tailnet_direct",
         Via::TailnetRelayed => "tailnet_relayed",
@@ -7434,6 +7774,31 @@ fn status_failure_body(
 }
 
 #[cfg(test)]
+mod shared_save_id_tests {
+    use super::shared_save_title_id;
+
+    /// #1119: an Asian edition (PPSA27500) keeps its saves under PPSA27499.
+    #[test]
+    fn a_game_names_the_save_folder_it_shares() {
+        let p = br#"{"titleId":"PPSA27500","savedata":{"titleIdForSharing":"ppsa27499","titleIdForTransferringPs4":["CUSA16648"]}}"#;
+        assert_eq!(
+            shared_save_title_id(p, "PPSA27500").as_deref(),
+            Some("PPSA27499")
+        );
+        // its own ID, none, junk or bad JSON: nothing
+        for p in [
+            &br#"{"savedata":{"titleIdForSharing":"PPSA27500"}}"#[..],
+            br#"{"savedata":{}}"#,
+            br#"{"savedata":{"titleIdForSharing":"../x"}}"#,
+            br#"{"titleId":"PPSA27500"}"#,
+            b"not json",
+        ] {
+            assert_eq!(shared_save_title_id(p, "PPSA27500"), None);
+        }
+    }
+}
+
+#[cfg(test)]
 mod kraken_remove_tests {
     use super::*;
 
@@ -7516,15 +7881,22 @@ mod connect_timings_tests {
 
     #[test]
     fn each_way_to_a_console_has_its_name() {
-        assert_eq!(connect_path(&Via::Lan), "lan");
+        assert_eq!(connect_path(&Via::Lan, false), "lan");
+        // At home through the console's USB adapter.
+        assert_eq!(connect_path(&Via::Lan, true), "usb");
         assert_eq!(
-            connect_path(&Via::TailnetDirect {
-                latency_ms: Some(3.0)
-            }),
+            connect_path(
+                &Via::TailnetDirect {
+                    latency_ms: Some(3.0)
+                },
+                false
+            ),
             "tailnet_direct"
         );
-        assert_eq!(connect_path(&Via::TailnetRelayed), "tailnet_relayed");
-        assert_eq!(connect_path(&Via::System), "tailnet_system");
+        assert_eq!(connect_path(&Via::TailnetRelayed, false), "tailnet_relayed");
+        assert_eq!(connect_path(&Via::System, false), "tailnet_system");
+        // The adapter is never in place of a tailnet route.
+        assert_eq!(connect_path(&Via::System, true), "tailnet_system");
     }
 
     #[tokio::test]
@@ -7768,7 +8140,7 @@ async fn net_doctor_reply_handler(
 /// Where the speed test's file is written on this computer: the data folder, or the system
 /// temp folder when there is none.
 fn speed_test_dir() -> std::path::PathBuf {
-    remote::store::data_dir()
+    ps5upload_core::state_dir::state_dir()
         .unwrap_or_else(std::env::temp_dir)
         .join("speedtest")
 }
@@ -7949,6 +8321,12 @@ async fn health_fix_handler(
             .into_response();
     }
     let paths = req.paths;
+    if matches!(action, ps5upload_core::health::FixAction::CleanJunk) {
+        // What it deletes: those folders' sizes are no longer right (#974).
+        if let Some(p) = &paths {
+            folder_sizes::changed(&addr, p);
+        }
+    }
     let result = tokio::task::spawn_blocking(move || {
         ps5upload_core::health::apply_fix_of(
             &addr,
@@ -8055,6 +8433,16 @@ fn link_stall_verdict<T>(
     }
 }
 
+/// Refuses a transfer whose source on this computer macOS keeps behind its folder-access
+/// dialog, or has refused (#1022, local_access.rs): 403 with the sentence that says which
+/// folder and what to do, instead of a transfer that waits with nothing said.
+async fn source_access_refusal(paths: Vec<String>) -> Option<axum::response::Response> {
+    local_access::check_sources_async(paths)
+        .await
+        .err()
+        .map(|msg| json_err(StatusCode::FORBIDDEN, msg).into_response())
+}
+
 /// POST /api/transfer/file
 async fn transfer_file_handler(
     State(state): State<AppState>,
@@ -8063,11 +8451,17 @@ async fn transfer_file_handler(
     let Some(addr) = required_console_addr(req.addr) else {
         return missing_console_addr();
     };
+    // macOS folder access (#1022): a source waiting on its dialog, or refused, is said now.
+    if let Some(refusal) = source_access_refusal(vec![req.src.clone()]).await {
+        return refusal;
+    }
     // Counted busy from here, before any await: a stop or removal of the helper running
     // now refuses this, and one that starts later sees this job (helper_stop::try_enter).
     let Some(busy) = helper_stop::try_enter(&addr) else {
         return helper_stop::stopping_refusal();
     };
+    // Our own write there: the folder sizes it touches are no longer right (#974).
+    folder_sizes::changed(&addr, &[&req.dest]);
     // A caller-supplied tx_id marks a resume-capable client; the job is reopened by id.
     let caller_supplied_tx_id = req.tx_id.is_some();
     let tx_id = match parse_or_random_tx_id(req.tx_id.as_deref()) {
@@ -8292,11 +8686,17 @@ async fn transfer_dir_handler(
     let Some(addr) = required_console_addr(req.addr) else {
         return missing_console_addr();
     };
+    // macOS folder access (#1022): a source waiting on its dialog, or refused, is said now.
+    if let Some(refusal) = source_access_refusal(vec![req.src_dir.clone()]).await {
+        return refusal;
+    }
     // Counted busy from here, before any await: a stop or removal of the helper running
     // now refuses this, and one that starts later sees this job (helper_stop::try_enter).
     let Some(busy) = helper_stop::try_enter(&addr) else {
         return helper_stop::stopping_refusal();
     };
+    // Our own write there: the folder sizes it touches are no longer right (#974).
+    folder_sizes::changed(&addr, &[&req.dest_root]);
     // A caller-supplied tx_id signals "reuse if already in the payload's
     // journal" — the cross-session resume flow. Engine-minted tx_ids
     // mean "fresh upload." Encode that into the initial BEGIN_TX flags
@@ -8586,7 +8986,7 @@ async fn transfer_dir_handler(
         attach_live_notes(&mut cfg, job_id);
         apply_per_request_bandwidth(&mut cfg, req.bandwidth_cap_mbps);
         crate::log_info!("transfer_dir: job={job_id} protocol=ava1");
-        if skip_existing.is_some() {
+        if skip_existing.is_some() || req.recover {
             let hashed = Arc::new(AtomicU64::new(0));
             cfg.progress_verify = Some(Arc::clone(&hashed));
             spawn_verify_stage(
@@ -8600,16 +9000,21 @@ async fn transfer_dir_handler(
         }
         // Resume is by job_id (the sender reopens with JobOpen); retries live in the
         // adapter's loop.
-        let result = match skip_existing {
-            // The user's "skip existing" choice: the receiver compares (SPEC §11.4).
-            Some(mode) => ps5upload_ava1::upload::upload_dir_skip_existing(
-                &cfg,
-                tx_id,
-                &req.dest_root,
-                &src_path,
-                mode,
-            ),
-            None => ps5upload_ava1::upload::upload_dir(&cfg, tx_id, &req.dest_root, &src_path),
+        let result = if req.recover {
+            // #1120: only the user's "Resume from" sets this.
+            ps5upload_ava1::upload::upload_dir_recover(&cfg, tx_id, &src_path)
+        } else {
+            match skip_existing {
+                // The user's "skip existing" choice: the receiver compares (SPEC §11.4).
+                Some(mode) => ps5upload_ava1::upload::upload_dir_skip_existing(
+                    &cfg,
+                    tx_id,
+                    &req.dest_root,
+                    &src_path,
+                    mode,
+                ),
+                None => ps5upload_ava1::upload::upload_dir(&cfg, tx_id, &req.dest_root, &src_path),
+            }
         };
         publish_transfer_end(
             &jobs,
@@ -8976,11 +9381,17 @@ async fn transfer_zip_handler(
     let Some(addr) = required_console_addr(req.addr) else {
         return missing_console_addr();
     };
+    // macOS folder access (#1022): a source waiting on its dialog, or refused, is said now.
+    if let Some(refusal) = source_access_refusal(vec![req.zip_path.clone()]).await {
+        return refusal;
+    }
     // Counted busy from here, before any await: a stop or removal of the helper running
     // now refuses this, and one that starts later sees this job (helper_stop::try_enter).
     let Some(busy) = helper_stop::try_enter(&addr) else {
         return helper_stop::stopping_refusal();
     };
+    // Our own write there: the folder sizes it touches are no longer right (#974).
+    folder_sizes::changed(&addr, &[&req.dest_root]);
     // Read until the upload ends: an unpack that frees this archive as it goes
     // (`archive_free`) is refused meanwhile, and this upload while one runs.
     let reading =
@@ -9613,6 +10024,7 @@ async fn profile_np_state_handler(Json(req): Json<ProfileNpReq>) -> impl IntoRes
         return missing_console_addr();
     };
     let (slot, uid) = (req.slot, req.uid);
+    let seen_addr = addr.clone();
     let r = tokio::task::spawn_blocking(move || {
         ps5upload_core::profile::profile_np_state(&addr, slot, uid)
     })
@@ -9620,7 +10032,11 @@ async fn profile_np_state_handler(Json(req): Json<ProfileNpReq>) -> impl IntoRes
     .map_err(anyhow::Error::from)
     .and_then(|r| r);
     match r {
-        Ok(v) => (StatusCode::OK, Json(v)).into_response(),
+        Ok(v) => {
+            // What Play's sign-in step reads, in the log when it changes (#971, #990).
+            rp_diag::np_state_seen(&seen_addr, &v);
+            (StatusCode::OK, Json(v)).into_response()
+        }
         Err(e) => json_err(StatusCode::BAD_GATEWAY, format!("{e:#}")).into_response(),
     }
 }
@@ -10603,11 +11019,17 @@ async fn transfer_7z_handler(
     let Some(addr) = required_console_addr(req.addr) else {
         return missing_console_addr();
     };
+    // macOS folder access (#1022): a source waiting on its dialog, or refused, is said now.
+    if let Some(refusal) = source_access_refusal(vec![req.archive_path.clone()]).await {
+        return refusal;
+    }
     // Counted busy from here, before any await: a stop or removal of the helper running
     // now refuses this, and one that starts later sees this job (helper_stop::try_enter).
     let Some(busy) = helper_stop::try_enter(&addr) else {
         return helper_stop::stopping_refusal();
     };
+    // Our own write there: the folder sizes it touches are no longer right (#974).
+    folder_sizes::changed(&addr, &[&req.dest_root]);
     // Read until the upload ends: an unpack that frees this archive as it goes
     // (`archive_free`) is refused meanwhile, and this upload while one runs.
     let reading =
@@ -10888,11 +11310,17 @@ async fn transfer_tar_handler(
     let Some(addr) = required_console_addr(req.addr) else {
         return missing_console_addr();
     };
+    // macOS folder access (#1022): a source waiting on its dialog, or refused, is said now.
+    if let Some(refusal) = source_access_refusal(vec![req.archive_path.clone()]).await {
+        return refusal;
+    }
     // Counted busy from here, before any await: a stop or removal of the helper running
     // now refuses this, and one that starts later sees this job (helper_stop::try_enter).
     let Some(busy) = helper_stop::try_enter(&addr) else {
         return helper_stop::stopping_refusal();
     };
+    // Our own write there: the folder sizes it touches are no longer right (#974).
+    folder_sizes::changed(&addr, &[&req.dest_root]);
     // Read until the upload ends: an unpack that frees this archive as it goes
     // (`archive_free`) is refused meanwhile, and this upload while one runs.
     let reading =
@@ -11135,11 +11563,17 @@ async fn transfer_rar_handler(
     let Some(addr) = required_console_addr(req.addr) else {
         return missing_console_addr();
     };
+    // macOS folder access (#1022): a source waiting on its dialog, or refused, is said now.
+    if let Some(refusal) = source_access_refusal(vec![req.archive_path.clone()]).await {
+        return refusal;
+    }
     // Counted busy from here, before any await: a stop or removal of the helper running
     // now refuses this, and one that starts later sees this job (helper_stop::try_enter).
     let Some(busy) = helper_stop::try_enter(&addr) else {
         return helper_stop::stopping_refusal();
     };
+    // Our own write there: the folder sizes it touches are no longer right (#974).
+    folder_sizes::changed(&addr, &[&req.dest_root]);
     // Read until the upload ends: an unpack that frees this archive as it goes
     // (`archive_free`) is refused meanwhile, and this upload while one runs.
     let reading =
@@ -11331,12 +11765,26 @@ async fn transfer_rar_handler() -> impl IntoResponse {
 async fn rar_packages_handler(Json(req): Json<RarPackagesReq>) -> impl IntoResponse {
     let p = req.archive_path.clone();
     let pw = req.password.clone();
-    let r = tokio::task::spawn_blocking(move || archive_package_entries(&p, pw.as_deref())).await;
+    let r = tokio::task::spawn_blocking(move || {
+        let files = archive_package_entries(&p, pw.as_deref())?;
+        // A ZIP's packages also say what they are (#969): cheap to read there, not in a 7z or RAR.
+        let briefs = if archive_kind_of(&p) == Some(ArchiveKind::Zip) {
+            let wanted: Vec<String> = files.iter().map(|(path, _)| path.clone()).collect();
+            archive_choose::zip_package_briefs(std::path::Path::new(&p), &wanted)
+        } else {
+            Default::default()
+        };
+        anyhow::Ok((files, briefs))
+    })
+    .await;
     match r {
-        Ok(Ok(files)) => {
+        Ok(Ok((files, briefs))) => {
             let mut packages: Vec<serde_json::Value> = files
                 .iter()
-                .map(|(path, size)| serde_json::json!({ "path": path, "size": size }))
+                .map(|(path, size)| match briefs.get(path) {
+                    Some(info) => serde_json::json!({ "path": path, "size": size, "info": info }),
+                    None => serde_json::json!({ "path": path, "size": size }),
+                })
                 .collect();
             packages.sort_by(|a, b| a["path"].as_str().cmp(&b["path"].as_str()));
             (
@@ -11349,6 +11797,35 @@ async fn rar_packages_handler(Json(req): Json<RarPackagesReq>) -> impl IntoRespo
         Err(e) => json_err(
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("rar packages task: {e}"),
+        )
+        .into_response(),
+    }
+}
+
+/// `/api/archive/entries` request.
+#[derive(Deserialize)]
+struct ArchiveEntriesReq {
+    archive_path: String,
+    /// RAR only.
+    #[serde(default)]
+    password: Option<String>,
+}
+
+/// POST /api/archive/entries — what a ZIP, 7z, RAR or tar holds, as the rows "Choose files"
+/// ticks (#969): each package, each folder that holds no package, each loose file beside a
+/// package. Read from the listing alone; a ZIP's packages also have their headers read. The
+/// ticked rows go back as `=path` entries in the transfer's `excludes`.
+async fn archive_entries_handler(Json(req): Json<ArchiveEntriesReq>) -> impl IntoResponse {
+    let p = req.archive_path.clone();
+    let pw = req.password.clone();
+    let r = tokio::task::spawn_blocking(move || archive_choose::archive_entries(&p, pw.as_deref()))
+        .await;
+    match r {
+        Ok(Ok(entries)) => (StatusCode::OK, Json(entries)).into_response(),
+        Ok(Err(e)) => json_err(StatusCode::BAD_REQUEST, format!("{e:#}")).into_response(),
+        Err(e) => json_err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("archive entries task: {e}"),
         )
         .into_response(),
     }
@@ -11470,6 +11947,8 @@ async fn link_download_handler(
     let Some(busy) = helper_stop::try_enter(&addr) else {
         return helper_stop::stopping_refusal();
     };
+    // Our own write there: the folder sizes it touches are no longer right (#974).
+    folder_sizes::changed(&addr, &[&req.dest_dir]);
     let tx_id = match parse_or_random_tx_id(req.tx_id.as_deref()) {
         Ok(id) => id,
         Err(e) => return json_err(StatusCode::BAD_REQUEST, e.to_string()).into_response(),
@@ -11718,11 +12197,19 @@ async fn transfer_file_list_handler(
     let Some(addr) = required_console_addr(req.addr) else {
         return missing_console_addr();
     };
+    // macOS folder access (#1022): a source waiting on its dialog, or refused, is said now.
+    if let Some(refusal) =
+        source_access_refusal(req.files.iter().map(|f| f.src.clone()).collect()).await
+    {
+        return refusal;
+    }
     // Counted busy from here, before any await: a stop or removal of the helper running
     // now refuses this, and one that starts later sees this job (helper_stop::try_enter).
     let Some(busy) = helper_stop::try_enter(&addr) else {
         return helper_stop::stopping_refusal();
     };
+    // Our own write there: the folder sizes it touches are no longer right (#974).
+    folder_sizes::changed(&addr, &[&req.dest_root]);
     let tx_id = match parse_or_random_tx_id(req.tx_id.as_deref()) {
         Ok(id) => id,
         Err(e) => return json_err(StatusCode::BAD_REQUEST, e.to_string()).into_response(),
@@ -12121,7 +12608,7 @@ fn start_ava1_download(
                     *remove_source,
                     &counters,
                     cancel,
-                    &crate::remote::store::data_dir()
+                    &ps5upload_core::state_dir::state_dir()
                         .unwrap_or_else(std::env::temp_dir)
                         .join("relay"),
                 ),
@@ -12247,6 +12734,10 @@ async fn transfer_download_handler(
                 format!("{trimmed_src} can't be moved off the PS5; copy it instead"),
             )
             .into_response();
+        }
+        if req.remove_source {
+            // A move deletes the console's copy (#974).
+            folder_sizes::changed(&mgmt_addr, &[trimmed_src]);
         }
         return start_ava1_download(
             &state,
@@ -12456,8 +12947,13 @@ async fn transfer_dir_diff_preview_handler(
     State(state): State<AppState>,
     Json(req): Json<TransferDirReconcileReq>,
 ) -> impl IntoResponse {
-    let addr = req.addr.unwrap_or_else(|| state.default_ps5_addr.clone());
-    let mgmt = console_addr(&addr);
+    // Named, as for every other upload route (and through the same resolver, so a console's
+    // name or id works here as it does there): never "whichever console is the default".
+    let _ = &state;
+    let Some(addr) = required_console_addr(req.addr.clone()) else {
+        return missing_console_addr().into_response();
+    };
+    let mgmt = addr.clone();
     let src_path = std::path::PathBuf::from(&req.src_dir);
     let dest_root = req.dest_root.clone();
     let excludes = req.excludes.clone();
@@ -12540,7 +13036,14 @@ async fn transfer_dir_reconcile_handler(
     State(state): State<AppState>,
     Json(req): Json<TransferDirReconcileReq>,
 ) -> impl IntoResponse {
-    let addr = req.addr.unwrap_or_else(|| state.default_ps5_addr.clone());
+    let _ = &state;
+    let Some(addr) = required_console_addr(req.addr.clone()) else {
+        return missing_console_addr().into_response();
+    };
+    // macOS folder access (#1022): a source waiting on its dialog, or refused, is said now.
+    if let Some(refusal) = source_access_refusal(vec![req.src_dir.clone()]).await {
+        return refusal;
+    }
     let skip = match req.mode.as_deref().unwrap_or("fast") {
         "fast" => "fast",
         "safe" => "safe",
@@ -12561,6 +13064,7 @@ async fn transfer_dir_reconcile_handler(
         bandwidth_cap_mbps: req.bandwidth_cap_mbps,
         skip_existing: Some(skip.to_string()),
         unescape_names: false,
+        recover: false,
     };
     transfer_dir_handler(State(state), Json(dir_req))
         .await
@@ -12750,6 +13254,13 @@ async fn ps5_port_check(Query(q): Query<PortCheckQuery>) -> impl IntoResponse {
             StatusCode::OK,
             Json(serde_json::json!({ "open": true, "error": null, "via": via })),
         ),
+        // #1006: the loader of a console being sent a helper (or a minute after) is not
+        // connected to. Answered as the app's own port check answers it: not looked at, not
+        // closed (`checked: false`), so nothing reads it as "no loader".
+        Ok((Err(e), via)) if e == ps5upload_core::loader_gate::NOT_CHECKED => (
+            StatusCode::OK,
+            Json(serde_json::json!({ "open": true, "checked": false, "error": e, "via": via })),
+        ),
         Ok((Err(e), via)) => (
             StatusCode::OK,
             Json(serde_json::json!({ "open": false, "error": e, "via": via })),
@@ -12812,31 +13323,9 @@ async fn ps5_toast(Json(b): Json<ToastBody>) -> axum::response::Response {
     }
 }
 
+/// GET /api/version: the engine's version and capability flags ([`api_types::EngineVersion`]).
 async fn engine_version() -> impl IntoResponse {
-    (
-        StatusCode::OK,
-        Json(serde_json::json!({
-            "version": env!("CARGO_PKG_VERSION"),
-            // Capability flags the UI feature-detects. `rar` is desktop-only
-            // (UnRAR is a helper program, which neither phone app has), so the
-            // client hides the .rar option when this is false.
-            // This fork: the same console under the name its web UI reads (lib/defaultConsole.ts)
-            // to pick it in a browser with no PS5 chosen, such as one opened over Tailscale.
-            "ps5_addr": std::env::var("PS5_ADDR").ok().filter(|a| !a.trim().is_empty()),
-            // `payload_console_path`: POST /api/payload/send takes `console_path`, a payload
-            // stored on the PS5 (#900); the playlists offer "Add from the PS5…" only then.
-            "caps": {
-                "rar": cfg!(not(any(target_os = "android", target_os = "ios"))),
-                "payload_console_path": true,
-            },
-            // `PS5_ADDR`, when the operator set one: the web UI lists it for a first browser, so
-            // the console the setup named is not typed in again.
-            "default_console": std::env::var("PS5_ADDR")
-                .ok()
-                .map(|a| a.trim().to_string())
-                .filter(|a| !a.is_empty()),
-        })),
-    )
+    (StatusCode::OK, Json(api_types::EngineVersion::current()))
 }
 
 /// GET /api/activity?since=<seq> — running jobs and the endings after `since`, for the app's
@@ -13200,6 +13689,41 @@ fn spawn_drain_ceiling() {
     });
 }
 
+/// How long a stopping engine waits for its resumable image builds to save where they are.
+/// Inside [`DRAIN_CEILING`], which ends the process whatever is still going.
+const SAVE_AT_STOP: std::time::Duration = std::time::Duration::from_secs(6);
+
+/// What a stopping engine does about its running jobs: waits, at most `limit`, for the
+/// resumable image builds that are writing (`saving` says how many) to make what they wrote
+/// durable and save a checkpoint there. Answers how many had not by then.
+///
+/// It does not wait for jobs to finish. A conversion can take hours more, and the engine has
+/// let its port go by now: nothing could show the job or stop it, the app's next engine would
+/// know nothing of it, and that engine clears unfinished outputs it does not know as leftovers
+/// (or goes on from the same checkpoint, writing the same file). Nor does it cancel them: a
+/// cancelled build removes its partial output, which is exactly what must be kept. So a build
+/// that can be gone on from saves its place and stops, and the others end with the process, as
+/// they do when it is killed. The engine never outlives its parent by more than the drain.
+fn save_running_builds(limit: std::time::Duration, saving: impl Fn() -> usize) -> usize {
+    let end = std::time::Instant::now() + limit;
+    loop {
+        let left = saving();
+        if left == 0 || std::time::Instant::now() >= end {
+            return left;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+/// The jobs running now.
+fn running_job_count(jobs: &Mutex<HashMap<Uuid, JobState>>) -> usize {
+    jobs.lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .values()
+        .filter(|j| matches!(j, JobState::Running { .. }))
+        .count()
+}
+
 /// Print to stderr without panicking. `eprintln!` panics when stderr is a closed pipe, which is
 /// exactly the state a dead desktop parent leaves behind (it was reading our stderr): the
 /// parent-watch thread died on its first message and the engine lived on, holding its port.
@@ -13250,7 +13774,7 @@ fn spawn_parent_watcher() {
         // printed from here on may be able to stop this thread.
         trigger_shutdown();
         stderr_quiet(&format!(
-            "[engine] {why}; draining in-flight requests then exiting"
+            "[engine] {why}; finishing open requests and saving resumable builds, then exiting"
         ));
         // Belt-and-braces watchdog: if axum's graceful-shutdown drain takes
         // longer than 10 seconds (e.g. a stuck pkg-host range read), hard-exit
@@ -13286,6 +13810,9 @@ pub struct EngineConfig {
     /// from `PS5UPLOAD_ALLOW_IP` (comma-separated IPs or CIDR ranges). Lets
     /// remote desktop clients reach the `/api/*` surface when self-hosting.
     pub allow_ips: Vec<AllowRule>,
+    /// Also serve over HTTPS on this port (`PS5UPLOAD_HTTPS`, `PS5UPLOAD_HTTPS_PORT`; see
+    /// https_serve.rs). `None`: plain HTTP alone.
+    pub https_port: Option<u16>,
 }
 
 /// Core server entry. Builds the router, binds, and serves until
@@ -13353,6 +13880,10 @@ async fn run(cfg: EngineConfig) -> anyhow::Result<()> {
             std::process::exit(2);
         }
     };
+    // The hello tells each console's PS5Upload Play this port (before any session opens).
+    if let Ok(at) = listener.local_addr() {
+        mesh_api::set_listening(at);
+    }
     // Convert (and the package viewer) read games on saved servers and the console in place.
     convert_source::register();
     // Every management call (hardware, filesystem, apps, ...) goes through one transport
@@ -13360,11 +13891,26 @@ async fn run(cfg: EngineConfig) -> anyhow::Result<()> {
     host_guard::log_settings();
     // A console it cannot serve is a `helper_not_ava1` error, never another protocol.
     ps5upload_ava1::mgmt::install();
+    // Friends' PS5s over the engine's own tailnet node: a listener of their own on 127.0.0.1 that
+    // serves only their two sockets (tailnet_guest.rs), which the node serves on this engine's
+    // HTTP port (the port bound, a fallback one included). Before the node starts; kept while the
+    // engine serves.
+    let _guest = tailnet_guest::boot(listener.local_addr().map_or(0, |a| a.port())).await;
     // The engine's own tailnet node (when turned on) and the away routing (tailnet_engine.rs).
     tailnet_engine::boot();
+    // The consoles' USB Ethernet adapters (experimental): probes them and settles which link
+    // transfers use (usbnet_engine.rs). The router it answers through is installed above.
+    usbnet_engine::boot();
     // Every new session says who this engine is, whatever opened it (Devices showed a phone
     // that had only checked the console's status as an app from before 8.0.0).
-    ps5upload_ava1::pool::on_new_session(mesh_api::greet);
+    // At home, also put this device on the PS5's Tailscale list (tailnet_api::list_me_at_home).
+    ps5upload_ava1::pool::on_new_session(|console| {
+        mesh_api::greet(console);
+        tailnet_api::list_me_at_home(console);
+    });
+    // A console the router starts sending another way (home to Tailscale or back): the AVA1
+    // pool lets go of what it learnt the old way (#1055).
+    ps5upload_core::route::on_change(|host| ps5upload_ava1::pool::pool().route_changed(host));
     // Renamed variables: the old name is read once with a deprecation line. Archives stream
     // (nothing is staged or held back to inflate), so both settings are accepted and reported
     // but change nothing.
@@ -13374,7 +13920,7 @@ async fn run(cfg: EngineConfig) -> anyhow::Result<()> {
         }
     }
     // One-time 6.0 upgrade clean-up of files no 6.x code reads (moved aside, never deleted).
-    if let Some(dir) = crate::remote::store::data_dir() {
+    if let Some(dir) = ps5upload_core::state_dir::state_dir() {
         let moved = migrate_6::run_host(&dir);
         if !moved.is_empty() {
             crate::log_info!(
@@ -13444,6 +13990,14 @@ async fn run(cfg: EngineConfig) -> anyhow::Result<()> {
     // work" and the rest as they were last set.
     self_host::log_settings();
     join::load_invites();
+    // PS5Upload Play: a `play` event on the feed when a console's status changes.
+    play_app::spawn_feed();
+    // …the grant each console's helper hands its app, renewed while the session lasts…
+    play_app::spawn_grants();
+    // …and a LAN responder so the app finds this engine without the helper (UDP 19261).
+    if let Ok(at) = listener.local_addr() {
+        play_discovery::start(at, cfg.allow_ips.clone());
+    }
     // The built-in hub, only when PS5UPLOAD_HUB_LISTEN asks for it (a listener of its own).
     builtin_hub::start().await;
 
@@ -13469,6 +14023,7 @@ async fn run(cfg: EngineConfig) -> anyhow::Result<()> {
     }
 
     let state_jobs_for_presence = state.jobs.clone();
+    let jobs_at_stop = state.jobs.clone();
     let sweep_installs = pkg_state.clone();
     let (app, mcp_state) = build_app_and_mcp(
         state,
@@ -13501,13 +14056,17 @@ async fn run(cfg: EngineConfig) -> anyhow::Result<()> {
     );
     // Save backups to a network share: on an interval, or when a game is closed (#592).
     save_backup_server::spawn();
-    // Save sync between two consoles: suggests a copy after a game closes, never copies itself.
+    // Save sync between two consoles: suggests a copy after a game closes, and keeps the games
+    // the user turned on in step by itself (save_sync_auto).
     save_sync::spawn();
     // Mesh Drive folders are kept in sync here too, app open or not.
     mesh_drive::spawn();
     pkg_install::spawn_stale_upload_sweep(sweep_installs);
     // What the other devices see of this engine, with no window open to say so.
     mesh_api::spawn_presence(state_jobs_for_presence);
+    // A test engine only: a recorded session played as a live Play Together host
+    // (PS5UPLOAD_DEV_REPLAY_HOST, rp_dev_replay.rs). Nothing without the variable.
+    rp_dev_replay::start_from_env();
     // Server copies an earlier run left behind (an extract that failed, then the app closed)
     // are removed here: nothing else knows them after a restart.
     tokio::task::spawn_blocking(remote::fetch::sweep_stale_copies);
@@ -13531,6 +14090,15 @@ async fn run(cfg: EngineConfig) -> anyhow::Result<()> {
     // middleware. Without this, axum hands handlers a generic ConnectInfo
     // and the middleware would have to fall back to header-based source
     // detection (less reliable, easier to spoof from a hostile LAN peer).
+    // The same router over HTTPS when asked (https_serve.rs); it stops with the HTTP server.
+    let (https_stop, https_stop_rx) = tokio::sync::watch::channel(false);
+    if let Some(port) = cfg.https_port {
+        let https_bind = match bind.rsplit_once(':') {
+            Some((host, _)) => format!("{host}:{port}"),
+            None => format!("0.0.0.0:{port}"),
+        };
+        tokio::spawn(https_serve::start(https_bind, app.clone(), https_stop_rx));
+    }
     let served = if cfg.exit_on_error {
         axum::serve(
             no_delay(listener),
@@ -13538,24 +14106,52 @@ async fn run(cfg: EngineConfig) -> anyhow::Result<()> {
         )
         .with_graceful_shutdown(async move {
             shutdown_signal().await;
+            let _ = https_stop.send(true);
+            // Ports this engine holds open on the router (Play Rooms over the internet) are
+            // given back now, while the connections drain.
+            tokio::spawn(join_net::nat::release_all());
             // An open MCP subscription would hold the drain up for as long as its client stays.
             mcp_state.begin_shutdown();
             spawn_drain_ceiling();
+            // This process is on its way out, and the jobs it runs end with it. A resumable
+            // image build saves where it is first (see `save_running_builds`).
+            ps5upload_convert_core::image_build::save_and_stop();
         })
         .await
     } else {
         serve_rebindable(&bind, listener, app, async move {
             shutdown_signal().await;
+            let _ = https_stop.send(true);
+            tokio::spawn(join_net::nat::release_all());
             mcp_state.begin_shutdown();
         })
         .await
     };
+    // Whatever is still held on the router goes before the process does (nothing held: at once).
+    join_net::nat::release_all().await;
+    let running = running_job_count(&jobs_at_stop);
+    if cfg.exit_on_error {
+        let unsaved = tokio::task::spawn_blocking(|| {
+            save_running_builds(SAVE_AT_STOP, ps5upload_convert_core::image_build::saving)
+        })
+        .await
+        .unwrap_or(0);
+        if running > 0 {
+            stderr_quiet(&format!(
+                "[ps5upload-engine] stopped with {running} job(s) running ({unsaved} image build(s) not saved to the last byte)"
+            ));
+        }
+    }
     ps5upload_core::events::emit(
         ps5upload_core::events::Cat::System,
         ps5upload_core::events::Level::Info,
         "engine_stop",
         None,
-        "engine stopped",
+        &if running == 0 {
+            "engine stopped".to_string()
+        } else {
+            format!("engine stopped with {running} job(s) running")
+        },
     );
     event_journal::flush_now();
     if let Err(e) = served {
@@ -13605,10 +14201,13 @@ fn build_app_and_mcp(
     let jobs_installs = pkg_state.clone();
     let helper_stop_installs = pkg_state.clone();
     let helper_uninstall_installs = pkg_state.clone();
+    let home_restart_installs = pkg_state.clone();
     let eject_installs = pkg_state.clone();
     let browser_payload_installs = pkg_state.clone();
     let health_fix_installs = pkg_state.clone();
     let cleanup_installs = pkg_state.clone();
+    // Files' folder sizes (#974): the measuring worker sleeps until something is queued.
+    folder_sizes::start(pkg_state.clone());
     let app = Router::new()
         .route("/", get(ui_handler))
         .route(
@@ -13647,9 +14246,17 @@ fn build_app_and_mcp(
         .route("/api/ps5/pkg/scan-external", get(ps5_pkg_scan_external))
         .route("/api/ps5/pkg/metadata", get(ps5_pkg_metadata))
         .route("/api/ps5/list-dir", get(ps5_list_dir))
+        .route("/api/ps5/space-check", post(space_check::handler))
         .route("/api/ps5/disk-usage", post(disk_usage::start))
         .route("/api/ps5/disk-usage/{id}", get(disk_usage::status))
         .route("/api/ps5/disk-usage/{id}/cancel", post(disk_usage::cancel))
+        .route("/api/ps5/folder-sizes", get(folder_sizes::sizes))
+        .route(
+            "/api/ps5/folder-sizes/queue",
+            get(folder_sizes::queue_status),
+        )
+        .route("/api/ps5/folder-sizes/measure", post(folder_sizes::measure))
+        .route("/api/ps5/folder-sizes/cancel", post(folder_sizes::cancel))
         .route("/api/ps5/cleanup/scan", post(console_cleanup_api::scan))
         .route(
             "/api/ps5/tailnet",
@@ -13658,6 +14265,10 @@ fn build_app_and_mcp(
         .route(
             "/api/tailnet",
             get(tailnet_api::engine_status).post(tailnet_api::engine_op),
+        )
+        .route(
+            "/api/ps5/usbnet",
+            get(usbnet_api::status).post(usbnet_api::op),
         )
         .route("/api/tailnet/route", get(tailnet_api::route))
         .route("/api/tailnet/check", get(tailnet_api::check))
@@ -13683,6 +14294,10 @@ fn build_app_and_mcp(
         )
         .route("/api/ps5/cleanup/cancel", post(console_cleanup_api::cancel))
         .route("/api/ps5/console-tasks", get(console_tasks_api::list))
+        .route("/api/ps5/console-sync", get(console_sync_api::snapshot))
+        .route("/api/ps5/leases", get(console_sync_api::list))
+        .route("/api/ps5/leases/check", post(console_sync_api::check))
+        .route("/api/ps5/console-library", get(console_sync_api::library))
         .route(
             "/api/ps5/console-tasks/cancel",
             post(console_tasks_api::cancel),
@@ -13741,6 +14356,8 @@ fn build_app_and_mcp(
         .route("/api/lz4/building", get(lz4_api::lz4_building_handler))
         .route("/api/fpkg/build", post(fpkg_api::fpkg_build_handler))
         .route("/api/fpkg/delete", post(fpkg_api::fpkg_delete_handler))
+        .route("/api/fpkg/finish", post(fpkg_api::fpkg_finish_handler))
+        .route("/api/fpkg/unchecked", get(fpkg_api::fpkg_unchecked_handler))
         .route("/api/fpkg/ampr-emu", post(ampr_emu_api::ampr_emu_handler))
         .route(
             "/api/fpkg/zstd-runtime",
@@ -13862,7 +14479,7 @@ fn build_app_and_mcp(
             post(save_folders::post_restore),
         )
         .route("/api/save-backup/list", get(save_backup::get_list))
-        // A copy of each backup on the PS5's own M.2 or USB drive.
+        // A copy of each backup on the PS5's own internal, M.2 or USB drive.
         .route(
             "/api/save-backup/console/drives",
             get(save_backup_console::get_drives),
@@ -13928,6 +14545,20 @@ fn build_app_and_mcp(
         .route("/api/save-sync/status", get(save_sync::get_status))
         .route("/api/save-sync/apply", post(save_sync::post_apply))
         .route("/api/save-sync/dismiss", post(save_sync::post_dismiss))
+        .route("/api/save-sync/games", get(save_sync_auto::get_games))
+        .route(
+            "/api/save-sync/auto",
+            axum::routing::put(save_sync_auto::put_auto),
+        )
+        .route(
+            "/api/save-sync/sync-now",
+            post(save_sync_auto::post_sync_now),
+        )
+        .route("/api/save-sync/resolve", post(save_sync_auto::post_resolve))
+        .route(
+            "/api/save-sync/first-copy",
+            post(save_sync_auto::post_first_copy),
+        )
         .route(
             "/api/shared/{name}",
             get(shared_state::get_doc).put(shared_state::put_doc),
@@ -14019,6 +14650,7 @@ fn build_app_and_mcp(
         .route("/api/ps5/fs/move", post(ps5_fs_move))
         .route("/api/ps5/fs/unpack", post(ps5_fs_unpack))
         .route("/api/ps5/fs/extract", post(ps5_fs_extract))
+        .route("/api/ps5/fs/download-url", post(console_download::handler))
         .route("/api/ps5/dump", post(app_dump_api::dump))
         .route("/api/ps5/fs/copy", post(ps5_fs_copy))
         .route("/api/ps5/fs/op-status", get(ps5_fs_op_status))
@@ -14154,6 +14786,7 @@ fn build_app_and_mcp(
         .route("/api/ps5/fs/read-preview", post(ps5_fs_read_preview))
         .route("/api/ps5/process/list", get(ps5_process_list))
         .route("/api/ps5/elfldr/health", get(ps5_elfldr_health))
+        .route("/api/ps5/helper-silence", get(helper_silence::route))
         .route("/api/ampr/trace", get(ampr_trace::status))
         .route("/api/ampr/trace/start", post(ampr_trace::start))
         .route("/api/ampr/trace/stop", post(ampr_trace::stop))
@@ -14197,15 +14830,33 @@ fn build_app_and_mcp(
         .route("/api/ps5/power/control", post(ps5_power_control))
         .route(
             "/api/ps5/helper/stop",
-            post(move |Json(req): Json<HelperStopReq>| {
-                ps5_helper_stop(helper_stop_installs.clone(), req)
-            }),
+            post(
+                move |headers: HeaderMap,
+                      Query(confirm): Query<together_guard::ConfirmQuery>,
+                      Json(req): Json<HelperStopReq>| {
+                    ps5_helper_stop(helper_stop_installs.clone(), headers, confirm, req)
+                },
+            ),
         )
         .route(
             "/api/ps5/helper/uninstall",
-            post(move |Json(req): Json<HelperUninstallReq>| {
-                ps5_helper_uninstall(helper_uninstall_installs.clone(), req)
-            }),
+            post(
+                move |headers: HeaderMap,
+                      Query(confirm): Query<together_guard::ConfirmQuery>,
+                      Json(req): Json<HelperUninstallReq>| {
+                    ps5_helper_uninstall(helper_uninstall_installs.clone(), headers, confirm, req)
+                },
+            ),
+        )
+        .route(
+            "/api/ps5/home/restart",
+            post(
+                move |headers: HeaderMap,
+                      Query(confirm): Query<together_guard::ConfirmQuery>,
+                      Json(req): Json<home_restart_api::HomeRestartReq>| {
+                    home_restart_api::restart(home_restart_installs.clone(), headers, confirm, req)
+                },
+            ),
         )
         .route("/api/ps5/power/telemetry", get(ps5_power_telemetry))
         .route("/api/ps5/power/wake", post(ps5_power_wake))
@@ -14285,21 +14936,77 @@ fn build_app_and_mcp(
         .route("/api/pad/ws", get(pad_link::ws))
         // Play Together (#641): guests as Players 2-4 (join.rs).
         .route("/join", get(join::page))
+        .route("/join/lang/{name}", get(join_lang::file))
         .route("/api/join/ws", get(join::ws))
         .route("/api/join/relay", get(join::relay))
+        .route("/api/join/bridge", get(join::bridge))
         .route("/api/join/signal", get(join::signal))
+        // Play Together routes (join_route.rs): the checks socket a guest measures its ways with,
+        // and what the host and an agent read about each guest's way.
+        .route("/api/join/probe", get(join_route::probe))
+        .route("/api/join/routes", get(join::routes))
+        // The connection check for internet play (join_net/netcheck.rs): read-only.
+        .route("/api/join/netcheck", get(join_net::netcheck::route))
         .route("/api/join", get(join::get_state))
+        // A test guest this engine runs for a local script or agent (join_test_guest.rs).
+        .route(
+            "/api/join/test-guest",
+            get(join_test_guest::status).post(join_test_guest::start),
+        )
+        .route("/api/join/test-guest/act", post(join_test_guest::act))
+        .route("/api/join/test-guest/stop", post(join_test_guest::stop))
         .route("/api/join/open", post(join::open))
         .route("/api/join/close", post(join::close))
         .route("/api/join/invite", post(join::invite))
         .route("/api/join/decide", post(join::decide))
         .route("/api/join/kick", post(join::kick))
+        .route("/api/join/room", post(join::room))
+        .route("/api/join/unblock", post(join::unblock))
+        .route("/api/join/seat", post(join::seat))
+        // Play Rooms viewers: pause or resume one, let one talk (join_room_api.rs).
+        .route("/api/join/viewer", post(join::viewer_set))
+        // Play Rooms: the ready check, and Recent players (the host's only, join_history.rs).
+        .route("/api/join/ready", post(join::ready))
+        .route("/api/join/history", get(join_history::get))
+        .route("/api/join/history/forget", post(join_history::forget_route))
+        .route("/api/join/preview", get(join::preview))
+        .route("/api/join/rooms", get(join::rooms_proxy))
+        // Is the rooms server working (hub_status.rs): the Rooms list and the invite show it.
+        .route("/api/join/hub-status", get(hub_status::route))
+        .route("/api/join/rooms/status", get(join::rooms_status_proxy))
+        .route("/api/join/rooms/art", get(join::rooms_art_proxy))
+        // A room by its code's fingerprint (13.1.10), through to the hub's /rooms/find.
+        .route("/api/join/rooms/find", get(join::rooms_find_proxy))
+        .route(
+            "/api/join/rooms/{id}/preview",
+            get(join::rooms_preview_proxy),
+        )
         .route("/api/join/playing", post(join::playing))
         .route("/api/join/settings", post(join::set_settings))
         .route("/api/join/profiles", get(join::profiles))
+        // Play Rooms chat and voice: the host's settings, mutes, own line and mic (join_comms.rs).
+        .route("/api/join/comms", post(join_comms::set_comms))
+        .route("/api/join/mute", post(join_comms::set_mute))
+        .route("/api/join/chat", post(join_comms::host_chat))
+        .route("/api/join/voice", post(join_comms::host_voice))
+        .route("/api/join/friends", get(join_friends::list))
+        .route("/api/join/friends/forget", post(join_friends::forget_route))
+        .route("/api/join/friends/send", post(join_friends::send))
+        .route("/api/play/app", get(play_app::ws))
+        .route("/api/play/app/pair", post(play_app::pair))
+        .route("/api/play/app/unpair", post(play_app::unpair))
+        .route("/api/play/app/paired", get(play_app::paired))
+        .route("/api/play/app/moved", post(play_app::moved))
+        .route("/api/play/app/pair_confirm", post(play_app::pair_confirm))
+        // PS5Upload Play on a PS5: install, update, remove, open (play_app_install.rs).
+        .route("/api/play/app/installed", get(play_app_install::installed))
+        .route("/api/play/app/install", post(play_app_install::install))
+        .route("/api/play/app/remove", post(play_app_install::remove))
+        .route("/api/play/app/open", post(play_app_install::open))
         // Share: an app's things to a friend (share/mod.rs).
         .route("/share", get(share::page))
         .route("/api/share/ws", get(share::ws))
+        .route("/api/support", get(support_api::support))
         .route("/api/share", get(share::list).post(share::create))
         .route("/api/share/check", post(share::check))
         .route("/api/share/{id}", get(share::get_one).delete(share::cancel))
@@ -14404,6 +15111,7 @@ fn build_app_and_mcp(
         .merge(browser_payload::router(browser_payload_installs))
         .merge(payloads_api::router())
         .merge(console_tools_api::router())
+        .merge(console_automation_api::router())
         .route("/api/remote/test", post(remote::api::test_form_handler))
         .route("/api/remote/list", post(remote::api::list_dir_handler))
         .route(
@@ -14473,6 +15181,14 @@ fn build_app_and_mcp(
         .route("/api/ps5/app-icon", get(ps5_app_icon))
         .route("/api/transfer/file", post(transfer_file_handler))
         .route("/api/transfer/dir", post(transfer_dir_handler))
+        .route(
+            "/api/transfer/unfinished",
+            get(unfinished_api::list_handler),
+        )
+        .route(
+            "/api/transfer/unfinished/discard",
+            post(unfinished_api::discard_handler),
+        )
         .route("/api/transfer/zip", post(transfer_zip_handler))
         .route("/api/transfer/ps5-to-ps5", post(ps5_to_ps5_handler))
         .route(
@@ -14499,6 +15215,7 @@ fn build_app_and_mcp(
         .route("/api/transfer/rar", post(transfer_rar_handler))
         .route("/api/rar/inspect", post(rar_inspect_handler))
         .route("/api/rar/packages", post(rar_packages_handler))
+        .route("/api/archive/entries", post(archive_entries_handler))
         .route("/api/link/probe", post(link_probe_handler))
         .route("/api/link/download", post(link_download_handler))
         .route("/api/transfer/file-list", post(transfer_file_list_handler))
@@ -14893,6 +15610,21 @@ pub use mcp::stdio::run_cli as run_mcp_bridge;
 pub use convert_cli::run_cli as run_convert_cli;
 pub const CLI_USAGE: &str = convert_cli::USAGE;
 
+/// Set to `1` and the engine listens on this computer only (127.0.0.1), with play discovery
+/// off as it follows that address. For tests and dev runs that start the engine binary: a
+/// listener on every interface makes the macOS firewall ask about each new test build.
+const BIND_LOOPBACK_ENV: &str = "PS5UPLOAD_BIND_LOOPBACK";
+
+/// The address the engine binary listens on: every interface (the PS5, phones and other
+/// computers reach it there), or loopback only when [`BIND_LOOPBACK_ENV`] is `1`.
+fn cli_bind(port: u16, loopback_only: Option<&std::ffi::OsStr>) -> String {
+    let host = match loopback_only.and_then(|v| v.to_str()).map(str::trim) {
+        Some("1") => "127.0.0.1",
+        _ => "0.0.0.0",
+    };
+    format!("{host}:{port}")
+}
+
 pub async fn run_cli() {
     install_panic_logger();
     // `PS5UPLOAD_ENGINE_PORT` matches the name the desktop client sets
@@ -14911,10 +15643,11 @@ pub async fn run_cli() {
     // log, rather than only after the first failed install.
     if pkg_install::bridged_container_without_pkg_host_ip() {
         eprintln!(
-            "[ps5upload-engine] WARNING: running in a container with bridge networking and no \
-             PS5UPLOAD_PKG_HOST_IP. Stream installs will fail: the PS5 would be told to fetch \
-             from the container's internal address. Use host networking (--network host), or \
-             set PS5UPLOAD_PKG_HOST_IP to this host's LAN IP."
+            "[ps5upload-engine] WARNING: running in a container that sees only its own address \
+             (bridge networking, or Docker Desktop on a Mac or Windows, even with host \
+             networking) and no PS5UPLOAD_PKG_HOST_IP. Stream installs and invite links would \
+             use an address the PS5 and other devices cannot reach. Set PS5UPLOAD_PKG_HOST_IP \
+             to this computer's LAN address (on Linux, host networking also works)."
         );
     }
     // A mounted folder the engine's user cannot write (or read) fails later as a vague error in
@@ -14956,11 +15689,12 @@ pub async fn run_cli() {
     // (exit_on_error = true), so the returned Result is only `Ok(())`
     // on normal graceful shutdown.
     let _ = run(EngineConfig {
-        bind: format!("0.0.0.0:{port}"),
+        bind: cli_bind(port, std::env::var_os(BIND_LOOPBACK_ENV).as_deref()),
         ps5_addr,
         parent_watch: true,
         exit_on_error: true,
         allow_ips,
+        https_port: https_serve::port_from_env(port),
     })
     .await;
 }
@@ -14978,6 +15712,7 @@ pub async fn serve_in_process(bind: &str, ps5_addr: String) -> anyhow::Result<()
         parent_watch: false,
         exit_on_error: false,
         allow_ips: Vec::new(),
+        https_port: None,
     })
     .await
 }
@@ -15213,7 +15948,17 @@ mod loopback_guard_tests {
         let c = cfg(&[]);
         assert!(loopback_allows(&c, ip("192.168.1.30"), "/join"));
         assert!(loopback_allows(&c, ip("192.168.1.30"), "/api/join/ws"));
+        // Its other languages (join_lang.rs), and nothing else under /join/.
+        assert!(loopback_allows(
+            &c,
+            ip("192.168.1.30"),
+            "/join/lang/de.json"
+        ));
         assert!(loopback_allows(&c, ip("100.101.2.3"), "/api/join/signal"));
+        assert!(loopback_allows(&c, ip("100.101.2.3"), "/api/join/probe"));
+        assert!(loopback_allows(&c, ip("192.168.1.30"), "/api/join/preview"));
+        // PS5Upload Play on a PS5 joining an internet room through this engine.
+        assert!(loopback_allows(&c, ip("192.168.1.40"), "/api/join/bridge"));
         // The host's side of Play Together stays on this computer.
         for p in [
             "/api/join",
@@ -15222,19 +15967,105 @@ mod loopback_guard_tests {
             "/api/join/invite",
             "/api/join/decide",
             "/api/join/kick",
+            "/api/join/room",
+            "/api/join/rooms",
+            "/api/join/hub-status",
+            "/api/join/seat",
+            "/api/join/viewer",
+            "/api/join/unblock",
+            "/api/join/ready",
+            "/api/join/history",
+            "/api/join/history/forget",
             "/api/join/playing",
             "/api/join/settings",
+            "/api/join/comms",
+            "/api/join/mute",
+            "/api/join/chat",
+            "/api/join/voice",
             "/api/join/relay",
+            "/api/join/routes",
+            "/api/join/netcheck",
+            "/api/join/probe/x",
             "/api/join/ws/x",
             "/api/join/wsx",
             "/api/join/signal/x",
+            "/api/join/bridge/x",
             "/join/../api/join/open",
             "/joinx",
             "/join/x",
+            "/join/lang/",
+            "/join/lang/x.json",
+            "/join/lang/../../api/join/open",
         ] {
             assert!(!loopback_allows(&c, ip("192.168.1.30"), p), "{p}");
         }
         assert!(loopback_allows(&c, ip("127.0.0.1"), "/api/join/open"));
+    }
+
+    /// The main listener's guard is not widened for Tailscale: a 100.x peer (the system app's, or
+    /// anyone routed here) is a LAN peer. The engine's own node never delivers here at all; its
+    /// guest port has a listener and router of its own (tailnet_guest.rs).
+    #[test]
+    fn a_tailnet_peer_on_the_main_listener_is_a_lan_peer() {
+        let c = cfg(&[]);
+        for p in ["/api/join/ws", "/api/play/app"] {
+            assert!(loopback_allows(&c, ip("100.101.2.3"), p), "{p}");
+        }
+        for p in [
+            "/api/join/open",
+            "/api/play/app/pair",
+            "/api/play/app/paired",
+            "/api/ps5/status",
+            "/api/tailnet/status",
+            "/api/jobs",
+        ] {
+            assert!(!loopback_allows(&c, ip("100.101.2.3"), p), "{p}");
+        }
+    }
+
+    #[test]
+    fn ps5upload_play_reaches_only_its_socket_and_pairing_stays_on_this_computer() {
+        let c = cfg(&[]);
+        assert!(loopback_allows(&c, ip("192.168.1.50"), "/api/play/app"));
+        for p in [
+            "/api/play/app/pair",
+            "/api/play/app/unpair",
+            "/api/play/app/paired",
+            "/api/play/app/moved",
+            "/api/play/app/pair_confirm",
+            "/api/play/app/x",
+            "/api/play/appx",
+            "/api/play",
+        ] {
+            assert!(!loopback_allows(&c, ip("192.168.1.50"), p), "{p}");
+        }
+        assert!(loopback_allows(&c, ip("127.0.0.1"), "/api/play/app/pair"));
+        assert!(loopback_allows(&c, ip("127.0.0.1"), "/api/play/app/moved"));
+        assert!(loopback_allows(
+            &c,
+            ip("127.0.0.1"),
+            "/api/play/app/pair_confirm"
+        ));
+    }
+
+    #[test]
+    fn the_engine_binary_listens_on_every_interface_unless_told_loopback() {
+        use std::ffi::OsStr;
+        // The product default: unset (or anything but 1) keeps every interface.
+        assert_eq!(super::cli_bind(19113, None), "0.0.0.0:19113");
+        assert_eq!(
+            super::cli_bind(19113, Some(OsStr::new(""))),
+            "0.0.0.0:19113"
+        );
+        assert_eq!(
+            super::cli_bind(19113, Some(OsStr::new("0"))),
+            "0.0.0.0:19113"
+        );
+        assert_eq!(
+            super::cli_bind(8080, Some(OsStr::new("1"))),
+            "127.0.0.1:8080"
+        );
+        assert_eq!(super::BIND_LOOPBACK_ENV, "PS5UPLOAD_BIND_LOOPBACK");
     }
 
     #[test]
@@ -15696,6 +16527,7 @@ mod helpers_tests {
             bandwidth_cap_mbps: None,
             skip_existing: None,
             unescape_names: false,
+            recover: false,
         };
 
         let resp = transfer_dir_handler(State(state), Json(req))
@@ -15763,6 +16595,7 @@ mod helpers_tests {
             bandwidth_cap_mbps: None,
             skip_existing: None,
             unescape_names: false,
+            recover: false,
         };
         let _ = transfer_dir_handler(State(state), Json(req))
             .await
@@ -15807,6 +16640,7 @@ mod helpers_tests {
             bandwidth_cap_mbps: None,
             skip_existing: Some("sometimes".to_string()),
             unescape_names: false,
+            recover: false,
         };
         let resp = transfer_dir_handler(State(state), Json(req))
             .await
@@ -16088,6 +16922,29 @@ mod helpers_tests {
     }
 
     #[test]
+    fn a_running_job_says_which_link_only_for_a_console_with_a_usb_adapter() {
+        use ps5upload_core::route::Link;
+        use ps5upload_core::transfer::LiveNotes;
+        let n = LiveNotes::default();
+        let running = serde_json::json!({"status": "running", "bytes_sent": 1});
+        // No adapter ever reported: nothing new.
+        n.note_link(None);
+        let v = merge_live_notes(Some(&n), running.clone());
+        assert!(v.get("link").is_none() && v.get("link_mbps").is_none());
+        n.note_link(Some(Link::Usb { mbps: 2500 }));
+        let v = merge_live_notes(Some(&n), running.clone());
+        assert_eq!(
+            (v["link"].as_str(), v["link_mbps"].as_u64()),
+            (Some("usb"), Some(2500))
+        );
+        // Fell back to the console's own address: no speed.
+        n.note_link(Some(Link::Console));
+        let v = merge_live_notes(Some(&n), running.clone());
+        assert_eq!(v["link"], "console");
+        assert!(v.get("link_mbps").is_none());
+    }
+
+    #[test]
     fn a_running_snapshot_carries_the_live_notes_and_a_finished_one_does_not() {
         use ps5upload_core::transfer::{LiveNotes, LIVE_PHASE_SKIPPING};
         use std::sync::atomic::Ordering::Relaxed;
@@ -16355,9 +17212,12 @@ mod helpers_tests {
         assert_eq!(del.status(), StatusCode::BAD_REQUEST);
         let power = ps5_power_control(
             State(state),
+            HeaderMap::new(),
+            Query(together_guard::ConfirmQuery::default()),
             Json(PowerControlReq {
                 addr: Some(String::new()),
                 action: "reboot".into(),
+                confirm_friends: false,
             }),
         )
         .await
@@ -17254,6 +18114,42 @@ mod no_delay_tests {
     }
 }
 
+#[cfg(test)]
+mod stop_tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+
+    /// A stopping engine waits for its resumable builds to save, and no longer than its limit:
+    /// it must never stay behind for a job.
+    #[test]
+    fn a_stopping_engine_waits_for_saves_but_never_past_its_limit() {
+        // Nothing writing: at once.
+        let t = Instant::now();
+        assert_eq!(super::save_running_builds(Duration::from_secs(5), || 0), 0);
+        assert!(t.elapsed() < Duration::from_secs(1));
+        // Two builds that save after a moment: waited for.
+        let asked = AtomicUsize::new(0);
+        let left = super::save_running_builds(Duration::from_secs(5), || {
+            2usize.saturating_sub(asked.fetch_add(1, Ordering::Relaxed) / 3)
+        });
+        assert_eq!(left, 0);
+        assert!(asked.load(Ordering::Relaxed) >= 7);
+        // One that never does (a disk that hangs): given up on at the limit.
+        let t = Instant::now();
+        assert_eq!(
+            super::save_running_builds(Duration::from_millis(200), || 1),
+            1
+        );
+        let took = t.elapsed();
+        assert!(
+            took >= Duration::from_millis(200) && took < Duration::from_secs(3),
+            "{took:?}"
+        );
+        // The whole stop stays inside the ceiling that ends the process.
+        assert!(super::SAVE_AT_STOP < super::DRAIN_CEILING);
+    }
+}
+
 // Test scratch paths removed when the test process exits (engine/test-support/test_tmp.rs).
 #[cfg(test)]
 #[path = "../../../test-support/test_tmp.rs"]
@@ -17266,4 +18162,36 @@ pub(crate) fn test_scratch(path: std::path::PathBuf) -> std::path::PathBuf {
     return test_tmp::remove_at_exit(path);
     #[cfg(not(test))]
     path
+}
+
+#[cfg(test)]
+mod icon_unreachable_tests {
+    use super::*;
+
+    /// A console whose helper does not answer is "can't reach it" (503), never "this game has no
+    /// cover" (404): the app then tries again instead of showing the glyph, and nothing is kept.
+    #[tokio::test]
+    async fn an_unreachable_console_is_not_a_missing_cover() {
+        // Nothing listens on port 9 here: every read is refused at once.
+        let addr = "127.0.0.1:9".to_string();
+        for thumb in [None, Some(256)] {
+            let r = serve_cached_icon(
+                addr.clone(),
+                "app",
+                "PPSA99901".into(),
+                app_icon_paths("PPSA99901"),
+                None,
+                thumb,
+            )
+            .await;
+            assert_eq!(r.status(), StatusCode::SERVICE_UNAVAILABLE, "{thumb:?}");
+            let body = axum::body::to_bytes(r.into_body(), 1 << 16).await.unwrap();
+            let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(v["error"], "console_unreachable");
+        }
+        assert!(matches!(
+            icon_cache::get(&addr, "app", "PPSA99901"),
+            icon_cache::Cached::Unknown
+        ));
+    }
 }

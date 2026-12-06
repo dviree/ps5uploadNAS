@@ -23,7 +23,10 @@
 //! "After a game closes" is seen by asking each console for its running app every minute: a
 //! title that was running and no longer is was closed, and its saves that changed are backed up.
 //! A console that does not answer (off, resting) tells nothing, so a game is never taken for
-//! closed because the console went quiet.
+//! closed because the console went quiet. The games closed and not backed up yet are kept in the
+//! engine's state folder (`save-backup-server-pending.json`), so an engine that restarts (an
+//! update, a reboot, a crash) still backs them up: nothing else would bring them back, since a
+//! game that is closed is not seen closing again.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Write};
@@ -44,8 +47,8 @@ use sha2::{Digest, Sha256};
 use crate::emulator_saves;
 use crate::remote::{self, PutProgress, RemoteFs};
 use crate::save_backup::{
-    self as local, done_key, json_error, now_ms, parse_backup_name, plain, stamp, BackupFile, Done,
-    SETTLE_SECS,
+    self as local, changed_since, done_key, json_error, now_ms, parse_backup_name, plain, stamp,
+    waited, BackupFile, Done,
 };
 use crate::save_backup_pass::{
     self as pass, share_pass, Records, Retry, ShareOut, SharePass, Work,
@@ -69,7 +72,7 @@ const READ_CHUNK: u64 = 4 << 20;
 pub enum Mode {
     #[default]
     Off,
-    /// Every `every_hours`.
+    /// Every `every_minutes` (or `every_hours`).
     Interval,
     /// Each time a game is closed on a console.
     AfterClose,
@@ -84,6 +87,10 @@ pub struct ServerSettings {
     pub target: String,
     #[serde(default = "default_hours")]
     pub every_hours: u32,
+    /// Minutes between interval passes (10 to 10080), the app's choice of 10 min, 30 min, 1 hour,
+    /// 6 hours or a day; 0: `every_hours`. A settings file from before it was a choice reads as 0.
+    #[serde(default)]
+    pub every_minutes: u32,
     #[serde(default = "default_keep")]
     pub keep: u32,
     /// The consoles to back up (bare IPs); empty: every console the app knows.
@@ -92,8 +99,14 @@ pub struct ServerSettings {
     /// The console users to back up; empty: every user.
     #[serde(default)]
     pub users: Vec<u32>,
-    /// A drive in the PS5 itself (`/mnt/ext<N>` M.2, `/mnt/usb<N>` USB) that also gets a copy of
-    /// each backup this makes, in `ps5upload/save-backups` (#885); "" for none. The copy is made
+    /// Console users left out of the backup, whatever `users` says. Leaving one user out of
+    /// "every user" is said here, so the other consoles' users (not known where the choice is
+    /// made) stay in. A settings file from before it reads as none.
+    #[serde(default)]
+    pub users_skip: Vec<u32>,
+    /// A drive in the PS5 itself (`/data` internal, `/mnt/ext<N>` M.2, `/mnt/usb<N>` USB) that
+    /// also gets a copy of each backup this makes, in `ps5upload/save-backups` (#885); "" for
+    /// none. The copy is made
     /// even when the server can't be reached, and the server is tried again at the next pass.
     #[serde(default)]
     pub console_drive: String,
@@ -127,6 +140,16 @@ impl ServerSettings {
         }
     }
 
+    /// The wait between interval passes, in milliseconds: `every_minutes` when set, else
+    /// `every_hours`, each kept in its range.
+    pub fn every_ms(&self) -> u64 {
+        if self.every_minutes > 0 {
+            u64::from(clamp_minutes(self.every_minutes)) * 60_000
+        } else {
+            u64::from(clamp_hours(self.every_hours)) * 3_600_000
+        }
+    }
+
     /// Versions of each save kept on the PS5 drive.
     pub fn drive_keep(&self) -> u32 {
         if self.console_keep == 0 {
@@ -150,9 +173,11 @@ impl Default for ServerSettings {
             mode: Mode::Off,
             target: String::new(),
             every_hours: DEFAULT_HOURS,
+            every_minutes: 0,
             keep: local::DEFAULT_KEEP,
             hosts: Vec::new(),
             users: Vec::new(),
+            users_skip: Vec::new(),
             console_drive: String::new(),
             console_keep: 0,
             layout: Layout::ByGame,
@@ -165,6 +190,11 @@ impl Default for ServerSettings {
 
 pub fn clamp_hours(n: u32) -> u32 {
     n.clamp(1, 24 * 7)
+}
+
+/// `every_minutes` kept from 10 minutes to a week.
+pub fn clamp_minutes(n: u32) -> u32 {
+    n.clamp(10, 60 * 24 * 7)
 }
 
 /// A backup written to the server and read back whole.
@@ -226,10 +256,10 @@ pub struct HostRun {
 struct Persisted {
     #[serde(default)]
     status: ServerStatus,
-    /// Console and save path → the save's time when it was last backed up to the server.
+    /// Console and save path → what the save was when it was last backed up to the server.
     #[serde(default)]
     done: Done,
-    /// Console and save path → the save's time when it was last copied to the PS5 drive: kept
+    /// Console and save path → what the save was when it was last copied to the PS5 drive: kept
     /// apart from `done`, so a server that was away is tried again without the drive getting
     /// the same save twice, and a drive that was away gets it without the server.
     #[serde(default)]
@@ -240,13 +270,13 @@ struct Persisted {
 
 // ── when to back up (pure, tested) ──────────────────────────────────────
 
-/// Whether an interval pass of a console is due: never backed up, or `hours` since the last full
-/// one, and not tried in the last `RETRY_MS` (a server or console that keeps failing is not
-/// hammered every minute).
-pub fn host_due(run: &HostRun, now_ms: u64, hours: u32) -> bool {
-    let every = clamp_hours(hours) as u64 * 3_600_000;
-    let interval_up = run.ok_ms == 0 || now_ms.saturating_sub(run.ok_ms) >= every;
-    let retry_up = run.tried_ms == 0 || now_ms.saturating_sub(run.tried_ms) >= RETRY_MS.min(every);
+/// Whether an interval pass of a console is due: never backed up, or `every` ms (at least a
+/// minute) since the last full one, and not tried in the last `RETRY_MS` or `every`, the shorter
+/// (a server or console that keeps failing is not hammered every minute).
+pub fn host_due(run: &HostRun, now_ms: u64, every: u64) -> bool {
+    let every = every.max(60_000);
+    let interval_up = run.ok_ms == 0 || waited(run.ok_ms, now_ms, every);
+    let retry_up = run.tried_ms == 0 || waited(run.tried_ms, now_ms, RETRY_MS.min(every));
     interval_up && retry_up
 }
 
@@ -262,13 +292,15 @@ pub fn closed_titles(before: Option<&BTreeSet<String>>, now: &BTreeSet<String>) 
 /// `RETRY_MS` of the last failed try. Each try copies the save off the console before it reaches
 /// the server, so a server that is off for the night must not have the console read every minute.
 pub fn pending_due(tried_ms: Option<u64>, now_ms: u64) -> bool {
-    tried_ms.is_none_or(|t| now_ms.saturating_sub(t) >= RETRY_MS)
+    tried_ms.is_none_or(|t| waited(t, now_ms, RETRY_MS))
 }
 
 /// Which saves a pass backs up.
 pub struct Pick<'a> {
     /// Only these users; empty: all.
     pub users: &'a [u32],
+    /// Never these users.
+    pub users_skip: &'a [u32],
     /// Only this game (a game that was closed).
     pub title: Option<&'a str>,
     /// Leave a save written in the last few minutes for later (it may still be being written).
@@ -278,11 +310,6 @@ pub struct Pick<'a> {
     /// With a PS5 drive chosen, what is on it already: a save changed since its last copy there
     /// is due as well, though the server has it (#885).
     pub drive_done: Option<&'a Done>,
-}
-
-/// Whether `e` changed since its time in `done` (never there: changed).
-fn changed_since(host: &str, e: &SaveEntry, done: &Done) -> bool {
-    e.mtime > done.get(&done_key(host, &e.path)).copied().unwrap_or(0)
 }
 
 /// The saves of `host` that need a backup on the server: a game's, changed since its last one
@@ -305,16 +332,16 @@ pub fn due_saves<'a>(
                 && e.mtime > 0
                 && (changed_since(host, e, done)
                     || pick.drive_done.is_some_and(|d| changed_since(host, e, d)))
-                && (pick.users.is_empty()
-                    || emulator_saves::is_emulator_save(e)
-                    || pick.users.contains(&(e.user_id as u32)))
+                && (emulator_saves::is_emulator_save(e)
+                    || ((pick.users.is_empty() || pick.users.contains(&(e.user_id as u32)))
+                        && !pick.users_skip.contains(&(e.user_id as u32))))
                 && pick
                     .title
                     .is_none_or(|t| apps.iter().any(|a| a.eq_ignore_ascii_case(t)))
                 && !apps
                     .iter()
                     .any(|a| pick.running.contains(&a.to_ascii_uppercase()))
-                && (!pick.settle || now_secs - e.mtime >= SETTLE_SECS)
+                && (!pick.settle || local::settled(now_secs, e.mtime))
         })
         .collect()
 }
@@ -323,6 +350,57 @@ pub fn due_saves<'a>(
 
 const SETTINGS_FILE: &str = "save-backup-server.json";
 const STATE_FILE: &str = "save-backup-server-state.json";
+/// The games closed and not backed up yet, kept across a restart.
+const PENDING_FILE: &str = "save-backup-server-pending.json";
+/// No more consoles and games than this are kept in [`PENDING_FILE`].
+const PENDING_HOSTS: usize = 64;
+const PENDING_TITLES: usize = 512;
+
+/// Console → the games closed there and not backed up yet.
+type Pending = BTreeMap<String, BTreeSet<String>>;
+
+/// What of the list is kept on disk: no console without a game, and no more than the bounds.
+fn pending_to_keep(pending: &Pending) -> Pending {
+    pending
+        .iter()
+        .filter(|(_, titles)| !titles.is_empty())
+        .take(PENDING_HOSTS)
+        .map(|(host, titles)| {
+            (
+                host.clone(),
+                titles.iter().take(PENDING_TITLES).cloned().collect(),
+            )
+        })
+        .collect()
+}
+
+/// The list an earlier engine left in `path` (none: nothing is kept, as in tests).
+fn load_pending(path: Option<&Path>) -> Pending {
+    path.map(|p| pending_to_keep(&local::load_from::<Pending>(p)))
+        .unwrap_or_default()
+}
+
+/// Writes the list to `path` (through a temporary file) when it is not what `saved` says is
+/// there already: the list is looked at every minute and changes a few times a day.
+fn save_pending(path: Option<&Path>, pending: &Pending, saved: &mut Pending) {
+    let keep = pending_to_keep(pending);
+    if keep == *saved {
+        return;
+    }
+    let Some(path) = path else {
+        return;
+    };
+    match local::save_to(path, &keep) {
+        Ok(()) => *saved = keep,
+        Err(e) => crate::log_warn!("save backup to server: {e}"),
+    }
+}
+
+/// Keeps the list of games still to back up for the next engine, if it changed.
+fn persist_pending(g: &mut Shared) {
+    let path = local::state_file(PENDING_FILE);
+    save_pending(path.as_deref(), &g.pending, &mut g.pending_saved);
+}
 
 struct Shared {
     settings: ServerSettings,
@@ -330,7 +408,10 @@ struct Shared {
     /// The titles seen running on each console at the last look.
     seen: BTreeMap<String, BTreeSet<String>>,
     /// Games closed and not backed up yet (a busy console, a failed pass): console → titles.
-    pending: BTreeMap<String, BTreeSet<String>>,
+    /// Kept in [`PENDING_FILE`] ([`persist_pending`]) and read back at start.
+    pending: Pending,
+    /// What [`PENDING_FILE`] holds now.
+    pending_saved: Pending,
     /// When a console's pending games were last tried and one failed (Unix ms): console → time.
     pending_tried: BTreeMap<String, u64>,
 }
@@ -338,11 +419,14 @@ struct Shared {
 fn shared() -> &'static Mutex<Shared> {
     static S: OnceLock<Mutex<Shared>> = OnceLock::new();
     S.get_or_init(|| {
+        // What an engine that stopped still had to back up: tried at the first look.
+        let pending = load_pending(local::state_file(PENDING_FILE).as_deref());
         Mutex::new(Shared {
             settings: local::load(SETTINGS_FILE),
             state: local::load(STATE_FILE),
             seen: BTreeMap::new(),
-            pending: BTreeMap::new(),
+            pending_saved: pending.clone(),
+            pending,
             pending_tried: BTreeMap::new(),
         })
     })
@@ -678,9 +762,11 @@ pub(crate) async fn store_verified_with(
     // Older backups go only once the new one is there and checked, counted in both layouts.
     // The backup is made by now: a listing that fails prunes nothing there this time, and does
     // not fail the backup (it would be sent again at the next look, a second copy beside this).
+    // Only the backups of the PS5 this one is from (its folder, `rel`, says which): another
+    // console's in the same share are never counted or deleted.
     let files = with_listings(fs, folder, |list| layout::backup_files(list, title_id)).await;
-    let tag = backup_tag(name);
-    for old in layout::to_prune(&files, title_id, user_id, tag, keep) {
+    let (tag, console) = (backup_tag(name), layout::console_of_rel(rel));
+    for old in layout::to_prune_unread(&files, title_id, user_id, tag, keep, console) {
         let p = layout::join(folder, &old.rel());
         if p == target {
             continue;
@@ -688,6 +774,7 @@ pub(crate) async fn store_verified_with(
         let _ = fs.remove_file(&p).await;
         let _ = fs.remove_file(&sidecar(&p)).await;
     }
+    local::note_shared_left(folder, &files, title_id, user_id, tag, console);
     Ok(Verified {
         title_id: title_id.to_string(),
         file: name.to_string(),
@@ -715,6 +802,7 @@ pub async fn list_on_server(
             let (user_id, stamp) = parse_backup_name(title_id, &f.name)?;
             Some(BackupFile {
                 tag: backup_tag(&f.name).map(String::from),
+                made_on: f.console().map(String::from),
                 file: f.name,
                 title_id: title_id.to_string(),
                 user_id,
@@ -847,7 +935,11 @@ pub(crate) fn export_decrypted(
         layout: Layout::ByUser,
         game_names: s.game_names,
     };
-    let owner = local::owner_of(host, entry, arrange);
+    let mut owner = local::owner_of(host, entry, arrange);
+    if auto_keep.is_none() {
+        // A file the person asked for is never deleted by the app: it goes where it always did.
+        owner.console = None;
+    }
     let name = local::decrypted_name(entry, auto_keep.is_some(), &shared.name);
     let scratch = shared.zip.with_file_name("readback.zip");
     let result = rt().block_on(async {
@@ -873,7 +965,10 @@ pub(crate) fn export_decrypted(
             })
             .await;
             let tag = Some(layout::DECRYPTED_TAG);
-            for old in layout::to_prune(&files, &entry.title_id, owner.user, tag, keep) {
+            let console = owner.console.as_deref();
+            for old in
+                layout::to_prune_unread(&files, &entry.title_id, owner.user, tag, keep, console)
+            {
                 let p = layout::join(&folder, &old.rel());
                 if p != target {
                     let _ = fs.remove_file(&p).await;
@@ -936,11 +1031,11 @@ impl Records for Kept {
         }
     }
 
-    fn mark(&self, place: Place, key: &str, mtime: i64) {
+    fn mark(&self, place: Place, key: &str, seen: local::Seen) {
         let mut g = lock();
         match place {
-            Place::Share => g.state.done.insert(key.to_string(), mtime),
-            Place::Drive => g.state.console_done.insert(key.to_string(), mtime),
+            Place::Share => g.state.done.insert(key.to_string(), seen),
+            Place::Drive => g.state.console_done.insert(key.to_string(), seen),
             Place::Local => return,
         };
         persist(&g);
@@ -1037,6 +1132,7 @@ fn keep_missing(s: &ServerSettings, out: &ShareOut, now: u64) {
             .extend(titles.iter().cloned());
         g.pending_tried.insert(host.clone(), now);
     }
+    persist_pending(&mut g);
 }
 
 /// One look: the running games (after-close mode) and any pass that is due.
@@ -1072,8 +1168,13 @@ pub fn tick() {
                     if !closed.is_empty() {
                         g.pending_tried.remove(&host);
                     }
+                    let any_closed = !closed.is_empty();
                     g.pending.entry(host.clone()).or_default().extend(closed);
                     g.seen.insert(host.clone(), titles);
+                    if any_closed {
+                        // On disk before the backup is tried: a restart now still runs it.
+                        persist_pending(&mut g);
+                    }
                 }
                 if local::console_busy(&host) {
                     continue;
@@ -1096,7 +1197,7 @@ pub fn tick() {
             }
             Mode::Interval => {
                 let run = lock().state.hosts.get(&host).copied().unwrap_or_default();
-                if !host_due(&run, now, s.every_hours) || local::console_busy(&host) {
+                if !host_due(&run, now, s.every_ms()) || local::console_busy(&host) {
                     continue;
                 }
                 work.push((host.clone(), None));
@@ -1161,6 +1262,7 @@ pub fn tick() {
             for h in cleared {
                 g.pending_tried.remove(&h);
             }
+            persist_pending(&mut g);
         }
         persist(&g);
     }
@@ -1249,7 +1351,9 @@ fn mark_restored(host: &str, save_path: &str) {
         return;
     };
     let mut g = lock();
-    g.state.done.insert(done_key(host, save_path), entry.mtime);
+    g.state
+        .done
+        .insert(done_key(host, save_path), local::Seen::of(entry));
     persist(&g);
 }
 
@@ -1273,7 +1377,7 @@ fn view() -> Value {
     let s = &g.settings;
     // When the next interval pass is due, the soonest of the chosen consoles.
     let next_at = (s.mode == Mode::Interval && !s.target.trim().is_empty()).then(|| {
-        let every = clamp_hours(s.every_hours) as u64 * 3_600_000;
+        let every = s.every_ms();
         hosts_of(s)
             .iter()
             .map(|h| {
@@ -1299,12 +1403,17 @@ pub async fn get_view() -> Response {
 pub struct Patch {
     pub mode: Option<Mode>,
     pub target: Option<String>,
+    /// Hours between interval passes, 1 to 168 (clears `every_minutes`).
     pub every_hours: Option<u32>,
+    /// Minutes between interval passes, 10 to 10080 (10 min, 30 min, 1 hour, 6 hours, a day…).
+    pub every_minutes: Option<u32>,
     pub keep: Option<u32>,
     pub hosts: Option<Vec<String>>,
     pub users: Option<Vec<u32>>,
-    /// The PS5 drive that also gets a copy of each backup (`/mnt/ext<N>`, `/mnt/usb<N>`); "" for
-    /// none (#885).
+    /// Console users left out of the backup (with `users` empty: everyone but these).
+    pub users_skip: Option<Vec<u32>>,
+    /// The PS5 drive that also gets a copy of each backup (`/data`, `/mnt/ext<N>`,
+    /// `/mnt/usb<N>`); "" for none (#885).
     pub console_drive: Option<String>,
     /// Versions of each save kept on that drive, 1 to 50; 0: as many as `keep`.
     pub console_keep: Option<u32>,
@@ -1352,6 +1461,10 @@ pub async fn put_settings(Json(p): Json<Patch>) -> Response {
     }
     if let Some(h) = p.every_hours {
         next.every_hours = clamp_hours(h);
+        next.every_minutes = 0;
+    }
+    if let Some(m) = p.every_minutes {
+        next.every_minutes = clamp_minutes(m);
     }
     if let Some(k) = p.keep {
         next.keep = local::clamp_keep(k);
@@ -1371,12 +1484,17 @@ pub async fn put_settings(Json(p): Json<Patch>) -> Response {
         u.dedup();
         next.users = u;
     }
+    if let Some(mut u) = p.users_skip {
+        u.sort_unstable();
+        u.dedup();
+        next.users_skip = u;
+    }
     if let Some(d) = p.console_drive {
         let d = d.trim().trim_end_matches('/').to_string();
         if !d.is_empty() && !crate::save_backup_console::drive_path_ok(&d) {
             return json_error(
                 StatusCode::BAD_REQUEST,
-                "console_drive must be a PS5 M.2 or USB drive (/mnt/ext0, /mnt/usb0, …) or empty",
+                "console_drive must be a PS5 drive (/data, /mnt/ext0, /mnt/usb0, …) or empty",
             );
         }
         next.console_drive = d;
@@ -1539,23 +1657,44 @@ mod tests {
     fn an_interval_pass_is_due_after_its_hours_and_retries_sooner() {
         let h = 3_600_000u64;
         // Never backed up: due at once.
-        assert!(host_due(&HostRun::default(), 10 * h, 6));
+        assert!(host_due(&HostRun::default(), 10 * h, 6 * h));
         // Backed up 5 h ago, every 6 h: not yet; 6 h ago: due.
         let run = HostRun {
             ok_ms: 10 * h,
             tried_ms: 10 * h,
         };
-        assert!(!host_due(&run, 15 * h, 6));
-        assert!(host_due(&run, 16 * h, 6));
+        assert!(!host_due(&run, 15 * h, 6 * h));
+        assert!(host_due(&run, 16 * h, 6 * h));
         // A failed try 10 min ago waits; 30 min ago tries again, not a whole interval later.
         let failing = HostRun {
             ok_ms: 0,
             tried_ms: 10 * h,
         };
-        assert!(!host_due(&failing, 10 * h + 10 * 60_000, 6));
-        assert!(host_due(&failing, 10 * h + RETRY_MS, 6));
-        // Hours are clamped: 0 means 1.
-        assert!(host_due(&run, 11 * h, 0));
+        assert!(!host_due(&failing, 10 * h + 10 * 60_000, 6 * h));
+        assert!(host_due(&failing, 10 * h + RETRY_MS, 6 * h));
+        // Every 10 minutes: due after 10, and a failed try waits 10, not 30.
+        let m = 60_000u64;
+        assert!(!host_due(&run, 10 * h + 9 * m, 10 * m));
+        assert!(host_due(&run, 10 * h + 10 * m, 10 * m));
+        assert!(host_due(&failing, 10 * h + 10 * m, 10 * m));
+        // Never under a minute.
+        assert!(!host_due(&run, 10 * h + 30_000, 0));
+    }
+
+    #[test]
+    fn the_interval_is_minutes_when_chosen_else_hours() {
+        let mut s = ServerSettings::default();
+        assert_eq!(s.every_ms(), u64::from(DEFAULT_HOURS) * 3_600_000);
+        s.every_minutes = 30;
+        assert_eq!(s.every_ms(), 30 * 60_000);
+        s.every_minutes = 1440;
+        assert_eq!(s.every_ms(), 24 * 3_600_000);
+        // Kept from 10 minutes to a week.
+        s.every_minutes = 1;
+        assert_eq!(s.every_ms(), 10 * 60_000);
+        s.every_minutes = 1_000_000;
+        assert_eq!(s.every_ms(), 7 * 24 * 3_600_000);
+        assert_eq!(clamp_minutes(0), 10);
     }
 
     #[test]
@@ -1565,6 +1704,8 @@ mod tests {
         assert!(!pending_due(Some(t), t + 60_000));
         assert!(!pending_due(Some(t), t + RETRY_MS - 1));
         assert!(pending_due(Some(t), t + RETRY_MS));
+        // Tried while this computer's clock was a year ahead, set right since: not a year's wait.
+        assert!(pending_due(Some(t + 365 * 24 * 3_600_000), t));
     }
 
     #[test]
@@ -1596,6 +1737,7 @@ mod tests {
         let paths = |v: Vec<&SaveEntry>| v.into_iter().map(|e| e.path.clone()).collect::<Vec<_>>();
         let all = Pick {
             users: &[],
+            users_skip: &[],
             title: None,
             settle: false,
             running: &none,
@@ -1620,6 +1762,25 @@ mod tests {
             paths(due_saves("h", &saves, &Done::new(), 2000, &user)),
             ["/u2/A"]
         );
+        // Every user but one: the rest stay in, whichever console they are on.
+        let skip = Pick {
+            users_skip: &[1],
+            ..all
+        };
+        assert_eq!(
+            paths(due_saves("h", &saves, &Done::new(), 2000, &skip)),
+            ["/u2/A"]
+        );
+        // Left out wins over picked.
+        let both = Pick {
+            users: &[1, 2],
+            users_skip: &[1],
+            ..all
+        };
+        assert_eq!(
+            paths(due_saves("h", &saves, &Done::new(), 2000, &both)),
+            ["/u2/A"]
+        );
         let title = Pick {
             title: Some("ppsa00002"),
             ..all
@@ -1640,10 +1801,62 @@ mod tests {
         );
         // Already on the server at this time: not again.
         let mut done = Done::new();
-        done.insert(done_key("h", "/u1/A"), 1000);
+        done.insert(done_key("h", "/u1/A"), local::Seen::of(&saves[0]));
         assert_eq!(
             paths(due_saves("h", &saves, &done, 2000, &all)),
             ["/u2/A", "/u1/B"]
+        );
+    }
+
+    /// The times a console was last backed up and tried were written while this computer's clock
+    /// was ahead (a NAS that started with a wrong date), and it was set right since: the console
+    /// is due now, not when the clock gets back there. Once: the next times are right.
+    #[test]
+    fn a_pass_is_due_after_this_computers_clock_was_set_back() {
+        let (h, now) = (3_600_000u64, 1_800_000_000_000u64);
+        let ahead = HostRun {
+            ok_ms: now + 365 * 24 * h,
+            tried_ms: now + 365 * 24 * h,
+        };
+        assert!(host_due(&ahead, now, 6 * h));
+        let after = HostRun {
+            ok_ms: now,
+            tried_ms: now,
+        };
+        assert!(!host_due(&after, now + h, 6 * h));
+        assert!(host_due(&after, now + 6 * h, 6 * h));
+    }
+
+    /// With "wait a few minutes" on: a save stamped far in the future is not left waiting for
+    /// this computer's clock to get there; and one played since the clock was set right (an
+    /// earlier time than its record) is due.
+    #[test]
+    fn the_server_pass_does_not_trust_the_clocks_to_agree() {
+        let running = BTreeSet::new();
+        let pick = Pick {
+            users: &[],
+            users_skip: &[],
+            title: None,
+            settle: true,
+            running: &running,
+            drive_done: None,
+        };
+        let paths = |v: Vec<&SaveEntry>| v.iter().map(|e| e.path.clone()).collect::<Vec<_>>();
+        let now = 1_800_000_000;
+        let mut future = save("/u1/A", "PPSA00001", 1, now + 365 * 86_400);
+        let recent = save("/u1/B", "PPSA00002", 1, now - 10);
+        let saves = [future.clone(), recent];
+        assert_eq!(
+            paths(due_saves("h", &saves, &Done::new(), now, &pick)),
+            ["/u1/A"]
+        );
+        let mut done = Done::new();
+        done.insert(done_key("h", "/u1/A"), local::Seen::of(&future));
+        assert!(due_saves("h", &saves, &done, now, &pick).is_empty());
+        future.mtime = now - 3600;
+        assert_eq!(
+            paths(due_saves("h", &[future], &done, now, &pick)),
+            ["/u1/A"]
         );
     }
 
@@ -1661,6 +1874,7 @@ mod tests {
         let ids = |v: Vec<&SaveEntry>| v.iter().map(|e| e.title_id.clone()).collect::<Vec<_>>();
         let all = Pick {
             users: &[],
+            users_skip: &[],
             title: None,
             settle: false,
             running: &none,
@@ -1726,6 +1940,7 @@ mod tests {
         let none = BTreeSet::new();
         let pick = Pick {
             users: &[1],
+            users_skip: &[],
             title: Some(emulator_saves::EGLANTINE_APP),
             settle: false,
             running: &none,
@@ -1776,6 +1991,7 @@ mod tests {
         let ids = |v: Vec<&SaveEntry>| v.iter().map(|e| e.title_id.clone()).collect::<Vec<_>>();
         let all = Pick {
             users: &[],
+            users_skip: &[],
             title: None,
             settle: false,
             running: &none,
@@ -1916,6 +2132,7 @@ mod tests {
             platform: Some(layout::Platform::Ps5),
             name: Some("Sam".into()),
             game: Some("Astro Bot".into()),
+            console: None,
         };
         let rel = remote_place(&fs, "/b", Layout::ByUser, Kind::Encrypted, &owner)
             .await
@@ -1991,6 +2208,7 @@ mod tests {
             platform: Some(layout::Platform::Ps5),
             name: Some("Alex".into()),
             game: None,
+            console: None,
         };
         assert_eq!(
             remote_place(&fs, "/b", Layout::ByUser, Kind::Encrypted, &owner)
@@ -2194,8 +2412,83 @@ mod tests {
             serde_json::from_str(r#"{"mode":"after_close","target":"remote://a/b"}"#).unwrap();
         assert_eq!(s.mode, Mode::AfterClose);
         assert_eq!(s.every_hours, DEFAULT_HOURS);
+        assert_eq!(s.every_minutes, 0);
         assert_eq!(clamp_hours(0), 1);
         assert_eq!(clamp_hours(10_000), 168);
+    }
+
+    /// The games closed and not backed up yet outlive the engine: written when the list changes,
+    /// read back at the next start, bounded, and a damaged file starts an empty list (kept
+    /// aside) instead of failing.
+    #[test]
+    fn the_games_still_to_back_up_are_kept_across_a_restart() {
+        let dir = crate::test_tmp::temp_path(format!("ps5upload-pending-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join(PENDING_FILE);
+        assert!(
+            load_pending(Some(&file)).is_empty(),
+            "no file: nothing pending"
+        );
+        assert!(load_pending(None).is_empty());
+
+        let mut pending = Pending::new();
+        pending
+            .entry("10.0.0.5".into())
+            .or_default()
+            .extend(["PPSA01234".to_string(), "CUSA00001".to_string()]);
+        // A console looked at with nothing closed: not worth a line in the file.
+        pending.entry("10.0.0.6".into()).or_default();
+        let mut saved = Pending::new();
+        save_pending(Some(&file), &pending, &mut saved);
+        assert!(!dir.join("save-backup-server-pending.json.tmp").exists());
+
+        // The engine restarts: the list is what it was.
+        let back = load_pending(Some(&file));
+        assert_eq!(back.len(), 1);
+        assert_eq!(
+            back["10.0.0.5"],
+            BTreeSet::from(["CUSA00001".to_string(), "PPSA01234".to_string()])
+        );
+        assert_eq!(saved, back);
+
+        // Unchanged: not written again (the list is looked at every minute).
+        std::fs::remove_file(&file).unwrap();
+        save_pending(Some(&file), &pending, &mut saved);
+        assert!(!file.exists(), "an unchanged list was written again");
+        // A game backed up leaves the list, and the file follows.
+        pending.get_mut("10.0.0.5").unwrap().remove("PPSA01234");
+        save_pending(Some(&file), &pending, &mut saved);
+        assert_eq!(
+            load_pending(Some(&file))["10.0.0.5"],
+            BTreeSet::from(["CUSA00001".to_string()])
+        );
+        pending.get_mut("10.0.0.5").unwrap().clear();
+        save_pending(Some(&file), &pending, &mut saved);
+        assert!(load_pending(Some(&file)).is_empty());
+
+        // Bounded, in the file and when read back.
+        let mut many = Pending::new();
+        for h in 0..PENDING_HOSTS + 5 {
+            let titles = many
+                .entry(format!("10.1.{}.{}", h / 250, h % 250))
+                .or_default();
+            for t in 0..PENDING_TITLES + 5 {
+                titles.insert(format!("PPSA{t:05}"));
+            }
+        }
+        save_pending(Some(&file), &many, &mut saved);
+        let back = load_pending(Some(&file));
+        assert_eq!(back.len(), PENDING_HOSTS);
+        assert!(back.values().all(|t| t.len() == PENDING_TITLES));
+        std::fs::write(&file, serde_json::to_vec(&many).unwrap()).unwrap();
+        assert_eq!(load_pending(Some(&file)).len(), PENDING_HOSTS);
+
+        // Damaged: an empty list, the file kept aside.
+        std::fs::write(&file, b"{ not json").unwrap();
+        assert!(load_pending(Some(&file)).is_empty());
+        assert!(dir.join(format!("{PENDING_FILE}.bad")).exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// #896: with "After a game is closed", a game whose save did not reach the share in a Back up

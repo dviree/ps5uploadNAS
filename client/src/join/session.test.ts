@@ -2,8 +2,42 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { PadButton } from "../lib/remotePlayStream";
 import { rpInput } from "../state/remotePlay";
-import { GUEST_KEYMAP, JoinSession, devicePad, guestHeld, isPadKey, pageStats } from "./session";
+import { GUEST_KEYMAP, JoinSession, devicePad, guestHeld, isPadKey, pageStats, restartsAfterCache, roomHello, withRoute } from "./session";
+import { keepPass } from "../lib/room/played";
+import { installWindowStub } from "../test-utils/storage";
+import { RttMeter } from "./routeTier";
 import { PictureStats } from "../pad/watchPlayer";
+
+describe("the guest's hello (friend passes)", () => {
+  afterEach(() => vi.unstubAllGlobals());
+  it("asks for a friend pass and shows the one this device holds for the host, never another host's", () => {
+    installWindowStub();
+    const pass = "p".repeat(43);
+    keepPass(["lobby:x"], pass);
+    expect(roomHello(null, ["lobby:x"])).toMatchObject({ remember: true, pass });
+    const other = roomHello(null, ["lobby:y"]);
+    expect(other.remember).toBe(true);
+    expect("pass" in other).toBe(false);
+    expect("pass" in roomHello()).toBe(false);
+  });
+});
+
+describe("withRoute (apps/play/docs/ROUTES.md)", () => {
+  it("adds the way and its tier to a report, and nothing to none", () => {
+    const m = new RttMeter();
+    expect(withRoute(null, "lan", m)).toBeNull();
+    expect(withRoute({ frames: 3 }, null, m)).toEqual({ frames: 3 });
+    m.add(30);
+    m.add(30);
+    expect(withRoute({ frames: 3 }, "tailscale", m)).toEqual({
+      frames: 3,
+      route: "tailscale",
+      tier: "good",
+      route_rtt_ms: 30,
+      route_jitter_ms: 0,
+    });
+  });
+});
 
 describe("pageStats (#720)", () => {
   it("says nothing before the first picture, unless the picture failed: then the decoder, codec and why", () => {
@@ -178,6 +212,11 @@ describe("guest keyboard (#654)", () => {
       window.dispatchEvent(new KeyEvent("keydown", "KeyA"));
       window.dispatchEvent(new Event("blur"));
       expect(guestHeld.size).toBe(0);
+
+      // A Mac sends no key-up for a key let go while Command is down: Command lets go of all.
+      window.dispatchEvent(new KeyEvent("keydown", "KeyW"));
+      window.dispatchEvent(new KeyEvent("keydown", "MetaLeft"));
+      expect(guestHeld.size).toBe(0);
     } finally {
       s.stop();
       rpInput.touchPad = { buttons: 0, l2: 0, r2: 0, lx: 0, ly: 0, rx: 0, ry: 0 };
@@ -186,5 +225,24 @@ describe("guest keyboard (#654)", () => {
     (s.client as unknown as { stage: { kind: string } }).stage = { kind: "joined" };
     window.dispatchEvent(new KeyEvent("keydown", "KeyW"));
     expect(guestHeld.size).toBe(0);
+  });
+});
+
+describe("a page the browser kept and brought back (Back, Forward)", () => {
+  it("was stopped on the way out with its stage as it was, so it joins again", () => {
+    stubDom();
+    vi.stubGlobal("WebSocket", QuietSocket);
+    const s = new JoinSession({ url: "ws://127.0.0.1:1/join", invite: null, name: "Pal", host: null });
+    s.start();
+    // Leaving the page (pagehide): stopped, and the view still says what it said.
+    s.stop();
+    expect(s.snapshot.stage.kind).toBe("connecting");
+    expect(restartsAfterCache(true, s.snapshot.stage.kind)).toBe(true);
+    for (const kind of ["asking", "joined", "reconnecting"] as const) expect(restartsAfterCache(true, kind)).toBe(true);
+    // Over already: nothing to come back to, and the host is not asked again unasked.
+    expect(restartsAfterCache(true, "refused")).toBe(false);
+    expect(restartsAfterCache(true, "ended")).toBe(false);
+    // A fresh load starts at the name step as before.
+    expect(restartsAfterCache(false, "joined")).toBe(false);
   });
 });

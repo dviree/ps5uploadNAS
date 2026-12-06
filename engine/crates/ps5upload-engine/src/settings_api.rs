@@ -86,6 +86,17 @@ const LEVELS: Kind = Kind::Choice(&["fast", "balanced", "smallest"]);
 /// (sharedPrefs.test.ts checks it).
 const SETTINGS: &[Setting] = &[
     Setting {
+        name: "usb_stream_install",
+        key: "ps5upload.usb_stream_install",
+        kind: ON_OFF,
+        default: Default_::Bool(true),
+        description: "While the console's USB Ethernet adapter carries its transfers, Stream & \
+                      Install sends the package through it too (PS5Upload on the console hands it \
+                      to the PS5's installer); the console's own network takes over if the adapter \
+                      drops. Off: Stream & Install always uses the console's own network. \
+                      PS5UPLOAD_USB_STREAM_INSTALL=0 turns it off for this engine whatever this says.",
+    },
+    Setting {
         name: "always_overwrite",
         key: "ps5upload.always_overwrite",
         kind: TRUE_FALSE,
@@ -174,6 +185,15 @@ const SETTINGS: &[Setting] = &[
         kind: TRUE_FALSE,
         default: Default_::Bool(true),
         description: "Add an uploaded game folder to the home screen when it lands.",
+    },
+    Setting {
+        name: "keep_folder_sizes_fresh",
+        key: "ps5upload.files_keep_sizes_fresh",
+        kind: TRUE_FALSE,
+        default: Default_::Bool(false),
+        description: "Files: measure folder sizes the app already knows again, at most once a \
+                      day, only in folders you open and only while nothing else runs on the \
+                      console. Off: a size is measured only when you ask.",
     },
     Setting {
         name: "pkg_upload_choice",

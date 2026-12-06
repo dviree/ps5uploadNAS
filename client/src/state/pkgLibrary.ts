@@ -3,7 +3,9 @@ import { displayPath, isRemotePath } from "../lib/remotePath";
 import { useConnectionsStore } from "./connections";
 import { staticTranslator as tx, trStatic } from "../lib/trStatic";
 import { askInstall } from "./installAsk";
+import { meshClientId } from "./mesh";
 import { declineDetails } from "../lib/installDecline";
+import { installBusyText } from "../lib/consoleLeases";
 import { isInstallPackagePath } from "../lib/pkgDropDedupe";
 import { useStore } from "zustand";
 import { createStore } from "zustand/vanilla";
@@ -18,7 +20,6 @@ import {
   fsOpStatus,
   pkgMetadataConsole,
   toastPush,
-  installFreeBytes,
   consoleReadiness,
   pkgInstalledInventory,
   pkgInstallPreflight,
@@ -34,6 +35,16 @@ import {
   type Volume,
 } from "../api/ps5";
 import { formatBytes } from "../lib/format";
+import {
+  appSizeHintText,
+  installDrives,
+  installSpaceFailureText,
+  installSpaceWarningText,
+  SONY_NO_SPACE,
+  SPACE_SUSPECT_CODES,
+  spaceCheckLogLine,
+  type InstallDrive,
+} from "../lib/installSpace";
 import { spacePlanLink } from "../lib/spacePlan";
 import {
   startLinkDownload,
@@ -76,7 +87,7 @@ import {
   useLinkInstallPrefs,
   type LinkInstallMode,
 } from "./linkInstallPrefs";
-import { useTaskStore } from "./tasks";
+import { useTaskStore, type TaskControlRef } from "./tasks";
 import { useToastStore } from "./toasts";
 import { parsePS5Firmware } from "../lib/ps5Firmware";
 import { reachFailText, waitingNote } from "../lib/streamReach";
@@ -87,6 +98,7 @@ import {
   registerInstallExecutor,
   registerInstallJobResolver,
   reportInstallJob,
+  runningInstallItem,
   type InstallHooks,
   type InstallRequest,
   type InstallResult,
@@ -196,6 +208,16 @@ const REASON_GUIDANCE: Record<string, [string, string, boolean]> = {
     "The file at this link changed during the install, so what the PS5 has so far can't be finished with it. Start the install again.",
     true,
   ],
+  link_expired: [
+    "pkg.reason.link_expired",
+    "The link stopped giving the file, most likely because it expired (links from file hosts and cloud storage often work only for a while). The file itself did not change. Get a new link and start the install again.",
+    true,
+  ],
+  link_no_ranges: [
+    "pkg.reason.link_no_ranges",
+    "The server stopped sending parts of the file and now sends it only whole, so the install can't go on from where it was. Start the install again.",
+    true,
+  ],
   destructive_guard: [
     "pkg.reason.replaces_game",
     "This game is installed already. Reinstalling removes the installed copy first, and if the install fails, no copy is left. Nothing was changed.",
@@ -257,6 +279,32 @@ function reasonGuidance(reason: string | null, replaces?: string | null): string
   if (reason === "destructive_guard" && replaces === "update") return reapplyUpdateText();
   const g = reason ? REASON_GUIDANCE[reason] : undefined;
   return g ? trStatic(g[0], g[1]) : "";
+}
+
+/** A stream that stopped part way (#1060): where, how, and whether it stopped there before. */
+function stoppedText(at: NonNullable<InstallStatus["stopped"]>): string {
+  const pct = Math.floor((at.covered * 100) / at.total);
+  const how = at.rereading
+    ? tx(
+        "pkg.stopped_rereading",
+        { pct },
+        "The PS5 stopped taking new data at {pct}% and only asked again for parts it already had. The package was kept.",
+      )
+    : tx(
+        "pkg.stopped_quiet",
+        { pct },
+        "The PS5 stopped asking for the package at {pct}% and has not asked for 5 minutes. If its download is paused, it can still resume. The package was kept.",
+      );
+  const why = at.same_as_before
+    ? trStatic(
+        "pkg.stopped_same_place",
+        "An earlier try of this package stopped at the same place, so the package file is the likely cause, not the connection. Check it with Check the copy in Collection, or copy the package again.",
+      )
+    : trStatic(
+        "pkg.stopped_watch_place",
+        "If it stops at the same place again, the package file is the likely cause.",
+      );
+  return `${how} ${why}`;
 }
 
 function reapplyUpdateText(): string {
@@ -339,6 +387,12 @@ export function statusToOutcome(st: InstallStatus): PkgInstallOutcome {
       // The engine's reach check or its no-request watchdog (#942): its facts, in the user's
       // language. The engine's own hint says the same in English, for the log.
       errMessage = reachFailText(st.reach);
+    } else if (st.reason === "stalled" && st.stopped && st.stopped.total > 0) {
+      errMessage = stoppedText(st.stopped);
+    } else if (st.reason === "busy" && st.held_by) {
+      // Someone else holds the console's installer (the lease table): name who, not just "another
+      // install".
+      errMessage = installBusyText(st.held_by, (k, v) => tx(k, v));
     } else if (st.patch_verdict === "regressed") {
       errMessage = trStatic("pkg.patch_regressed", PKG_PATCH_REGRESSED_HINT);
     } else if (st.patch_verdict === "did_not_apply") {
@@ -380,7 +434,7 @@ export function statusToOutcome(st: InstallStatus): PkgInstallOutcome {
         : sony1104
         ? trStatic(
             "pkg.sony_80b21104",
-            "The PS5 would not accept this package (0x80B21104). When other packages install on this console, it is this file: most often a recent game whose package was made with tools newer than this console's firmware understands, or a package that is not a fake-signed (FPKG) build. Use a package made for your firmware (a backport), or install the game another way that skips the installer: copy its game folder, or a game image (.exfat or .ffpfsc) for ShadowMount+, with Upload.",
+            "The PS5 would not accept this package (0x80B21104). Either the drive your PS5 installs games to (Settings › Storage › Installation location) is too full, even with room on another drive, or it is this file: most often a recent game whose package was made with tools newer than this console's firmware understands, or a package that is not a fake-signed (FPKG) build. For the file, use a package made for your firmware (a backport), or install the game another way that skips the installer: copy its game folder, or a game image (.exfat or .ffpfsc) for ShadowMount+, with Upload.",
           )
         : preferred
         ? st.code
@@ -441,42 +495,66 @@ export function sampleFromStatus(st: InstallStatus): InstallSample {
   };
 }
 
-/** A warning when a pkg likely won't fit, else null. `neededBytes` is the pkg
- *  size (a lower bound on the installed size — PS5-native pkgs decompress
- *  larger, PS4 backports install ~1:1); `freeBytes` is free space across
- *  installable volumes, or null when it couldn't be read (then we never block —
- *  return null). Surfaced BEFORE the install so the user isn't left waiting
- *  through a doomed install only to hit a late out-of-space error (issue #115).
- *  Exported for unit testing. */
-export function installSpaceWarning(
-  label: string,
-  neededBytes: number,
-  freeBytes: number | null,
-): string | null {
-  if (freeBytes == null || neededBytes <= 0) return null;
-  if (neededBytes <= freeBytes) return null;
-  return tx(
-    "pkg.space_warning",
-    { label, need: formatBytes(neededBytes), free: formatBytes(freeBytes) },
-    "{label} needs about {need} to install, but the roomiest drive on the PS5 has {free} free. This is an estimate, so it may still fit. If not, free up space (uninstall a game, or clear staged packages) and try again.",
-  );
+/** The PS5's install drives and their free space; null when the volumes can't be read (then
+ *  nothing is said: a check that can't run never stands in the way of an install). */
+async function readInstallDrives(host: string): Promise<InstallDrive[] | null> {
+  try {
+    const drives = installDrives(await listVolumes(transferAddr(host)));
+    return drives.length > 0 ? drives : null;
+  } catch {
+    return null;
+  }
 }
 
-/** Whether to go on with an install that looks too big: the person decides, since the size is an
- *  estimate. Returns the warning when the answer is no (or nobody answered), else null. */
-async function declinedForSpace(
+/** Whether to go on with an install that may not fit on the drive the PS5 installs to (its own
+ *  Settings › Storage › Installation location, which the helper can't read, so every install
+ *  drive is checked): the person decides, since the size is an estimate. Returns the warning when
+ *  the answer is no (or nobody answered), else null. `extraInternalBytes` is a copy staged on
+ *  internal storage first. `appSizeGib` is the size the game's `param.json` declares: a drive
+ *  with less free than that gets a note that never stops the install (#1050). What was checked
+ *  and answered goes to the log, which a bug report carries. Exported for unit testing. */
+export async function declinedForSpace(
   host: string,
   label: string,
-  neededBytes: number,
+  pkgBytes: number,
+  extraInternalBytes = 0,
+  appSizeGib?: number | null,
 ): Promise<string | null> {
-  const warning = installSpaceWarning(label, neededBytes, await installFreeBytes(transferAddr(host)));
-  if (!warning) return null;
+  const drives = await readInstallDrives(host);
+  const warning = drives ? installSpaceWarningText(label, drives, pkgBytes, extraInternalBytes) : null;
+  const hint = drives ? appSizeHintText(label, drives, appSizeGib) : null;
+  if (!warning) {
+    if (hint) useToastStore.getState().push({ tone: "warn", message: hint, duration: 15000 });
+    log.info("install", spaceCheckLogLine(label, pkgBytes, drives, appSizeGib, "not_shown", !!hint));
+    return null;
+  }
   const go = await askInstall({
     title: tx("pkg.space_ask_title", { label }, "Not enough space for {label}?"),
-    message: warning,
+    message: hint ? `${warning}\n\n${hint}` : warning,
     confirmLabel: trStatic("pkglib.baseMissing.installAnyway", "Install anyway"),
   });
+  log.info(
+    "install",
+    spaceCheckLogLine(label, pkgBytes, drives, appSizeGib, go ? "install_anyway" : "declined", !!hint),
+  );
   return go ? null : warning;
+}
+
+/** A failed install's outcome, led by the space explanation when Sony's code is one a full
+ *  install drive gives and a drive the PS5 can install to is short of the package. Otherwise the
+ *  outcome as it was. Exported for unit testing. */
+export async function withSpaceCause(
+  host: string,
+  st: InstallStatus,
+  outcome: PkgInstallOutcome,
+): Promise<PkgInstallOutcome> {
+  if (outcome.installed || outcome.unverified || st.reason !== "sony_refused") return outcome;
+  if (!SPACE_SUSPECT_CODES.has(st.code >>> 0)) return outcome;
+  // The PS5's own "not enough space" is explained without a size to compare; the others need one.
+  if (!(st.metrics.total_bytes > 0) && (st.code >>> 0) !== SONY_NO_SPACE) return outcome;
+  const drives = await readInstallDrives(host);
+  const text = installSpaceFailureText(st.code, drives ?? [], st.metrics.total_bytes);
+  return text ? { ...outcome, errMessage: text } : outcome;
 }
 
 export type PkgStatus = "idle" | "queued" | "uploading" | "installing";
@@ -1090,6 +1168,8 @@ interface SplitParseResponse {
     /** Package-envelope signing class (`fake_debug`, `retail`, or `unknown`). */
     authenticity?: "fake_debug" | "retail" | "unknown";
     warnings?: string[];
+    /** `param.json`'s `appSizeInGib` (the size the game declares), when it has one. */
+    app_size_gib?: number;
   };
 }
 
@@ -2127,6 +2207,13 @@ export function retryInstallReverify(task: {
   return true;
 }
 
+/** How an install task is stopped: through the console queue item running it, when one is. An
+ *  install started outside the queue has no handle here and stays without Cancel. */
+function queueInstallControl(host: string): TaskControlRef | undefined {
+  const itemId = runningInstallItem(host);
+  return itemId ? { owner: "upload-queue", host: hostOf(host), itemId } : undefined;
+}
+
 /** Post to the ONE install endpoint and poll its status to a terminal phase,
  *  feeding live samples to the caller. The engine owns everything in between —
  *  the destructive-reinstall guard, installer-daemon bring-up, stream/loopback
@@ -2278,6 +2365,10 @@ async function runUnifiedInstallOnce(
     title_id: meta.titleId ?? null,
     package_app_ver: meta.packageAppVer ?? null,
     category: meta.category ?? null,
+    // The queue took this console's "install" turn as this window (takeMeshLock); the engine
+    // holds the install's lease as the same window, or the console refuses it as "another
+    // install is running" because of that very turn (#1080).
+    lease_client: meshClientId(),
     // The trial switch (Settings › This PS5, the target console's own) only lets the engine
     // consider its last resort; the engine's own guards decide whether it runs.
     options: { ...options, ...installPathFallbackOptionsFor(host) },
@@ -2362,6 +2453,14 @@ export interface PkgExpectedIdentity {
 }
 
 
+/** Where an install's row goes when it ended unconfirmed: `awaiting` while it can still be
+ *  checked in the background (the console fetched something, and there is a title or size to
+ *  look for), else `unverified`, as the re-check itself ends when it can't look. It used to end
+ *  `done` here (the job lost, or nothing served), which read as an install that worked. */
+export function unverifiedInstallEnd(servedBytes: number, probeViable: boolean): "awaiting" | "unverified" {
+  return servedBytes > 0 && probeViable ? "awaiting" : "unverified";
+}
+
 /**
  * Public install entrypoint. In addition to running the safety-gated install
  * cascade, mirror its lifecycle into the unified Tasks surface so a long PKG
@@ -2394,6 +2493,7 @@ export async function runPkgInstall(
     consoleId: host,
     payload: { localPs5Path, contentId, packageType, deleteStaging, expected },
     status: "running",
+    control: queueInstallControl(host),
   });
   let latestProgress:
     { current: number; total: number; unit: "bytes" } | undefined;
@@ -2440,8 +2540,11 @@ export async function runPkgInstall(
         },
       },
       (sample) => {
+        // The bytes the console has pulled so far (#981): installedBytes alone reads 0 while the
+        // package streams, then jumps to the whole size, so the row showed no speed and then a
+        // spike. The stream path reads the same max.
         latestProgress = {
-          current: sample.installedBytes,
+          current: Math.max(sample.transferBytes, sample.installedBytes),
           total: sample.total,
           unit: "bytes",
         };
@@ -2454,7 +2557,7 @@ export async function runPkgInstall(
       },
     );
 
-    const result = statusToOutcome(terminal);
+    const result = await withSpaceCause(host, terminal, statusToOutcome(terminal));
     if (result.installed) {
       useTaskStore.getState().finishTask(taskId, "done", {
         progress: latestProgress
@@ -2475,7 +2578,8 @@ export async function runPkgInstall(
       // check against, keep looking in the background: a large update can outlive the engine's
       // wait, and a late success runs the same finishing work a normal one does.
       const packageTypeSeen = terminal.package_type ?? packageType ?? "";
-      if (terminal.metrics.served_bytes > 0 && installReverifyProbeViable(contentId, expected)) {
+      const next = unverifiedInstallEnd(terminal.metrics.served_bytes, installReverifyProbeViable(contentId, expected));
+      if (next === "awaiting") {
         useTaskStore.getState().updateTask(taskId, {
           status: "awaiting",
           detail: result.errMessage,
@@ -2499,7 +2603,7 @@ export async function runPkgInstall(
           autoRemove: deleteStaging,
         });
       } else {
-        useTaskStore.getState().finishTask(taskId, "done", {
+        useTaskStore.getState().finishTask(taskId, next, {
           progress: latestProgress,
           detail: result.errMessage,
         });
@@ -3644,6 +3748,7 @@ const makePkgLibraryStore = () =>
           consoleId: host,
           payload: { remote: true, direct: true },
           status: "running",
+          control: queueInstallControl(host),
         });
         try {
           const terminal = await driveUnifiedInstall(host, { url: trimmed }, {
@@ -3730,6 +3835,7 @@ const makePkgLibraryStore = () =>
               ? { remotePath: displayPath(serverPath, (id) => useConnectionsStore.getState().nameOf(id)) }
               : { localPcPath },
         status: "queued",
+        control: queueInstallControl(host),
       });
       opts?.onTask?.(taskId);
       let taskFinished = false;
@@ -3795,6 +3901,8 @@ const makePkgLibraryStore = () =>
           package_type?: string;
           fingerprint?: string;
           app_ver?: string;
+          /** `param.json`'s `appSizeInGib`, when the package declares one. */
+          app_size_gib?: number;
         };
         let totalBytes: number;
         if (serverPath) {
@@ -3817,6 +3925,7 @@ const makePkgLibraryStore = () =>
               package_type?: string;
               fingerprint?: string;
               app_ver?: string;
+              app_size_gib?: number;
             };
             head = probe;
             totalBytes = probe.total_size ?? 0;
@@ -3895,7 +4004,7 @@ const makePkgLibraryStore = () =>
         }
 
         // Too big for any drive? The size is an estimate, so the person decides.
-        const spaceWarning = await declinedForSpace(host, label, totalBytes);
+        const spaceWarning = await declinedForSpace(host, label, totalBytes, 0, head.app_size_gib);
         if (spaceWarning) return finishStreamTask({ ok: false, message: spaceWarning });
 
         // 2. One call to the unified install endpoint. The engine creates the
@@ -4008,7 +4117,7 @@ const makePkgLibraryStore = () =>
           return finishStreamTask({ ok: false, message: pkgError(e) });
         }
 
-        const outcome = statusToOutcome(terminal);
+        const outcome = await withSpaceCause(host, terminal, statusToOutcome(terminal));
         if (outcome.installed) {
           const installedId = titleIdFromContentId(contentId);
           pushNotification("success", tx("pkg.notify_installed", { label }, "{label} installed"), {
@@ -4140,8 +4249,8 @@ const makePkgLibraryStore = () =>
         feed(sample);
       };
       try {
-        // The copy and the install both land here, so twice the package has to fit.
-        const spaceWarning = await declinedForSpace(host, label, (pkg.size ?? 0) * 2);
+        // The copy lands on internal storage first, then the install on the PS5's install drive.
+        const spaceWarning = await declinedForSpace(host, label, pkg.size ?? 0, pkg.size ?? 0);
         if (spaceWarning) return { ok: false, message: spaceWarning };
         // Copy USB → internal, then install from there. We do NOT install
         // directly from the USB path: handing Sony's installer a `/mnt/usb…`

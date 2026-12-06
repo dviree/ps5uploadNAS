@@ -138,6 +138,7 @@ test("a console without the devices: native modes are off, controller emulation 
   await expect(kbm.getByTestId("rp-kbm-mode-native")).toBeDisabled();
   await expect(kbm.getByTestId("rp-kbm-mode-mixed")).toBeDisabled();
   await expect(kbm.getByTestId("rp-kbm-status")).toHaveText("PS5 sees: mouse – keyboard –");
+  await expect(kbm.getByTestId("rp-kbm-menus")).toHaveCount(0);
   await closeSettings(page);
 
   const stage = page.getByTestId("rp-stage").filter({ visible: true });
@@ -162,6 +163,8 @@ test("Keyboard & mouse sends raw keys, Mixed sends the pad, the hotkey cycles an
   await expect(kbm.getByTestId("rp-kbm-mode-native")).toHaveAttribute("aria-checked", "true");
   await expect.poll(() => engine.kbm[engine.kbm.length - 1]).toEqual({ on: true, mouse: true, keyboard: true });
   await expect(kbm.getByTestId("rp-kbm-status")).toHaveText("PS5 sees: mouse ✓ keyboard ✓");
+  // "mouse ✓" is not the menus taking the mouse: the PS5's menus have no pointer, and it says so.
+  await expect(kbm.getByTestId("rp-kbm-menus")).toContainText("The PS5's menus don't use a mouse");
   // The first pick says how to play, how to get the keyboard and mouse back, and what to do if
   // the game ignores the mouse.
   await expect(kbm.getByTestId("rp-kbm-hint")).toHaveText(
@@ -225,11 +228,12 @@ test("the bar button shows the mode and cycles it like Ctrl+Alt+M", async ({ pag
   const engine = await mockConsole(page, { mouse: true, keyboard: true }, { companion: "idle" });
   await start(page);
   const b = await barButton(page);
-  // Right before Game on the toolbar.
+  // Right before the PS button and Game on the toolbar (13.0.9 put the PS button between them).
   const order = await page
     .getByTestId("rp-toolbar")
     .evaluate((bar) => [...bar.querySelectorAll("[data-testid]")].map((e) => e.getAttribute("data-testid")));
-  expect(order.indexOf("rp-game") - order.indexOf("rp-kbm-button")).toBe(2); // the button, its icon, Game
+  const at = order.indexOf("rp-kbm-button");
+  expect(order.slice(at, at + 4)).toEqual(["rp-kbm-button", "rp-kbm-button-icon", "rp-ps", "rp-game"]);
   await expect(b).toHaveAttribute("aria-label", "Controller — applies to the home screen");
   await expect(b).not.toHaveAttribute("aria-disabled", "true");
   await expect(iconOf(page)).toHaveAttribute("data-kbm-icon", "controller");

@@ -351,6 +351,25 @@ body,
   overflow: hidden;
 }
 
+/* The pages a browser opens on their own (Rooms, the guest page, the controller page: their
+ * index.html sets `data-page-scroll`) are ordinary documents: taller than the window, they
+ * scroll. The app's shell above is one window high and scrolls inside itself; a page with no
+ * scroller of its own was cut off at the first screen, its lower buttons out of reach on a
+ * phone. Sideways the body still cuts off what sticks out (#856, below). Before the rule for
+ * the game's full screen, which wins while it is on. */
+html[data-page-scroll],
+html[data-page-scroll] body,
+html[data-page-scroll] #root {
+  height: auto;
+  min-height: 100vh;
+  min-height: 100dvh;
+  overflow: visible;
+}
+html[data-page-scroll] body {
+  overflow-x: hidden;
+  overflow-x: clip;
+}
+
 /* The guest pages' full screen in a phone browser without the Fullscreen API (iPhone;
  * lib/pageFill useCollapseBars): the page one window and a bit tall, so it can be scrolled down
  * and Safari can fold its bars away (minimal UI). The game is fixed over the visible window and
@@ -723,6 +742,14 @@ body {
 :root[data-tv="1"] :where(a, button, input, select, textarea, summary, [role="button"], [role="menuitem"], [role="tab"], [tabindex]):focus {
   outline: 3px solid var(--color-accent);
   outline-offset: 3px;
+}
+
+/* TV mode's own screens (#976, layout/TvModeFrame) on any device: the arrows move focus there,
+ * so the same ring, thicker, to read on a TV across the room. The picture keeps its own (the
+ * stage is the game, not a control). */
+:root[data-tv-mode="1"] :where(a, button, input, select, textarea, summary, [role="button"], [role="menuitem"], [role="tab"], [tabindex]:not([data-testid="rp-stage"])):focus {
+  outline: 4px solid var(--color-accent);
+  outline-offset: 4px;
 }
 
 /* Play Together's guest screens (the /join page, the joined game; #926): black, maybe on a TV
@@ -1578,51 +1605,18 @@ select option {
   color: var(--color-bad);
 }
 
-/* ── Long-list scroll containment ────────────────────────────────────────
+/* ── No content-visibility on long lists ───────────────────────────────
  *
- * Lets the engine SKIP layout and paint for rows that are off-screen. A
- * directory of thousands of files otherwise pays full layout + paint for
- * every row on every scroll frame, which is what makes the Linux
- * (WebKitGTK) build feel sluggish where Android — which composites
- * scrolling on the GPU far more aggressively — feels smooth.
+ * Files rows had `content-visibility: auto` to skip layout and paint off-screen. Files now
+ * renders only the rows near the screen (lib/useWindowedRows), which sizes the rows it does not
+ * render from the measured height of the ones it does, so every row must be its real height.
+ * A skipped row is its placeholder height instead: a jump to the end mounted rows that had never
+ * been shown, measured them at the placeholder, and the list grew under the scroll bar, leaving
+ * the view three quarters down instead of at the last entry.
  *
- * `contain-intrinsic-size` is the placeholder height used while a row is
- * skipped. It only needs to be the right ORDER of magnitude: too far off and
- * the scrollbar rescales as real heights resolve. The value below is
- * measured against the actual row markup, not guessed.
- *
- * Safe to ship without a Linux device to test on: an engine that doesn't
- * support `content-visibility` ignores both properties entirely and renders
- * exactly as before. There is no fallback path to get wrong.
- *
- * NOT applied to short lists — for a handful of rows the bookkeeping costs
- * more than it saves.
- *
- * ── Do not apply this to a list whose rows contain cover art ────────────
- *
- * It shipped on the Library rows and the Installed game cards in 5.9.2 and
- * blanked every cover, so both were reverted to plain rows. The reason is
- * worth keeping, because the obvious fix is wrong:
- *
- *   - Those rows carry `loading="lazy"` images. A skipped subtree has no
- *     layout box, so the lazy-load observer has nothing to intersect and
- *     the image can stay unloaded even once the row is scrolled into view.
- *   - Dropping `loading="lazy"` does NOT fix it. `content-visibility` skips
- *     *rendering*, not resource loading — a non-lazy <img> still fetches
- *     immediately. That trades blank covers for 200 simultaneous icon0.png
- *     reads against a console that serves one client at a time, which is
- *     exactly what the lazy attribute was there to prevent.
- *
- * So the two are mutually exclusive, and for image lists the lazy fetch
- * matters more than the paint saving. The file browser keeps containment
- * because its rows are a line of text and an icon font — nothing to fetch.
+ * Cover-art lists must not use it either: their `loading="lazy"` images never load in a skipped
+ * row (5.9.2 blanked every cover), and dropping the lazy flag fetches them all at once.
  */
-
-/* File-browser rows: a single line of text with an icon. */
-.list-row-contain-sm {
-  content-visibility: auto;
-  contain-intrinsic-size: auto 2.25rem;
-}
 
 /* Remote Play picture (the stream's canvas), sized by the browser as a video player is: against
  * its place (rp-place, a size container; every place the canvas is put in must be one) by its fit (data-fit) and the picture's shape

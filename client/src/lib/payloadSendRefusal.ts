@@ -28,12 +28,19 @@ export function payloadSendRefusalText(e: unknown): string {
       return translate(lang, "reconnect_why_restarted", undefined);
     case "different_console":
       return translate(lang, "reconnect_why_different_console", undefined);
+    case "helper_send_silence":
+      return translate(lang, "reconnect_why_silence", undefined);
     case "helper_version_mismatch":
       return translate(lang, "reconnect_why_stale_build", undefined);
     case "engine_unreachable":
       return translate(lang, "payload_refused_engine", undefined);
     case "loader_busy":
       return translate(lang, "payload_refused_loader", undefined);
+    // A file known not to run on a PS5, told by its exact bytes (#990).
+    case "payload_ps4_build":
+      return translate(lang, "payload_refused_ps4_build", undefined);
+    case "payload_outdated":
+      return translate(lang, "payload_refused_outdated", undefined);
     default:
       // A code this app does not know (a newer engine): its own sentence, if it gave one.
       return e.detail ?? translate(lang, "payload_refused_loader", undefined);

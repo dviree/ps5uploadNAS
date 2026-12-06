@@ -292,6 +292,8 @@ static int json_i64(const char *json, size_t n, const char *key, long long *out)
     return 1;
 }
 
+int webui_json_i64(const char *json, size_t n, const char *key, long long *out) { return json_i64(json, n, key, out); }
+
 /* ---- escaping ---- */
 
 typedef struct {
@@ -466,8 +468,14 @@ static const char *job_kind(uint8_t k) {
     }
 }
 
-int webui_jobs_to_json(const uint8_t *res, size_t n, int (*mine)(const uint8_t id[16], void *ctx), void *ctx,
-                       char *out, size_t cap) {
+int webui_jobs_to_json(const uint8_t *res, size_t n, int (*mine)(const uint8_t id[16], void *ctx),
+                       int64_t (*elapsed)(const uint8_t id[16], void *ctx), void *ctx, char *out, size_t cap) {
+    return webui_jobs_to_json_dev(res, n, mine, elapsed, NULL, ctx, out, cap);
+}
+
+int webui_jobs_to_json_dev(const uint8_t *res, size_t n, int (*mine)(const uint8_t id[16], void *ctx),
+                           int64_t (*elapsed)(const uint8_t id[16], void *ctx),
+                           const char *(*device)(const uint8_t id[16], void *ctx), void *ctx, char *out, size_t cap) {
     ava1_job_list_result_t r;
     ava1_job_entry_t e;
     ava1_r_t it;
@@ -479,16 +487,27 @@ int webui_jobs_to_json(const uint8_t *res, size_t n, int (*mine)(const uint8_t i
     pos = (size_t)snprintf(out, cap, "{\"jobs\":[");
     ava1_r_init(&it, r.jobs, r.jobs_len);
     while ((rc = ava1_job_entry_next(&it, &e)) == 1) {
-        char hex[33];
+        char hex[33], ran[32 + 6 * 64];
         int k;
+        int64_t ms = elapsed ? elapsed(e.job_id, ctx) : -1;
+        const char *dev = device ? device(e.job_id, ctx) : NULL;
         webui_hex16(e.job_id, hex);
+        ran[0] = '\0';
+        if (ms >= 0) snprintf(ran, sizeof ran, ",\"elapsed_s\":%lld", (long long)(ms / 1000));
+        if (dev && dev[0] && strlen(dev) < 64) {
+            /* which paired device a job is (#1073): its name as the console knows it */
+            size_t at = strlen(ran);
+            at += (size_t)snprintf(ran + at, sizeof ran - at, ",\"device\":\"");
+            at += webui_json_escape(ran + at, sizeof ran - at - 2, dev, strlen(dev));
+            snprintf(ran + at, sizeof ran - at, "\"");
+        }
         k = snprintf(out + pos, cap - pos,
                      "%s{\"job\":\"%s\",\"kind\":\"%s\",\"state\":\"%s\",\"files_done\":%lu,\"files_total\":%lu,"
-                     "\"bytes_done\":%llu,\"bytes_total\":%llu,\"mine\":%s}",
+                     "\"bytes_done\":%llu,\"bytes_total\":%llu,\"mine\":%s%s}",
                      written ? "," : "", hex, job_kind(e.kind),
                      e.state == 0 ? "running" : (e.state == 1 ? "done" : "failed"), (unsigned long)e.files_done,
                      (unsigned long)e.files_total, (unsigned long long)e.bytes_done, (unsigned long long)e.bytes_total,
-                     mine && mine(e.job_id, ctx) ? "true" : "false");
+                     mine && mine(e.job_id, ctx) ? "true" : "false", ran);
         if (k < 0 || (size_t)k >= cap - pos) {
             out[0] = '\0';
             return -1;
@@ -611,6 +630,34 @@ int webui_path_job_args(char *out, size_t cap, const char *path, const char *nam
     return (int)(pos + k);
 fail:
     out[0] = '\0';
+    return -1;
+}
+
+int webui_extract_tail(char *out, size_t cap, const char *dest, const char *password, int merge, int replace,
+                       int list, const char *top, int free_archive) {
+    size_t pos = 0, k;
+    if (!cap) return -1;
+    out[0] = '\0';
+    if (!dest || cap < 2) goto fail;
+    out[pos++] = ',';
+    if (put_jstr(out, cap, &pos, "dest", dest, strlen(dest)) != 0) goto fail;
+    if (password) {
+        if (cap - pos < 2) goto fail;
+        out[pos++] = ',';
+        if (put_jstr(out, cap, &pos, "password", password, strlen(password)) != 0) goto fail;
+    }
+    k = (size_t)snprintf(out + pos, cap - pos, ",\"merge\":%s,\"replace\":%s%s%s", merge ? "true" : "false",
+                         replace ? "true" : "false", list ? ",\"list\":true" : "", free_archive ? ",\"free\":true" : "");
+    if (k >= cap - pos) goto fail;
+    pos += k;
+    if (top && top[0]) {
+        if (cap - pos < 2) goto fail;
+        out[pos++] = ',';
+        if (put_jstr(out, cap, &pos, "top", top, strlen(top)) != 0) goto fail;
+    }
+    return (int)pos;
+fail:
+    memset(out, 0, cap); /* it can hold the password */
     return -1;
 }
 
@@ -791,11 +838,58 @@ int webui_is_game_title_id(const char *tid) {
 
 int webui_tz_minutes(int tz_ok, int tz_min, int summer_ok, int summer, long *out) {
     long min;
-    if (!tz_ok || tz_min < -12 * 60 || tz_min > 14 * 60) return 0;
+    if (!tz_ok) return 0;
     min = tz_min;
+    /* Seconds instead of minutes (the key's unit is not confirmed on every firmware): every real
+     * zone is a whole quarter hour, so a value past the minutes range that is a multiple of 900
+     * inside the range as seconds can only be seconds. */
+    if (!webui_tz_offset_ok(min) && min % 900 == 0 && min >= -12L * 3600 && min <= 14L * 3600) min /= 60;
+    if (!webui_tz_offset_ok(min)) return 0;
     if (summer_ok && summer == 1) min += 60;
     *out = min;
     return 1;
+}
+
+int webui_tz_offset_ok(long min) { return min >= -12 * 60 && min <= 14 * 60; }
+
+int webui_tz_setting_ok(long min) { return webui_tz_offset_ok(min) && min % 15 == 0; }
+
+int webui_tz_kernel_minutes(long long utc, long long local, long *out) {
+    long long d = local - utc;
+    if (d % 60 != 0) return 0;
+    d /= 60;
+    if (d < -12 * 60 || d > 14 * 60 || d % 15 != 0) return 0;
+    *out = (long)d;
+    return 1;
+}
+
+int webui_tz_pick(int set_ok, long set_min, int kern_ok, long kern_min, int reg_ok, long reg_min, long *out) {
+    if (set_ok && webui_tz_setting_ok(set_min)) {
+        *out = set_min;
+        return WEBUI_TZ_SETTING;
+    }
+    if (reg_ok && !webui_tz_offset_ok(reg_min)) reg_ok = 0;
+    if (kern_ok && !webui_tz_offset_ok(kern_min)) kern_ok = 0;
+    /* The console's own conversion first. It answering UTC while the registry names a zone is the
+     * one disagreement settled the other way: a clock never given its zone reads UTC. */
+    if (kern_ok && (kern_min != 0 || !reg_ok || reg_min == 0)) {
+        *out = kern_min;
+        return WEBUI_TZ_KERNEL;
+    }
+    if (reg_ok) {
+        *out = reg_min;
+        return WEBUI_TZ_REGISTRY;
+    }
+    return WEBUI_TZ_NONE;
+}
+
+const char *webui_tz_src_name(int src) {
+    switch (src) {
+    case WEBUI_TZ_SETTING: return "setting";
+    case WEBUI_TZ_KERNEL: return "console";
+    case WEBUI_TZ_REGISTRY: return "registry";
+    default: return "none";
+    }
 }
 
 int webui_focus_running(const char *json, size_t n, char *title_id, size_t cap, uint32_t *app_id) {
@@ -1003,6 +1097,36 @@ const char *webui_unmount_refusal(const char *p, int game_running) {
     return game_running ? "game_running" : NULL;
 }
 
+static int drive_root(const char *p) {
+    size_t i = 8;
+    if (!strcmp(p, "/") || !strcmp(p, "/data") || !strcmp(p, "/user")) return 1;
+    if (strncmp(p, "/mnt/usb", 8) && strncmp(p, "/mnt/ext", 8)) return 0;
+    while (p[i] >= '0' && p[i] <= '9') i++;
+    return i > 8 && (p[i] == '\0' || (p[i] == '/' && p[i + 1] == '\0'));
+}
+
+const char *webui_image_unmount_refusal(const char *p, const char *volumes, size_t n, int game_running) {
+    const char *at, *end;
+    int found = 0;
+    if (!p || !p[0] || drive_root(p) || starts(p, "/system") || starts(p, "/preinst") || starts(p, "/dev"))
+        return "system_volume";
+    end = volumes ? volumes + n : NULL;
+    /* every flat object of the list that has a "path" */
+    for (at = volumes; at && at < end && !found;) {
+        const char *o = memchr(at, '{', (size_t)(end - at)), *e;
+        char path[1024], img[1024];
+        if (!o) break;
+        e = memchr(o + 1, '}', (size_t)(end - o - 1));
+        if (!e) break;
+        if (webui_json_str(o, (size_t)(e - o + 1), "path", path, sizeof path) == 1 && !strcmp(path, p) &&
+            webui_json_str(o, (size_t)(e - o + 1), "source_image", img, sizeof img) == 1 && img[0])
+            found = 1;
+        at = o + 1;
+    }
+    if (!found) return "not_image_mount";
+    return game_running ? "game_running" : NULL;
+}
+
 /* ---- games and processes ---- */
 
 const char *webui_app_refusal(const char *tid, int destructive) {
@@ -1050,6 +1174,8 @@ static int each_process(const char *json, size_t n, int (*fn)(const char *el, si
 
 struct kill_find {
     uint64_t pid;
+    const char *comm; /* what the page saw at this pid (NULL: it did not say) */
+    const char *tid;
     const char *why;
 };
 
@@ -1059,6 +1185,17 @@ static int kill_find_fn(const char *el, size_t len, void *ctx) {
     char kind[16];
     int self = 0;
     if (webui_json_u64(el, len, "pid", &pid) != 1 || pid != k->pid) return 0;
+    /* The pid is another process now (the one the person chose ended, the number was used again):
+     * theirs is gone, and this one is not stopped in its place. */
+    if (k->comm || k->tid) {
+        char comm[64], tid[32];
+        if (webui_json_str(el, len, "comm", comm, sizeof comm) != 1) comm[0] = '\0';
+        if (webui_json_str(el, len, "title_id", tid, sizeof tid) != 1) tid[0] = '\0';
+        if ((k->comm && strcmp(comm, k->comm) != 0) || (k->tid && strcmp(tid, k->tid) != 0)) {
+            k->why = "not_running";
+            return 1;
+        }
+    }
     if (webui_json_bool(el, len, "is_self", &self) == 1 && self) k->why = "helper";
     else if (webui_json_str(el, len, "kind", kind, sizeof kind) != 1 ||
              (strcmp(kind, "app") != 0 && strcmp(kind, "payload") != 0))
@@ -1068,9 +1205,16 @@ static int kill_find_fn(const char *el, size_t len, void *ctx) {
 }
 
 const char *webui_proc_kill_refusal(const char *json, size_t n, uint64_t pid) {
+    return webui_proc_kill_refusal_seen(json, n, pid, NULL, NULL);
+}
+
+const char *webui_proc_kill_refusal_seen(const char *json, size_t n, uint64_t pid, const char *comm,
+                                         const char *title_id) {
     struct kill_find k;
     if (pid <= 1) return "system";
     k.pid = pid;
+    k.comm = comm;
+    k.tid = title_id;
     k.why = "not_running";
     if (each_process(json, n, kill_find_fn, &k) != 1) return "not_running";
     return k.why;
@@ -1096,6 +1240,32 @@ int webui_proc_game_running(const char *json, size_t n, const char *tid, int oth
     g.tid = tid ? tid : "";
     g.other = other;
     return each_process(json, n, game_find_fn, &g);
+}
+
+struct app_id_find {
+    const char *tid;
+    uint64_t id;
+};
+
+static int app_id_find_fn(const char *el, size_t len, void *ctx) {
+    struct app_id_find *f = (struct app_id_find *)ctx;
+    char kind[16], tid[32];
+    uint64_t id;
+    if (webui_json_str(el, len, "kind", kind, sizeof kind) != 1 || strcmp(kind, "app") != 0) return 0;
+    if (webui_json_str(el, len, "title_id", tid, sizeof tid) != 1 || strcmp(tid, f->tid) != 0) return 0;
+    if (webui_json_u64(el, len, "app_id", &id) != 1 || id == 0 || id > 0xffffffffu) return 0;
+    f->id = id;
+    return 1;
+}
+
+int webui_proc_title_app_id(const char *json, size_t n, const char *tid, uint64_t *app_id) {
+    struct app_id_find f;
+    int r;
+    f.tid = tid ? tid : "";
+    f.id = 0;
+    r = each_process(json, n, app_id_find_fn, &f);
+    if (r == 1 && app_id) *app_id = f.id;
+    return r;
 }
 
 /* ---- search index ---- */

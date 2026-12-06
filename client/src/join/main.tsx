@@ -5,6 +5,7 @@
 // hello.
 // First: stand-ins for what an older WebKit lacks (lib/polyfills), before any other module runs.
 import "../lib/polyfills";
+import type { ReactElement } from "react";
 import { createRoot } from "react-dom/client";
 import "../index.css";
 import { JoinFlow } from "./JoinFlow";
@@ -12,34 +13,76 @@ import { hubSocketUrl, parseInternetFragment, prejoinHub, rtcTransport, type Joi
 import { lanPage, lanTarget } from "./lanHint";
 import { hostPath } from "./netPath";
 import { joinTries, raceTransport } from "./pathRace";
-import { fpOf } from "../lib/joinProtocol";
+import { fpOf, parsePs5Fragment } from "../lib/joinProtocol";
+import { DEFAULT_HUB, SITE, freshTarget, saveInvite, saveTarget } from "./ps5Handoff";
+import { CodeBox } from "./CodeBox";
+import type { FoundRoom } from "../lib/room/roomCode";
+import { Ps5Page } from "./Ps5Page";
 import { installArrowNav } from "../lib/tvNav";
+import { parseRoomFragment, roomFragment, type RoomFragment } from "./roomFragment";
+import { friendKeys } from "../lib/room/played";
+import { langReady } from "./joinLang";
 
 // A TV's remote (#926): the arrows move from button to button, OK presses one.
 installArrowNav();
 
 const hash = new URLSearchParams(location.hash.slice(1));
 const host = hash.get("n")?.trim() || null;
+// "Play on my PS5" (ps5Handoff.ts): the QR code on PS5Upload Play's screen (`#ps5=…`), or an
+// invite page on the home network handing its link over (`#play=<link>`).
+const ps5 = parsePs5Fragment(location.hash);
+const play = hash.get("play");
+const handoff = !!ps5 || play !== null;
+if (ps5) saveTarget(ps5);
+if (play) saveInvite(play);
 // An internet invite (the same page at https://ps5upload.phantomptr.com/join/): peer to peer over
 // WebRTC, introduced by the hub; nothing goes to this page's own origin. On the host's Wi-Fi the
 // connection stays on it (ICE), and a link from a newer host names its page there (`lan`) for
 // when the hub can't be reached ("Open on this Wi-Fi").
-const net = parseInternetFragment(location.hash);
+const net = handoff ? null : parseInternetFragment(location.hash);
+// A Play Room from the website's Rooms page (or a friend's room): the same join, knocking first.
+const roomFrag = handoff || net ? null : parseRoomFragment(location.hash);
+// An invite opened on this phone: offered to the PS5 scanned on it (for 30 minutes).
+if (net || hash.get("i")) saveInvite(location.href);
 // The hub's socket first, before React draws anything: in the room by the time the friend has
 // read the page and typed their name, so Join goes straight to the offer.
 if (net) prejoinHub(net);
 const root = createRoot(document.getElementById("root")!);
-if (net) {
+// Drawn once the page's language is in (joinLang.ts: the page carries English, its language is a
+// small file fetched from the top of the page while the rest downloaded). The connection starts
+// at once all the same.
+const show = (el: ReactElement) => void langReady.then(() => root.render(el));
+if (handoff) {
+  show(<Ps5Page target={ps5 ?? freshTarget()} />);
+} else if (roomFrag) {
+  show(<JoinFlow url={hubSocketUrl(roomFrag.hub)} invite={null} host={roomFrag.host} room={roomFrag} />);
+} else if (net) {
   const transport = rtcTransport(net, { video: true, log: (m) => console.info(`[join] ${m}`) });
   const lan = lanPage(location.hash, "join");
-  root.render(
+  show(
     <JoinFlow
       url={hubSocketUrl(net.hub)}
       invite={net.key}
       host={host}
       transport={transport}
       lanUrl={lan ? lanTarget(lan, { key: net.key }) : null}
+      hostKeys={friendKeys({ fp: net.fp })}
     />,
+  );
+} else if (location.origin === SITE && !hash.get("i")) {
+  // The website's join page opened bare: "Have a room code?" (ROOM_CODES.md). A room it finds is
+  // joined here as one from the Rooms page, with the code in the knock (the password asked first).
+  const join = (r: FoundRoom, code: string) => {
+    const room: RoomFragment = { lobby: r.lobby, hub: DEFAULT_HUB, host: null, tag: "", pw: r.pw, via: "rooms", code, ...(r.viewersMax > 0 ? { watch: "ask" as const } : {}) };
+    history.replaceState(null, "", roomFragment(room));
+    show(<JoinFlow url={hubSocketUrl(DEFAULT_HUB)} invite={null} host={null} room={room} />);
+  };
+  show(
+    <div className="flex min-h-[100dvh] items-center justify-center bg-black px-6 text-white" data-join-ui="">
+      <div className="w-full max-w-sm">
+        <CodeBox source={{ base: `https://${DEFAULT_HUB}`, viaEngine: false }} onRoom={join} />
+      </div>
+    </div>,
   );
 } else {
   const invite = hash.get("i") || null;
@@ -68,7 +111,15 @@ if (net) {
             }),
           { room: page, log },
         );
-  root.render(
-    <JoinFlow url={url} invite={invite} host={host} path={hostPath(location.hostname)} transport={transport} internet={false} />,
+  show(
+    <JoinFlow
+      url={url}
+      invite={invite}
+      host={host}
+      path={hostPath(location.hostname)}
+      transport={transport}
+      internet={false}
+      hostKeys={friendKeys({ ws: url, fp: fpOf(hash.get("fp")) })}
+    />,
   );
 }

@@ -41,7 +41,7 @@ MGMT_OP0(AVA1_JOB_OP_SDK_SCAN, MGMT_FRAME_SDK_SCAN, MGMT_FRAME_SDK_SCAN_ACK, 0, 
 /* ---- P3 Task 9: bug-report log reads and diagnostics probes (log.*, net.*, proc.modules) ----
  * log.klog and log.syslog answer a clamped tail (mgmt_call_tail: the newest bytes that fit one reply, `more` = 1
  * when older text was left out); net.reach is a probe whose negative answer is data (mgmt_call_probe). The files
- * a bug report also reads (stderr.log, stderr.log.old, crash.log, ava/events.log) go through fs.list + fs.read. */
+ * a bug report also reads (stderr.log, stderr.log.old, crash.log, ava1_events.log) go through fs.list + fs.read. */
 MGMT_H1(AVA1_METHOD_LOG_KLOG, MGMT_FRAME_KLOG_READ, MGMT_FRAME_KLOG_READ_ACK, 0, handle_klog_read, mgmt_call_tail)
 MGMT_H0(AVA1_METHOD_LOG_SYSLOG, MGMT_FRAME_SYSLOG_TAIL, MGMT_FRAME_SYSLOG_TAIL_ACK, 0, handle_syslog_tail, mgmt_call_tail)
 MGMT_H0(AVA1_METHOD_NET_INTERFACES, MGMT_FRAME_NET_INTERFACES, MGMT_FRAME_NET_INTERFACES_ACK, MGMT_SONY, handle_net_interfaces, mgmt_call_text)
@@ -156,7 +156,7 @@ MGMT_H1(AVA1_METHOD_NODE_UNINSTALL, MGMT_FRAME_NODE_UNINSTALL, MGMT_FRAME_NODE_U
 /* trophy files that still name an old account id (trophy_fix.c, #853): file reads and writes only */
 MGMT_H1(AVA1_METHOD_TROPHY_FIX, MGMT_FRAME_TROPHY_FIX, MGMT_FRAME_TROPHY_FIX_ACK, 0, mgmt_w_trophy_fix, mgmt_call_text_keep)
 /* an installed package game back on the home screen after Rebuild Database (title_restore.c, #961): file moves on one drive, read-only database queries */
-MGMT_H1(AVA1_METHOD_APP_RESTORE, MGMT_FRAME_TITLE_RESTORE, MGMT_FRAME_TITLE_RESTORE_ACK, 0, mgmt_w_title_restore, mgmt_call_text_keep)
+MGMT_H1(AVA1_METHOD_APP_RESTORE, MGMT_FRAME_TITLE_RESTORE, MGMT_FRAME_TITLE_RESTORE_ACK, MGMT_SONY, mgmt_w_title_restore, mgmt_call_text_keep)
 /* ---- console file manager (PC side): shared pinned/recent folders, Show on TV / Show on PC ---- */
 MGMT_H0(AVA1_METHOD_FILES_PREFS_GET, MGMT_FRAME_FILES_PREFS_GET, MGMT_FRAME_FILES_PREFS_GET_ACK, 0, handle_files_prefs_get, mgmt_call_text)
 MGMT_H1(AVA1_METHOD_FILES_PREFS_SET, MGMT_FRAME_FILES_PREFS_SET, MGMT_FRAME_FILES_PREFS_SET_ACK, 0, handle_files_prefs_set, mgmt_call_text)
@@ -172,7 +172,7 @@ MGMT_H1(AVA1_METHOD_CLEANUP_APPLY_STATUS, MGMT_FRAME_CLEANUP_APPLY_STATUS, MGMT_
 MGMT_H1(AVA1_METHOD_CLEANUP_CANCEL, MGMT_FRAME_CLEANUP_CANCEL, MGMT_FRAME_CLEANUP_CANCEL_ACK, 0, handle_cleanup_cancel, mgmt_call_text)
 /* ---- the console's saved network shares (webui_smb.c): list, save (signs in first), remove ---- */
 MGMT_H1(AVA1_METHOD_SMB_SHARES_LIST, MGMT_FRAME_SMB_SHARES_LIST, MGMT_FRAME_SMB_SHARES_LIST_ACK, 0, handle_smb_shares_list, mgmt_call_text)
-MGMT_H1(AVA1_METHOD_SMB_SHARES_SAVE, MGMT_FRAME_SMB_SHARES_SAVE, MGMT_FRAME_SMB_SHARES_SAVE_ACK, 0, handle_smb_shares_save, mgmt_call_text)
+MGMT_H1(AVA1_METHOD_SMB_SHARES_SAVE, MGMT_FRAME_SMB_SHARES_SAVE, MGMT_FRAME_SMB_SHARES_SAVE_ACK, 0, handle_smb_shares_save, mgmt_call_text_keep)
 MGMT_H1(AVA1_METHOD_SMB_SHARES_REMOVE, MGMT_FRAME_SMB_SHARES_REMOVE, MGMT_FRAME_SMB_SHARES_REMOVE_ACK, 0, handle_smb_shares_remove, mgmt_call_text)
 /* ---- tasks started on the console page, for the apps' Activity (console_tasks.c, #658) ---- */
 MGMT_H0(AVA1_METHOD_CONSOLE_TASKS, MGMT_FRAME_CONSOLE_TASKS, MGMT_FRAME_CONSOLE_TASKS_ACK, 0, handle_console_tasks, mgmt_call_text)
@@ -180,6 +180,9 @@ MGMT_H1(AVA1_METHOD_CONSOLE_TASK_CANCEL, MGMT_FRAME_CONSOLE_TASK_CANCEL, MGMT_FR
 /* ---- the log levels the engine hands the helper (plog.c) ---- */
 MGMT_H1(AVA1_METHOD_LOG_LEVEL, MGMT_FRAME_LOG_LEVEL, MGMT_FRAME_LOG_LEVEL_ACK, 0, handle_log_level, mgmt_call_text)
 MGMT_H1(AVA1_METHOD_TAILNET, MGMT_FRAME_TAILNET, MGMT_FRAME_TAILNET_ACK, 0, handle_tailnet, mgmt_call_text)
+MGMT_H1(AVA1_METHOD_USBNET, MGMT_FRAME_USBNET, MGMT_FRAME_USBNET_ACK, 0, handle_usbnet, mgmt_call_text)
+/* ---- restart the home screen, only when asked (home_restart.c): takes sony_api_lock itself; a refusal body is the cause ---- */
+MGMT_H1(AVA1_METHOD_HOME_RESTART, MGMT_FRAME_HOME_RESTART, MGMT_FRAME_HOME_RESTART_ACK, MGMT_SONY, handle_home_restart, mgmt_call_text_keep)
 /* ---- the devices that use this console and what they share (mesh.c) ---- */
 MGMT_H1(AVA1_METHOD_MESH_HELLO, MGMT_FRAME_MESH_HELLO, MGMT_FRAME_MESH_HELLO_ACK, 0, handle_mesh_hello, mgmt_call_text)
 MGMT_H1(AVA1_METHOD_MESH_STATE, MGMT_FRAME_MESH_STATE, MGMT_FRAME_MESH_STATE_ACK, 0, handle_mesh_state, mgmt_call_text)
@@ -206,5 +209,17 @@ MGMT_H1(AVA1_METHOD_VPAD_HB, MGMT_FRAME_VPAD_HB, MGMT_FRAME_VPAD_HB_ACK, 0, hand
 MGMT_H1(AVA1_METHOD_VPAD_CLOSE, MGMT_FRAME_VPAD_CLOSE, MGMT_FRAME_VPAD_CLOSE_ACK, 0, handle_vpad_close, mgmt_call_text_keep)
 MGMT_H1(AVA1_METHOD_VPAD_OUTPUT, MGMT_FRAME_VPAD_OUTPUT, MGMT_FRAME_VPAD_OUTPUT_ACK, 0, handle_vpad_output, mgmt_call_text_keep)
 MGMT_H0(AVA1_METHOD_VPAD_STATUS, MGMT_FRAME_VPAD_STATUS, MGMT_FRAME_VPAD_STATUS_ACK, 0, handle_vpad_status, mgmt_call_text)
+/* ---- Play Rooms (13.0.0): the console's controllers, the hosted-by marker, PS5Upload Play's one-time grants (vpad.c, play_host.c; memory only, no Sony call) ---- */
+MGMT_H0(AVA1_METHOD_PADS_LIST, MGMT_FRAME_PADS_LIST, MGMT_FRAME_PADS_LIST_ACK, 0, handle_pads_list, mgmt_call_text)
+MGMT_H1(AVA1_METHOD_PLAY_ROOM, MGMT_FRAME_PLAY_ROOM, MGMT_FRAME_PLAY_ROOM_ACK, 0, handle_play_room, mgmt_call_text_keep)
+MGMT_H1(AVA1_METHOD_PLAY_GRANT, MGMT_FRAME_PLAY_GRANT, MGMT_FRAME_PLAY_GRANT_ACK, 0, handle_play_grant, mgmt_call_text_keep)
 /* ---- the running game's frame count, for the app's sampled frame rate (game_fps.c, #774) ---- */
 MGMT_H0(AVA1_METHOD_HW_FPS, MGMT_FRAME_HW_FPS, MGMT_FRAME_HW_FPS_ACK, 0, handle_hw_fps, mgmt_call_text)
+/* ---- registry keys for automation and diagnosis (reg_scan.c): read only, secrets answered as a hash, sony_api_lock taken
+ * in chunks of 64 keys; a refusal body is the cause ---- */
+MGMT_H1(AVA1_METHOD_REG_READ, MGMT_FRAME_REG_READ, MGMT_FRAME_REG_READ_ACK, MGMT_SONY, handle_reg_read, mgmt_call_text_keep)
+/* ---- cross-surface sync: leases, the console journal, the library cache, the installer daemon's one owner (leases.h; memory and the helper's files, no Sony call) ---- */
+MGMT_H1(AVA1_METHOD_LEASE, MGMT_FRAME_LEASE, MGMT_FRAME_LEASE_ACK, 0, handle_lease, mgmt_call_text)
+MGMT_H1(AVA1_METHOD_EVENTS, MGMT_FRAME_EVENTS, MGMT_FRAME_EVENTS_ACK, 0, handle_events, mgmt_call_text)
+MGMT_H1(AVA1_METHOD_LIBRARY, MGMT_FRAME_LIBRARY, MGMT_FRAME_LIBRARY_ACK, 0, handle_library, mgmt_call_text)
+MGMT_H1(AVA1_METHOD_INSTALLER_ENSURE, MGMT_FRAME_INSTALLER_ENSURE, MGMT_FRAME_INSTALLER_ENSURE_ACK, 0, handle_installer_ensure, mgmt_call_text)

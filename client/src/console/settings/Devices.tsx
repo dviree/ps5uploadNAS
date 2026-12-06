@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { ApiError, call } from "../api";
 import { t } from "../strings";
-import { pollWhileVisible } from "../ui/visiblePoll";
+import { pollWhileSignedIn } from "../ui/tokenPoll";
 
 /** One device in the helper's /api/mesh answer (the device list every PS5Upload app sees). */
 export interface ConsoleDevice {
@@ -82,8 +82,9 @@ export function useConsoleMesh(): {
       if (e instanceof ApiError && e.status === 404) setMesh(null);
     }
   }, []);
-  // A read at a time: one can take up to the call's timeout, far past the interval.
-  useEffect(() => pollWhileVisible(read, DEVICES_POLL_MS), [read]);
+  // A read at a time: one can take up to the call's timeout, far past the interval. Ends at a 401
+  // (the token is gone until the page reloads).
+  useEffect(() => pollWhileSignedIn(read, DEVICES_POLL_MS), [read]);
   const run = async (op: "allow" | "decline" | "remove", id: string) => {
     setBusy(true);
     setErr(null);
@@ -141,10 +142,35 @@ export function DeviceAsks({
   );
 }
 
+/** Home's asks with why an answer was refused (Allow pressed on the very device that asks): Home
+ *  showed nothing, and the ask just stayed. */
+export function HomeDeviceAsksView({
+  asks,
+  busy,
+  err,
+  onAnswer,
+}: {
+  asks: ConsoleAsk[];
+  busy: boolean;
+  err: string | null;
+  onAnswer: (op: "allow" | "decline", id: string) => void;
+}) {
+  return (
+    <>
+      <DeviceAsks asks={asks} busy={busy} onAnswer={onAnswer} />
+      {err ? (
+        <p className="cw-msg is-error" role="alert" data-dev-error>
+          {err}
+        </p>
+      ) : null}
+    </>
+  );
+}
+
 /** Home's copy of the asks: someone at the TV sees them without opening Settings. */
 export function HomeDeviceAsks() {
-  const { mesh, busy, run } = useConsoleMesh();
-  return <DeviceAsks asks={mesh?.asks || []} busy={busy} onAnswer={(op, id) => void run(op, id)} />;
+  const { mesh, busy, err, run } = useConsoleMesh();
+  return <HomeDeviceAsksView asks={mesh?.asks || []} busy={busy} err={err} onAnswer={(op, id) => void run(op, id)} />;
 }
 
 /**

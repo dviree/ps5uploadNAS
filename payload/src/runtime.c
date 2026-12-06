@@ -44,6 +44,8 @@
 #include "content_db.h"
 #include "icon_keeper.h"
 #include "helper_uninstall.h"
+#include "home_restart.h"
+#include "reg_scan.h"
 #include "webui_pkg.h"
 #include "console_convert.h"
 #include "archive_extract.h"
@@ -101,7 +103,13 @@
 #include "ownership_record.h"
 #include "storage_cleanup.h"
 #include "mesh.h"
+#include "console_events.h"
+#include "lease_runtime.h"
+#include "leases.h"
+#include "library_manifest.h"
+#include "play_host.h"
 #include "tailnet_node.h"
+#include "usbnet.h"
 #include "save_owner.h"
 #include "trophy_fix.h"
 #include "title_restore.h"
@@ -400,6 +408,33 @@
 /* an installed package game back on the home screen after Rebuild Database (title_restore.c, #961) */
 #define MGMT_FRAME_TITLE_RESTORE 376u
 #define MGMT_FRAME_TITLE_RESTORE_ACK 377u
+/* Play Rooms' hosted-by marker and PS5Upload Play's one-time grants (play_host.c), the console's
+ * controllers (vpad.c) */
+#define MGMT_FRAME_PLAY_ROOM 378u
+#define MGMT_FRAME_PLAY_ROOM_ACK 379u
+#define MGMT_FRAME_PLAY_GRANT 380u
+#define MGMT_FRAME_PLAY_GRANT_ACK 381u
+#define MGMT_FRAME_PADS_LIST 382u
+#define MGMT_FRAME_PADS_LIST_ACK 383u
+/* the USB Ethernet adapter, experimental (usbnet.c) */
+#define MGMT_FRAME_USBNET 384u
+#define MGMT_FRAME_USBNET_ACK 385u
+/* restart the home screen, only when asked (home_restart.c) */
+#define MGMT_FRAME_HOME_RESTART 386u
+#define MGMT_FRAME_HOME_RESTART_ACK 387u
+/* read registry keys, read-only, secrets redacted (reg_scan.c) */
+#define MGMT_FRAME_REG_READ 388u
+#define MGMT_FRAME_REG_READ_ACK 389u
+/* cross-surface sync: the lease table, the console journal, the library cache, the installer
+ * daemon's one owner (leases.h, console_events.h, library_manifest.h) */
+#define MGMT_FRAME_LEASE 390u
+#define MGMT_FRAME_LEASE_ACK 391u
+#define MGMT_FRAME_EVENTS 392u
+#define MGMT_FRAME_EVENTS_ACK 393u
+#define MGMT_FRAME_LIBRARY 394u
+#define MGMT_FRAME_LIBRARY_ACK 395u
+#define MGMT_FRAME_INSTALLER_ENSURE 396u
+#define MGMT_FRAME_INSTALLER_ENSURE_ACK 397u
 #define MGMT_FRAME_SDK_SCAN 214u
 #define MGMT_FRAME_SDK_SCAN_ACK 215u
 #define MGMT_FRAME_SDK_PATCH 216u
@@ -1048,7 +1083,7 @@ int runtime_write_ownership(const runtime_state_t *state) {
         fprintf(stderr, "[payload2] refusing to write an ownership record without a start time\n");
         return -1;
     }
-    fp = fopen(tmp_path, "w");
+    fp = state_file_fopen(tmp_path, "w", STATE_FILE_MODE);
     if (!fp) {
         fprintf(stderr, "[payload2] failed to open ownership tmp %s\n", tmp_path);
         return -1;
@@ -1366,6 +1401,11 @@ static void reap_prior_instance(runtime_state_t *state) {
             }
             clock_gettime(CLOCK_MONOTONIC, &now);
             elapsed = (long long)(now.tv_sec - t0.tv_sec) * 1000 + (now.tv_nsec - t0.tv_nsec) / 1000000;
+#ifdef PS5UPLOAD_REAP_TRACE
+            /* Investigation build (helper-replace power-off): one synced line per check, so the
+             * moment the console goes is known to within 100 ms. */
+            start_tracef("REAP_TICK pid=%d ms=%lld", prior, elapsed);
+#endif
             if (elapsed >= grace_ms) {
                 /* An exiting prior whose watchdog is waiting out a Sony call says so (runtime_sony_wait_*):
                  * it will exit by itself within its ceiling, and a kill now is what wedges a console. */
@@ -2744,7 +2784,7 @@ int fs_pfsc_mount_ro(const char *image, const char *tag, const char *note, char 
     *unit_out = req.device_id;
     char rec[300];
     fs_pfsc_record_path(tag, rec, sizeof(rec));
-    FILE *f = fopen(rec, "w");
+    FILE *f = state_file_fopen(rec, "w", STATE_FILE_MODE);
     if (f) {
         fprintf(f, "%d %d\n%s\n%s\n", (int)getpid(), req.device_id, mp, note ? note : "");
         fclose(f);
@@ -4181,7 +4221,7 @@ static int handle_time_set(runtime_state_t *state, const char *request_body, uin
     int ok_sec  = json_read_int_field(request_body, (size_t)body_len, "sec",   &second);
     if (!ok_year || !ok_mon || !ok_day || !ok_hr || !ok_min || !ok_sec ||
         year < 1970 || year > 2200 || month < 1 || month > 12 ||
-        day < 1 || day > 31 || hour < 0 || hour > 23 ||
+        day < 1 || day > sys_time_days_in_month((int)year, (int)month) || hour < 0 || hour > 23 ||
         minute < 0 || minute > 59 || second < 0 || second > 59) {
         const char *err = "{\"ok\":false,\"err_code\":3758104577}"; /* SYS_TIME_ERR_NULL_ARG */
         return mgmt_reply(MGMT_FRAME_TIME_SET_ACK, err, (uint64_t)strlen(err));
@@ -4457,7 +4497,9 @@ static int handle_time_state_set(runtime_state_t *state, const char *request_bod
      * we don't have the exact upper bound for every firmware so
      * accept any non-negative int. A wrong value is easily reset
      * via Settings → Date and Time. */
-    if (has_tz       && tz_idx    < 0)                        has_tz       = 0;
+    /* Not above what fits the registry's int with room to spare: a huge number must not wrap
+     * into a negative or another zone. */
+    if (has_tz       && (tz_idx < 0 || tz_idx > 1023))           has_tz       = 0;
 
     /* Issue each write. Each populates its own rc + err_code. */
     int rc_tz = 1, rc_date = 1, rc_time = 1, rc_summer = 1, rc_auto = 1;
@@ -4614,7 +4656,8 @@ static int handle_smp_meta_control(runtime_state_t *state, const char *request_b
      * atomic. So we run them whether or not start was issued. */
     if (do_run_now) (void)smp_meta_run_now();
     int poll = smp_meta_get_poll_seconds();
-    if (do_set_poll) poll = smp_meta_set_poll_seconds((int)interval);
+    /* Bounded before the cast: 2^32+30 must not arrive as 30. */
+    if (do_set_poll) poll = smp_meta_set_poll_seconds(interval > 86400 ? 86400 : interval < 0 ? 0 : (int)interval);
 
     char body[160];
     int n;
@@ -5281,7 +5324,8 @@ static int handle_user_list(runtime_state_t *state) {
         char name[64];
         name[0] = '\0';
         int rc_name = sceUserServiceGetUserName(ids[i], name, sizeof(name));
-        if (n >= (int)sizeof(body) - 100) break;
+        /* Room for one whole entry (an escaped name is up to 127 bytes) and the closing. */
+        if (n >= (int)sizeof(body) - 256) break;
         if (wrote_one) {
             body[n++] = ',';
         }
@@ -8017,18 +8061,23 @@ static int save_do_mount(const char *image, char *err, size_t err_sz, int *is_ps
         return -1;
     }
     struct stat st;
-    if (stat(image, &st) != 0 || !S_ISREG(st.st_mode)) {
-        snprintf(err, err_sz, "save_image_missing: %s", strerror(errno));
-        return -1;
-    }
     int is_ps4 = 0;
     {
-        int fd = open(image, O_RDONLY);
+        /* Judged on the open file (never waiting on a FIFO at the name): the one whose first byte
+         * is read. */
+        int fd = open(image, O_RDONLY | O_NONBLOCK);
         uint8_t h = 0;
-        if (fd >= 0) {
-            if (pread(fd, &h, 1, 0) == 1 && h == 0x01) is_ps4 = 1;
-            close(fd);
+        if (fd < 0) {
+            snprintf(err, err_sz, "save_image_missing: %s", strerror(errno));
+            return -1;
         }
+        if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+            snprintf(err, err_sz, "save_image_missing: not a file");
+            close(fd);
+            return -1;
+        }
+        if (pread(fd, &h, 1, 0) == 1 && h == 0x01) is_ps4 = 1;
+        close(fd);
     }
     if (is_ps4 && strncmp(bname, "sdimg_", 6) != 0) {
         snprintf(err, err_sz, "save_image_not_sdimg: a PS4 save image is named sdimg_<name>");
@@ -8781,7 +8830,21 @@ static void vpad_bind_forget(int handle) {
     vinput_relay_forget((uint32_t)handle);
 }
 
-static const vpad_binder_t VPAD_BINDER = {vpad_bind_hold, vpad_bind_signed_in, vpad_bind_seat, vpad_bind_forget};
+/* Who each guest pad is seated in now (read only, the companion's OWNERS): vpad's watchdog asks
+ * about once a second while a pad is open, after vpad_bind_hold kept the companion up. */
+static int vpad_bind_owners(const int *handles, int n, int *codes, uint32_t *owners) {
+    uint32_t dev[VWIRE_OWNERS_MAX];
+    int32_t sce[VWIRE_OWNERS_MAX];
+    int rc;
+    if (n < 1 || n > VWIRE_OWNERS_MAX) return -1;
+    for (int i = 0; i < n; i++) dev[i] = (uint32_t)handles[i];
+    rc = vinput_relay_owners(dev, n, sce, owners);
+    for (int i = 0; i < n; i++) codes[i] = rc == VWIRE_RC_OK ? (int)sce[i] : rc;
+    return rc == VWIRE_RC_OK ? 0 : rc;
+}
+
+static const vpad_binder_t VPAD_BINDER = {vpad_bind_hold, vpad_bind_signed_in, vpad_bind_seat, vpad_bind_forget,
+                                          vpad_bind_owners};
 
 static pthread_once_t g_vpad_binder_once = PTHREAD_ONCE_INIT;
 static void vpad_binder_install(void) {
@@ -8837,6 +8900,70 @@ static int handle_vpad_status(runtime_state_t *state) {
     n = vpad_status_json(vpad_now_ms(), out, sizeof out);
     if (n < 0) return mgmt_reply(MGMT_FRAME_ERROR, "internal", 8);
     return mgmt_reply(MGMT_FRAME_VPAD_STATUS_ACK, out, (uint64_t)n);
+}
+
+/* pads.list: the console's controllers as the helper knows them (the guest pads and who is on
+ * each). The console's own controllers are not read yet: only the guest places are counted. */
+static int handle_pads_list(runtime_state_t *state) {
+    vpad_seat_t seats[VPAD_SLOTS];
+    char out[1024];
+    size_t at;
+    int open = 0, k, first_user = 1;
+    if (!state) return -1;
+    vpad_seats(seats);
+    for (int i = 0; i < VPAD_SLOTS; i++) open += seats[i].open;
+    k = snprintf(out, sizeof out, "{\"ok\":true,\"max\":%d,\"guests\":{\"open\":%d,\"slots\":[", VPAD_LAST_SLOT, open);
+    if (k < 0 || (size_t)k >= sizeof out) return mgmt_reply(MGMT_FRAME_ERROR, "internal", 8);
+    at = (size_t)k;
+    for (int i = 0; i < VPAD_SLOTS; i++) {
+        const vpad_seat_t *t = &seats[i];
+        k = snprintf(out + at, sizeof out - at, "%s{\"slot\":%d,\"open\":%s,\"has_user\":%s,\"user\":%u,\"made_for\":%u}",
+                     i ? "," : "", t->slot, t->open ? "true" : "false",
+                     t->has_user < 0 ? "null" : t->has_user ? "true" : "false", (unsigned)t->user,
+                     (unsigned)t->made_for);
+        if (k < 0 || (size_t)k >= sizeof out - at) return mgmt_reply(MGMT_FRAME_ERROR, "internal", 8);
+        at += (size_t)k;
+    }
+    k = snprintf(out + at, sizeof out - at, "]},\"users\":[");
+    if (k < 0 || (size_t)k >= sizeof out - at) return mgmt_reply(MGMT_FRAME_ERROR, "internal", 8);
+    at += (size_t)k;
+    for (int i = 0; i < VPAD_SLOTS; i++) {
+        if (!seats[i].open || !seats[i].user) continue;
+        k = snprintf(out + at, sizeof out - at, "%s%u", first_user ? "" : ",", (unsigned)seats[i].user);
+        if (k < 0 || (size_t)k >= sizeof out - at) return mgmt_reply(MGMT_FRAME_ERROR, "internal", 8);
+        at += (size_t)k;
+        first_user = 0;
+    }
+    k = snprintf(out + at, sizeof out - at, "],\"free\":%d}", VPAD_SLOTS - open);
+    if (k < 0 || (size_t)k >= sizeof out - at) return mgmt_reply(MGMT_FRAME_ERROR, "internal", 8);
+    at += (size_t)k;
+    return mgmt_reply(MGMT_FRAME_PADS_LIST_ACK, out, (uint64_t)at);
+}
+
+/* play.room / play.grant: from the engine whose AVA1 session this is (play_host.c). Memory only. */
+typedef int (*play_host_set_fn)(const uint8_t caller[32], const char *body, size_t n, uint64_t now_ms, char *out,
+                                size_t cap);
+
+static int play_host_reply(runtime_state_t *state, play_host_set_fn fn, uint32_t ack, const char *body,
+                           uint64_t body_len) {
+    char out[256];
+    const uint8_t *peer;
+    int n;
+    if (!state || body_len > PLAY_HOST_REQ_MAX) return mgmt_reply(MGMT_FRAME_ERROR, "bad_request", 11);
+    peer = ava1_server_rpc_peer();
+    if (!peer) return mgmt_reply(MGMT_FRAME_ERROR, "bad_request", 11);
+    play_host_set_lookup(mesh_engine_info);
+    n = fn(peer, body ? body : "", (size_t)body_len, (uint64_t)vpad_now_ms(), out, sizeof out);
+    if (n < 0) return mgmt_reply(MGMT_FRAME_ERROR, "internal", 8);
+    return mgmt_reply(ack, out, (uint64_t)n);
+}
+
+static int handle_play_room(runtime_state_t *state, const char *body, uint64_t body_len) {
+    return play_host_reply(state, play_room_set_json, MGMT_FRAME_PLAY_ROOM_ACK, body, body_len);
+}
+
+static int handle_play_grant(runtime_state_t *state, const char *body, uint64_t body_len) {
+    return play_host_reply(state, play_grant_set_json, MGMT_FRAME_PLAY_GRANT_ACK, body, body_len);
 }
 
 static int handle_minion_tile(runtime_state_t *state, const char *body, uint64_t body_len) {
@@ -9290,6 +9417,141 @@ static int handle_tailnet(runtime_state_t *state, const char *body, uint64_t bod
     if (!out) return mgmt_reply(MGMT_FRAME_ERROR, "out_of_memory", 13);
     int n = tailnet_node_call(body ? body : "", (size_t)body_len, out, TAILNET_OUT_MAX);
     int rc = n > 0 ? mgmt_reply(MGMT_FRAME_TAILNET_ACK, out, (uint64_t)n) : mgmt_reply(MGMT_FRAME_ERROR, "internal", 8);
+    free(out);
+    return rc;
+}
+
+/* usbnet: the USB Ethernet adapter, experimental (usbnet.h). An empty body reads the status. Reads
+ * the watcher's snapshot or changes the setting: never waits on USB, the loader or the daemon. */
+#define USBNET_OUT_MAX (8u * 1024u)
+static int handle_usbnet(runtime_state_t *state, const char *body, uint64_t body_len) {
+    if (!state || body_len > 1024u) return mgmt_reply(MGMT_FRAME_ERROR, "bad_request", 11);
+    char *out = malloc(USBNET_OUT_MAX);
+    if (!out) return mgmt_reply(MGMT_FRAME_ERROR, "out_of_memory", 13);
+    int n = usbnet_call(body ? body : "", (size_t)body_len, out, USBNET_OUT_MAX);
+    int rc = n > 0 ? mgmt_reply(MGMT_FRAME_USBNET_ACK, out, (uint64_t)n) : mgmt_reply(MGMT_FRAME_ERROR, "internal", 8);
+    free(out);
+    return rc;
+}
+
+/* home.restart: restart the PS5's home screen (home_restart.h). Takes no arguments; runs only when a
+ * person asked for it. MGMT_SONY: it holds sony_api_lock (and shellui_rpc's lock) for the whole
+ * sequence, so no Sony call of the helper's runs while the home screen restarts. No notification is
+ * shown: the process that draws them is the one being restarted. Up to about 15 s. */
+#define HOME_RESTART_OUT_MAX 512u
+static int handle_home_restart(runtime_state_t *state, const char *body, uint64_t body_len) {
+    char out[HOME_RESTART_OUT_MAX];
+    int n;
+    (void)body;
+    if (!state || body_len > 1024u) return mgmt_reply(MGMT_FRAME_ERROR, "bad_request", 11);
+    n = home_restart_now(out, sizeof out);
+    if (n <= 0) return mgmt_reply(MGMT_FRAME_ERROR, "internal", 8);
+    pthread_mutex_lock(&state->state_mtx);
+    state->command_count += 1;
+    pthread_mutex_unlock(&state->state_mtx);
+    return mgmt_reply(MGMT_FRAME_HOME_RESTART_ACK, out, (uint64_t)n);
+}
+
+/* ── Registry reads (reg_scan.c): read-only, secrets redacted; takes sony_api_lock itself in short
+ * chunks (reg_scan_console_ops). ───────────────────────────────────────── */
+/* ── Cross-surface sync (leases.h, console_events.h, library_manifest.h) ─
+ * Memory and the helper's own files only; no Sony call. A long-poll (events with wait_ms) holds
+ * one RPC worker of the caller's session for at most CEV_WAIT_MAX_MS, and CEV_WAITERS_MAX of them
+ * at most across the helper. */
+static void sync_caller(char hex[65]) {
+    static const uint8_t page[32] = "ps5upload-console-webui";
+    const uint8_t *k = ava1_server_rpc_peer();
+    int i;
+    if (!k || !memcmp(k, page, 32)) {
+        snprintf(hex, 65, "%s", LEASE_DEVICE_CONSOLE);
+        return;
+    }
+    for (i = 0; i < 32; i++) snprintf(hex + 2 * i, 3, "%02x", k[i]);
+}
+
+static int sync_reply(uint32_t ack, size_t cap, int (*fn)(const char *, const char *, size_t, char *, size_t),
+                      const char *body, uint64_t body_len) {
+    char hex[65], *out;
+    int n, rc;
+    if (body_len > 64u * 1024u) {
+        const char *err = "{\"ok\":false,\"err\":\"too_large\"}";
+        return mgmt_reply(ack, err, strlen(err));
+    }
+    out = malloc(cap);
+    if (!out) {
+        const char *err = "{\"ok\":false,\"err\":\"out_of_memory\"}";
+        return mgmt_reply(ack, err, strlen(err));
+    }
+    sync_caller(hex);
+    n = fn(hex, body ? body : "", (size_t)body_len, out, cap);
+    if (n < 0) {
+        const char *err = "{\"ok\":false,\"err\":\"internal\"}";
+        rc = mgmt_reply(ack, err, strlen(err));
+    } else {
+        rc = mgmt_reply(ack, out, (uint64_t)n);
+    }
+    free(out);
+    return rc;
+}
+
+static int sync_events(const char *hex, const char *body, size_t n, char *out, size_t cap) {
+    (void)hex;
+    return cev_call(body, n, out, cap);
+}
+
+static int sync_library(const char *hex, const char *body, size_t n, char *out, size_t cap) {
+    char name[64] = "";
+    uint8_t key[32];
+    mesh_engine_t e;
+    if (!strcmp(hex, LEASE_DEVICE_CONSOLE)) snprintf(name, sizeof name, "%s", LEASE_CONSOLE_NAME);
+    else {
+        int i;
+        for (i = 0; i < 32; i++) {
+            unsigned v;
+            if (sscanf(hex + 2 * i, "%2x", &v) != 1) break;
+            key[i] = (uint8_t)v;
+        }
+        if (i == 32 && mesh_engine_info(key, &e) == 1) snprintf(name, sizeof name, "%s", e.name);
+    }
+    return libman_call(name, body, n, out, cap);
+}
+
+static int sync_installer(const char *hex, const char *body, size_t n, char *out, size_t cap) {
+    (void)hex;
+    (void)body;
+    (void)n;
+    return webui_pkg_installer_ensure_json(out, cap);
+}
+
+static int handle_lease(runtime_state_t *state, const char *body, uint64_t body_len) {
+    (void)state;
+    return sync_reply(MGMT_FRAME_LEASE_ACK, LEASE_REPLY_MAX, leases_call, body, body_len);
+}
+static int handle_events(runtime_state_t *state, const char *body, uint64_t body_len) {
+    (void)state;
+    return sync_reply(MGMT_FRAME_EVENTS_ACK, CEV_REPLY_MAX, sync_events, body, body_len);
+}
+static int handle_library(runtime_state_t *state, const char *body, uint64_t body_len) {
+    (void)state;
+    return sync_reply(MGMT_FRAME_LIBRARY_ACK, LIBMAN_REPLY_MAX, sync_library, body, body_len);
+}
+static int handle_installer_ensure(runtime_state_t *state, const char *body, uint64_t body_len) {
+    (void)state;
+    return sync_reply(MGMT_FRAME_INSTALLER_ENSURE_ACK, 1024, sync_installer, body, body_len);
+}
+
+static int handle_reg_read(runtime_state_t *state, const char *body, uint64_t body_len) {
+    char *out;
+    int n, rc;
+    if (!state || body_len > REG_SCAN_REQ_MAX) return mgmt_reply(MGMT_FRAME_ERROR, "bad_request", 11);
+    out = malloc(REG_SCAN_OUT_MAX);
+    if (!out) return mgmt_reply(MGMT_FRAME_ERROR, "out_of_memory", 13);
+    n = reg_scan_json(reg_scan_console_ops(), body, (size_t)body_len, out, REG_SCAN_OUT_MAX);
+    if (n <= 0) {
+        free(out);
+        return mgmt_reply(MGMT_FRAME_ERROR, "internal", 8);
+    }
+    rc = mgmt_reply(MGMT_FRAME_REG_READ_ACK, out, (uint64_t)n);
     free(out);
     return rc;
 }
@@ -10171,11 +10433,27 @@ static int handle_trophy_fix(const char *body) {
     return rc;
 }
 
-/* app.restore (title_restore.c, #961). Body {"op":"check"|"prepare"|"finish","title_id":"PPSA01234",
- * "rollback":b,"install_ended":b}. File operations only (stat, mkdir, a same-device rename checked with
+/* app.restore (title_restore.c, #961). Body {"op":"check"|"prepare"|"finish"|"clear","title_id":"PPSA01234",
+ * "rollback":b,"install_ended":b}. File operations (stat, mkdir, a same-device rename checked with
  * cross_device.h, unlink of our own copy) plus read-only app.db / appinfo.db queries and SQLite backup
- * copies of both: no Sony call, so no sony_api_lock. The install between prepare and finish is the
- * engine's (installer daemon). */
+ * copies of both. The install between prepare and finish is the engine's (installer daemon). The one
+ * Sony call is clear's uninstall of the console's own unfinished copy: unregister_title_ex, which
+ * takes sony_api_lock and swaps the authid itself, exactly as the game page's Uninstall does. */
+static int restore_uninstall(const char *id, uint32_t *rc) {
+    const char *why = NULL;
+    unregister_outcome_t outcome;
+    memset(&outcome, 0, sizeof outcome);
+    int r = unregister_title_ex(id, 0, &why, &outcome);
+    *rc = outcome.sony_rc;
+    if (r != 0 || !outcome.api_called) {
+        PLOG(PLOG_WARN, PLOG_INSTALL, "[restore] %s: uninstall not run (%s)", id, why ? why : "no Sony uninstall");
+        return -1;
+    }
+    PLOG(PLOG_INFO, PLOG_INSTALL, "[restore] %s: uninstall rc=0x%08X still_present=%d", id, (unsigned)outcome.sony_rc,
+         outcome.still_present);
+    return 0;
+}
+static void restore_settle(void) { usleep(3u * 1000u * 1000u); }
 static int restore_appdb_has(const char *id) { return content_db_has_title(id); }
 static int restore_appinfo_has(const char *id) { return content_db_appinfo_has_title(id); }
 static int restore_backup_db(const char *which, const char *dst, char *err, size_t cap) {
@@ -10220,6 +10498,8 @@ static int handle_title_restore(const char *body) {
     env.appdb_has = restore_appdb_has;
     env.appinfo_has = restore_appinfo_has;
     env.backup_db = restore_backup_db;
+    env.uninstall = restore_uninstall;
+    env.settle = restore_settle;
     char stamp[32];
     {
         time_t now = time(NULL);
@@ -10408,6 +10688,9 @@ static int handle_status_frame(runtime_state_t *state) {
     helper_busy_t busy;
     helper_busy_read(&busy, ava1_server_rpc_peer());
     if (helper_busy_json(&busy, busy_json, sizeof busy_json) < 0) snprintf(busy_json, sizeof busy_json, "null");
+    /* The USB adapter while it serves (usbnet.h), for the engine to prefer its address. */
+    char usbnet_json[160];
+    if (usbnet_status_brief(usbnet_json, sizeof usbnet_json) < 0) snprintf(usbnet_json, sizeof usbnet_json, "null");
     const size_t body_cap = sizeof body;
     char kernel_version_raw[256];
     char kernel_version_esc[512];
@@ -10457,7 +10740,13 @@ static int handle_status_frame(runtime_state_t *state) {
                    "\"fan_reapply_sec\":%d,"
                    /* What a restart would stop (helper_busy.h, 12.6.15): an app replaces this
                     * helper by itself only while nothing is. Absent on older helpers. */
-                   "\"busy\":%s}",
+                   "\"busy\":%s,"
+                   /* The USB Ethernet adapter, experimental (usbnet.h): {ip, port, mbps, chip} while it
+                    * serves, else null. Absent on older helpers. */
+                   "\"usbnet\":%s,"
+                   /* What this helper serves for cross-surface sync (leases.h). Absent on older
+                    * helpers: the apps then work as before. */
+                   "\"caps\":%s}",
                    PS5UPLOAD2_VERSION,
                    kernel_version_esc,
                    (unsigned long long)snap_instance_id,
@@ -10472,7 +10761,7 @@ static int handle_status_frame(runtime_state_t *state) {
                    (int)AVA1_MAX_LANES,
                    fan_pinned,
                    fan_reapply,
-                   busy_json);
+                   busy_json, usbnet_json, lease_runtime_caps_json());
     /* Truncation-safe: if the fields ever grow past `body`, clamp rather than emit a body_len that
      * reads past the stack buffer. The node.status runner then fails to parse it, which is the right
      * failure mode. */

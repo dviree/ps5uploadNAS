@@ -80,7 +80,7 @@ impl Settings {
 }
 
 pub fn dir() -> Option<PathBuf> {
-    crate::remote::store::data_dir().map(|d| d.join("collection"))
+    ps5upload_core::state_dir::state_dir().map(|d| d.join("collection"))
 }
 
 pub fn covers_dir() -> Option<PathBuf> {

@@ -167,6 +167,18 @@ code {
   background: var(--card-2);
   text-decoration: none;
 }
+/* Find a room: the one link that leaves for something to do right now, so it stands out. */
+.nav a.nav-cta,
+.btn.rooms-cta {
+  border: 1px solid var(--accent, #5b8cff);
+  color: var(--accent, #5b8cff);
+  font-weight: 600;
+}
+.nav a.nav-cta:hover,
+.btn.rooms-cta:hover {
+  background: var(--accent, #5b8cff);
+  color: #fff;
+}
 .top-actions {
   display: flex;
   gap: 6px;
@@ -324,6 +336,35 @@ code {
   flex-wrap: wrap;
   gap: 12px;
   margin-top: 28px;
+}
+/* Rooms open now (app.js, from the Play Rooms hub): a quiet line with a live dot. */
+.rooms-live {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 14px 0 0;
+  font-size: 14px;
+  color: var(--muted);
+}
+.rooms-live[hidden] {
+  display: none;
+}
+.rooms-live a {
+  color: inherit;
+}
+.live-dot {
+  flex: none;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--good);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--good) 25%, transparent);
+}
+.together-cta {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  margin-top: 22px;
 }
 .fine {
   margin: 14px 0 0;
@@ -1007,7 +1048,8 @@ code {
   .lead {
     margin-inline: auto;
   }
-  .hero-cta {
+  .hero-cta,
+  .hero .rooms-live {
     justify-content: center;
   }
   .tilt-l img,
@@ -1289,6 +1331,18 @@ code {
 }
 .together-more .ico {
   font-size: 21px;
+}
+/* PS5Upload Play (13.0) inside Play Rooms, and Minion (13.1) inside the tour: a sub-heading and
+   cards, no screenshot. */
+.ps5play,
+.minion {
+  position: relative;
+  margin-top: 56px;
+}
+.ps5play .together-head h3,
+.minion .together-head h3 {
+  font-size: clamp(24px, 3.2vw, 32px);
+  letter-spacing: -0.02em;
 }
 @media (max-width: 900px) {
   .hero-pills {
@@ -1834,4 +1888,20 @@ code {
 }
 .fold[open] > .fold-sum {
   order: 1;
+}
+
+/* The narrowest phones (320px): the logo alone, so the header's buttons fit and the page never
+   scrolls sideways. The name stays for screen readers. */
+@media (max-width: 359px) {
+  .top-row {
+    gap: 8px;
+  }
+  .brand span {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+  }
 }

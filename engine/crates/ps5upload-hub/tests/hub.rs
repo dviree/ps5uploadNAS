@@ -473,6 +473,55 @@ async fn limit_guests_per_room() {
     join(&t, &mut h, &r).await;
 }
 
+/// One person can't take all of a room's places (13.1.10): a fourth guest socket from one client
+/// is refused `too_many_seats` while another client still gets in; an IPv6 /48 has six.
+#[tokio::test]
+async fn limit_guests_per_client_and_v6_site_in_a_room() {
+    let t = start(Config {
+        trusted_proxies: vec!["127.0.0.1".parse::<Cidr>().unwrap()],
+        ..cfg()
+    })
+    .await;
+    let r = room(12);
+    let mut h = host(&t, &r, &secret(12)).await;
+    let one = "203.0.113.9";
+    let mut seats = Vec::new();
+    for _ in 0..3 {
+        seats.push(join_from(&t, &mut h, &r, Some(one)).await);
+    }
+    let mut fourth = connect_with(&t, None, Some(one)).await;
+    send(&mut fourth, json!({"v":1,"t":"join","room":r})).await;
+    expect_fatal(&mut fourth, "too_many_seats").await;
+    // Someone else is not held up.
+    let (_other, _) = join_from(&t, &mut h, &r, Some("198.51.100.4")).await;
+    // One of the three leaves: that client may take its place again.
+    let (g, gid) = seats.pop().unwrap();
+    drop(g);
+    assert_eq!(recv(&mut h).await, json!({"t":"left","gid":gid}));
+    seats.push(join_from(&t, &mut h, &r, Some(one)).await);
+    // Six /64s of one /48 (two each: under the client cap), then the seventh is refused.
+    let r2 = room(13);
+    let mut h2 = host(&t, &r2, &secret(13)).await;
+    let mut v6 = Vec::new();
+    for i in 0..6 {
+        let ip = format!("2001:db8:9:{:x}::1", i / 2);
+        v6.push(join_from(&t, &mut h2, &r2, Some(&ip)).await);
+    }
+    let mut seventh = connect_with(&t, None, Some("2001:db8:9:ff::1")).await;
+    send(&mut seventh, json!({"v":1,"t":"join","room":r2})).await;
+    expect_fatal(&mut seventh, "too_many_seats").await;
+    let (_v6_other, _) = join_from(&t, &mut h2, &r2, Some("2001:db8:a::1")).await;
+    let m = t.hub.shared.metrics_text();
+    assert_eq!(
+        metric(&m, "hub_limited_total{limit=\"seats_per_client\"}"),
+        1
+    );
+    assert_eq!(
+        metric(&m, "hub_limited_total{limit=\"seats_per_v6_site\"}"),
+        1
+    );
+}
+
 #[tokio::test]
 async fn limit_signals() {
     let t = start(Config {
@@ -1095,17 +1144,27 @@ async fn an_idle_hub_logs_no_summary() {
         ..cfg()
     })
     .await;
+    let count = |t: &TestHub| {
+        t.logs
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|l| l.starts_with("hub: summary"))
+            .count()
+    };
     tokio::time::sleep(Duration::from_millis(100)).await;
+    // Idle: nothing.
+    assert_eq!(count(&t), 0, "{:?}", t.logs.lock().unwrap());
     let r = room(81);
     let _h = host(&t, &r, &secret(81)).await;
     tokio::time::sleep(Duration::from_millis(100)).await;
-    let logs = t.logs.lock().unwrap().clone();
-    let summaries = logs
-        .iter()
-        .filter(|l| l.starts_with("hub: summary"))
-        .count();
-    // One for the room that opened; none for the idle time before or after it.
-    assert_eq!(summaries, 1, "{logs:?}");
+    // The room opening: at least one (its connection and its hosting may fall in two 1 ms
+    // windows on a loaded machine, so two is fine).
+    let after = count(&t);
+    assert!(after >= 1, "{:?}", t.logs.lock().unwrap());
+    // Idle again: no more.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(count(&t), after, "{:?}", t.logs.lock().unwrap());
 }
 
 /// One plain HTTP request; the whole answer (status line, headers, body).
@@ -1318,4 +1377,119 @@ async fn a_homes_play_together_never_hits_a_limit() {
         ..cfg()
     };
     assert!(family_session(before).await > 0);
+}
+
+/// PS5Upload Play joins internet rooms through its own engine (the bridge: no Origin); the hub
+/// counts those joins apart and how long guest sockets stay, so its load per join is known
+/// (apps/play/docs/ROUTES.md, "What the hub costs"). Counts only.
+#[tokio::test]
+async fn joins_from_apps_and_guest_time_are_counted() {
+    let t = start(cfg()).await;
+    let r = room(7);
+    let _h = host(&t, &r, &secret(7)).await;
+    let mut page = connect_with(&t, Some("https://ps5upload.phantomptr.com"), None).await;
+    send(&mut page, json!({"v":1,"t":"join","room":r})).await;
+    assert_eq!(recv(&mut page).await["t"], "joined");
+    let mut bridge = connect_with(&t, None, None).await;
+    send(&mut bridge, json!({"v":1,"t":"join","room":r})).await;
+    assert_eq!(recv(&mut bridge).await["t"], "joined");
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    for g in [&mut page, &mut bridge] {
+        send(g, json!({"t":"leave"})).await;
+        assert_eq!(recv_close(g).await, Some(1000));
+    }
+    let mut m = String::new();
+    for _ in 0..50 {
+        m = t.hub.shared.metrics_text();
+        if metric(&m, "hub_guests_left_total") == 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(metric(&m, "hub_joins_total"), 2, "{m}");
+    assert_eq!(metric(&m, "hub_joins_app_total"), 1, "{m}");
+    assert_eq!(metric(&m, "hub_guests_left_total"), 2, "{m}");
+    assert!(metric(&m, "hub_guest_connected_ms_total") >= 50, "{m}");
+}
+
+async fn http_post(addr: SocketAddr, path: &str, headers: &[(&str, &str)], body: &str) -> String {
+    let mut s = TcpStream::connect(addr).await.unwrap();
+    let mut req = format!(
+        "POST {path} HTTP/1.1\r\nhost: x\r\nconnection: close\r\ncontent-type: text/plain\r\ncontent-length: {}\r\n",
+        body.len()
+    );
+    for (k, v) in headers {
+        req.push_str(&format!("{k}: {v}\r\n"));
+    }
+    req.push_str("\r\n");
+    req.push_str(body);
+    s.write_all(req.as_bytes()).await.unwrap();
+    let mut out = String::new();
+    tokio::time::timeout(WAIT, s.read_to_string(&mut out))
+        .await
+        .unwrap()
+        .unwrap();
+    out
+}
+
+#[tokio::test]
+async fn site_beacons_count_only_the_site_and_keep_nothing_else() {
+    let t = start(cfg()).await;
+    let a = t.hub.http_addr;
+    let site = ("origin", "https://ps5upload.phantomptr.com");
+
+    // Counted: the site's origin, a known page and a referrer host.
+    let r = http_post(a, "/v", &[site], r#"{"p":"/faq/","r":"old.reddit.com"}"#).await;
+    assert!(r.starts_with("HTTP/1.1 204"), "{r}");
+    assert!(
+        r.to_ascii_lowercase()
+            .contains("access-control-allow-origin: https://ps5upload.phantomptr.com"),
+        "{r}"
+    );
+    http_post(a, "/v", &[site], r#"{"p":"/","r":""}"#).await;
+
+    // Not counted: another origin (403, no CORS header), no origin, DNT/GPC, junk, too big.
+    let r = http_post(a, "/v", &[("origin", "https://evil.example")], "{}").await;
+    assert!(r.starts_with("HTTP/1.1 403"), "{r}");
+    assert!(!r
+        .to_ascii_lowercase()
+        .contains("access-control-allow-origin"));
+    let r = http_post(a, "/v", &[], "{}").await;
+    assert!(r.starts_with("HTTP/1.1 403"), "{r}");
+    http_post(a, "/v", &[site, ("sec-gpc", "1")], "{}").await;
+    http_post(a, "/v", &[site, ("dnt", "1")], "{}").await;
+    http_post(a, "/v", &[site], "not json").await;
+    let r = http_post(a, "/v", &[site], &"x".repeat(4096)).await;
+    assert!(!r.starts_with("HTTP/1.1 2"), "{r}");
+
+    let stats = http_get(a, "/site-stats").await;
+    let body = stats.split("\r\n\r\n").nth(1).unwrap();
+    let j: Value = serde_json::from_str(body).unwrap();
+    assert_eq!(j["total"], 2, "{j}");
+    assert_eq!(j["views"]["/faq/"]["reddit"], 1);
+    assert_eq!(j["views"]["/"]["direct"], 1);
+    assert!(j["started"].as_u64().unwrap() > 0);
+
+    let m = http_get(a, "/metrics").await;
+    assert!(m.contains("hub_site_views_total{page=\"/faq/\",source=\"reddit\"} 1"));
+    assert!(m.contains("hub_site_beacons_refused_total{why=\"origin\"} 2"));
+    assert!(m.contains("hub_site_beacons_refused_total{why=\"dnt\"} 2"));
+    assert!(m.contains("hub_site_beacons_refused_total{why=\"bad\"} 1"));
+
+    // Over the per-client limit: answered the same, not counted.
+    for _ in 0..(ps5upload_hub::site::PER_MINUTE + 5) {
+        http_post(a, "/v", &[site], "{}").await;
+    }
+    let stats = http_get(a, "/site-stats").await;
+    let j: Value = serde_json::from_str(stats.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+    assert_eq!(
+        j["total"],
+        u64::from(ps5upload_hub::site::PER_MINUTE),
+        "{j}"
+    );
+
+    // Nothing a visitor sent reaches a log line.
+    for l in t.logs.lock().unwrap().iter() {
+        assert!(!l.contains("reddit") && !l.contains("127.0.0.1"), "{l}");
+    }
 }

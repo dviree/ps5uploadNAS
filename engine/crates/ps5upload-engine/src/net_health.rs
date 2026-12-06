@@ -28,6 +28,14 @@ fn check(id: &str, title: &str, status: CheckStatus, detail: impl Into<String>) 
 /// running keeps working, but the helper cannot be sent again and no payload can be loaded.
 pub(crate) fn loader_port_check(open: Result<(), String>) -> HealthCheck {
     match open {
+        // #1006: a helper is being sent or is still starting: the loader is left alone.
+        Err(e) if e == ps5upload_core::loader_gate::NOT_CHECKED => check(
+            "loader_port",
+            "PS5 payload loader (port 9021)",
+            CheckStatus::Skip,
+            "Not checked: a helper is being sent or is still starting. Run the scan again in a \
+             minute.",
+        ),
         Ok(()) => check(
             "loader_port",
             "PS5 payload loader (port 9021)",
@@ -142,10 +150,17 @@ pub(crate) fn reach_check(
                  PS5's Proxy Server to \"Do Not Use\".",
             );
             if in_container && !pinned {
-                remedy.push_str(
+                // The port the PS5 was given, not a fixed 19113: a container can run the engine
+                // on any port (PS5UPLOAD_ENGINE_PORT).
+                let port = origin
+                    .rsplit_once(':')
+                    .map(|(_, p)| p.trim_end_matches('/'))
+                    .filter(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+                    .unwrap_or("19113");
+                remedy.push_str(&format!(
                     " This engine runs in a container: use host networking, or set \
-                     PS5UPLOAD_PKG_HOST_IP to the host's LAN address and publish port 19113.",
-                );
+                     PS5UPLOAD_PKG_HOST_IP to the host's LAN address and publish port {port}."
+                ));
             } else if pinned {
                 remedy.push_str(
                     " The address comes from PS5UPLOAD_PKG_HOST_IP: check it is this \
@@ -182,13 +197,16 @@ pub(crate) fn container_address_check(
             "container_address",
             "Engine address for the PS5 (container)",
             CheckStatus::Fail,
-            "This engine runs in a container on a bridge network and no address is pinned, so \
-             the PS5 is handed a container address it cannot reach.",
+            "This engine runs in a container that sees only its own address (a bridge \
+             network, or Docker Desktop on a Mac or Windows, even with host networking), and no \
+             address is pinned, so the PS5 is handed an address it cannot reach.",
         )
-        .with_remedy(
-            "Run the container with host networking, or set PS5UPLOAD_PKG_HOST_IP to the \
-             host's LAN address and publish port 19113.",
-        )
+        .with_remedy(format!(
+            "Set PS5UPLOAD_PKG_HOST_IP to this computer's LAN address (the one the PS5 and your \
+             phone reach it at, such as 192.168.1.20), and make sure port {} reaches the \
+             container. On Linux, host networking also works.",
+            engine_port()
+        ))
     } else {
         check(
             "container_address",
@@ -197,6 +215,14 @@ pub(crate) fn container_address_check(
             "This engine runs in a container and gives the PS5 a LAN address.",
         )
     })
+}
+
+/// The port this engine listens on (`PS5UPLOAD_ENGINE_PORT`, 19113 by default).
+fn engine_port() -> u16 {
+    std::env::var("PS5UPLOAD_ENGINE_PORT")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(19113)
 }
 
 /// Middle of the measured reply times, in milliseconds. `None` when nothing was measured.
@@ -281,6 +307,12 @@ pub(crate) fn data_dir_check(
     }
 }
 
+/// The loader's line: its port probed, unless a helper is being sent there or was a moment ago
+/// (then "not checked", #1006: the scan Home runs had connected inside that window).
+fn loader_check(host: &str, port: u16) -> HealthCheck {
+    loader_port_check(probe_port(host, port, PORT_TIMEOUT))
+}
+
 /// Runs the network checks against `addr` (the console's management address).
 /// `helper_up`: the helper answered the console scan; without it only the ports and this
 /// computer's own state can be measured.
@@ -288,11 +320,7 @@ pub(crate) fn network_checks(addr: &str, helper_up: bool) -> Vec<HealthCheck> {
     let host = crate::pkg_install::strip_host_port(addr);
     let mut out = Vec::new();
 
-    out.push(loader_port_check(probe_port(
-        &host,
-        PS5_LOADER_PORT,
-        PORT_TIMEOUT,
-    )));
+    out.push(loader_check(&host, PS5_LOADER_PORT));
 
     let in_container = crate::pkg_install::in_container();
     if let Some(c) = container_address_check(
@@ -368,7 +396,7 @@ pub(crate) fn network_checks(addr: &str, helper_up: bool) -> Vec<HealthCheck> {
         }
     }));
 
-    let dir = crate::remote::store::data_dir();
+    let dir = ps5upload_core::state_dir::state_dir();
     let write = match &dir {
         Some(d) => crate::state_io::probe_write(d).map_err(|e| e.to_string()),
         None => Err(String::new()),
@@ -392,6 +420,54 @@ fn split_origin(origin: &str) -> (String, u16) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #1006: the health scan (Home runs it on its own) does not connect to the loader of a
+    /// console being sent a helper, or a minute after; it says "not checked", calmly. Neither do
+    /// the port-check route nor the Connection check.
+    #[tokio::test]
+    async fn no_check_touches_a_settling_loader() {
+        use axum::response::IntoResponse;
+        use ps5upload_core::loader_gate::{TestLoader, NOT_CHECKED};
+        let loader = TestLoader::start();
+        let host = TestLoader::HOST;
+        loader.sent_helper();
+
+        let scan = loader_check(host, loader.port);
+        assert_eq!(scan.status, CheckStatus::Skip, "{scan:?}");
+        assert!(scan.detail.starts_with("Not checked"), "{}", scan.detail);
+
+        let route = crate::ps5_port_check(axum::extract::Query(crate::PortCheckQuery {
+            ip: host.into(),
+            port: loader.port,
+            timeout_ms: Some(500),
+        }))
+        .await
+        .into_response();
+        let body = axum::body::to_bytes(route.into_body(), 1 << 16)
+            .await
+            .unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["checked"], false, "{v}");
+        assert_eq!(v["error"], NOT_CHECKED);
+
+        let path = crate::tailnet_api::tests_probe_all(host, &[loader.port]);
+        assert_eq!(path[0]["checked"], false, "{path:?}");
+
+        assert_eq!(
+            loader.connections(),
+            0,
+            "nothing touched the loader in the window"
+        );
+
+        loader.settled();
+        assert_eq!(loader_check(host, loader.port).status, CheckStatus::Pass);
+        let path = crate::tailnet_api::tests_probe_all(host, &[loader.port]);
+        assert_eq!(
+            (path[0]["open"].clone(), path[0]["checked"].clone()),
+            (true.into(), true.into())
+        );
+        assert_eq!(loader.connections(), 2);
+    }
 
     #[test]
     fn a_closed_loader_port_is_a_warning_that_says_what_still_works() {

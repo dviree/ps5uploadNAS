@@ -15,6 +15,8 @@ import {
   useAutoSaveBackupStore,
 } from "../../state/autoSaveBackup";
 import type { ConsoleDrive } from "../../api/saveBackup";
+import { useRosterStore } from "../../state/roster";
+import { FirstBackupPrompt } from "./AutoBackupConsoles";
 
 describe("automatic backups: a copy on a PS5 drive", () => {
   const m2: ConsoleDrive = { path: "/mnt/ext0", kind: "ext", total_bytes: 1, free_bytes: 1 };
@@ -43,10 +45,24 @@ describe("automatic backups: a copy on a PS5 drive", () => {
     useAutoSaveBackupStore.setState({ settings: null, status: null, error: null });
   });
 
-  it("starts on the M.2 drive, else a USB one", () => {
-    expect(firstConsoleDrive([usb, m2])).toBe("/mnt/ext0");
-    expect(firstConsoleDrive([usb])).toBe("/mnt/usb0");
+  const internal: ConsoleDrive = { path: "/data", kind: "internal", total_bytes: 1, free_bytes: 1 };
+
+  it("starts on the M.2 drive, else a USB one, else the internal storage", () => {
+    expect(firstConsoleDrive([internal, usb, m2])).toBe("/mnt/ext0");
+    expect(firstConsoleDrive([internal, usb])).toBe("/mnt/usb0");
+    expect(firstConsoleDrive([internal])).toBe("/data");
     expect(firstConsoleDrive([])).toBeNull();
+  });
+
+  it("says a reset or a format can wipe the copies, and warns more on the internal storage", () => {
+    const html = render({ drives: [internal, m2] });
+    expect(html).toContain("A console reset wipes the internal storage, and formatting a drive wipes that drive");
+    expect(html).toContain("the copy on a computer or network share is the safer one");
+    expect(html).not.toContain("auto-save-backup-console-internal-warn");
+    const on = render({ drive: "/data", drives: [internal, m2] });
+    expect(on).toMatch(/<option value="\/data" selected="">Internal storage \(\/data\)<\/option>/);
+    expect(on).toContain("auto-save-backup-console-internal-warn");
+    expect(on).toContain("lost if the PS5 is reset");
   });
 
   it("is off with no drive picker until switched on", () => {
@@ -67,6 +83,15 @@ describe("automatic backups: a copy on a PS5 drive", () => {
   it("keeps a chosen drive that is not plugged in, marked so", () => {
     const html = render({ drive: "/mnt/ext1", drives: [usb] });
     expect(html).toMatch(/<option value="\/mnt\/ext1" selected="">\/mnt\/ext1 \(not plugged in\)<\/option>/);
+  });
+
+  it("does not call the chosen drive unplugged before the PS5's drives are read", () => {
+    // Loading, no console connected, or the read failed: the drives are not known.
+    for (const p of [{ drives: null }, { drives: null, connected: false }, { drives: null, loadError: "down" }]) {
+      const html = render({ drive: "/mnt/ext0", ...p });
+      expect(html).not.toContain("not plugged in");
+      expect(html).toMatch(/<option value="\/mnt\/ext0" selected="">M.2 drive \(\/mnt\/ext0\)<\/option>/);
+    }
   });
 
   it("can't be switched on with no drive, and says why", () => {
@@ -138,5 +163,54 @@ describe("automatic backups: the card", () => {
     expect(html).toContain("engine down");
     useAutoSaveBackupStore.setState({ settings: null, error: null });
     expect(renderToStaticMarkup(<AutoBackupCard />)).toBe("");
+  });
+});
+
+describe("automatic backups: which consoles (#1047)", () => {
+  const base = { enabled: true, dir: "/data/save-backups", keep: 5, skipped_hosts: [] as string[] };
+  afterEach(() => {
+    useAutoSaveBackupStore.setState({ settings: null, status: null, error: null });
+    useRosterStore.setState({ profiles: [] });
+  });
+
+  it("asks about a console added later and leaves it unticked; the earlier ones stay ticked", () => {
+    useRosterStore.setState({
+      profiles: [
+        { host: "10.0.0.2", name: "Living room" },
+        { host: "100.64.0.9", name: "Friend's PS5" },
+      ] as never,
+    });
+    useAutoSaveBackupStore.setState({ settings: { ...base, hosts: ["10.0.0.2"] } });
+    const html = renderToStaticMarkup(<AutoBackupCard />);
+    expect(html).toContain("Consoles to back up");
+    expect(html).toContain("New console Friend&#x27;s PS5 isn&#x27;t in automatic backups. Add it?");
+    expect(html.match(/data-testid="auto-save-backup-new-console"/g)).toHaveLength(1);
+    expect(html.match(/checked=""/g)?.length).toBe(2); // Living room + the backups switch
+  });
+
+  it("does not ask again about a console left out", () => {
+    useRosterStore.setState({ profiles: [{ host: "100.64.0.9", name: "Friend" }] as never });
+    useAutoSaveBackupStore.setState({ settings: { ...base, hosts: [], skipped_hosts: ["100.64.0.9"] } });
+    expect(renderToStaticMarkup(<AutoBackupCard />)).not.toContain("auto-save-backup-new-console");
+  });
+
+  it("says how big a console's first backup is before it starts", () => {
+    const html = renderToStaticMarkup(
+      <FirstBackupPrompt
+        sizing={{ host: "100.64.0.9", state: "counted", saves: 118, bytes: 10_720_337_536 }}
+        name="Friend"
+        enabled
+        onStart={noop}
+        onSkip={noop}
+      />,
+    );
+    expect(html).toContain("Friend has 118 saves (9.98 GiB)");
+    expect(html).toContain("Start backup");
+    expect(html).toContain("Not now");
+    const counting = renderToStaticMarkup(
+      <FirstBackupPrompt sizing={{ host: "h", state: "counting" }} name="Friend" enabled onStart={noop} onSkip={noop} />,
+    );
+    expect(counting).toContain("Counting the saves on Friend");
+    expect(counting).toMatch(/<button[^>]*disabled=""[^>]*>.*Start backup/);
   });
 });

@@ -18,8 +18,11 @@
 import { t } from "../i18n";
 import { useLangStore } from "../state/lang";
 import { isNpxsContentId } from "./npxs";
+import { partlyFreed } from "./archiveName";
 import { trStatic } from "./trStatic";
+import { leaseRefusalText } from "./consoleLeases";
 import { installRefusal, registerRefusedText, unregisterRefusedText } from "./consoleInstall";
+import { apiCodeOf, knownApiCode, type ApiErrorCode, type ApiErrorLike } from "./apiError";
 
 /** Localised lookup for the humanised error copy below. This module is a
  *  plain function (not a React component), so it reads the active language
@@ -48,9 +51,60 @@ export function caughtText(e: unknown): string {
   return String(e);
 }
 
-/** What a console-facing screen shows for a caught error: the sentence when we know the code. */
+/** What a console-facing screen shows for a caught error: the sentence when we know the code.
+ *  An error that carries the engine's code (`apiCode`, lib/apiError.ts) is worded by it first. */
 export function humanizeCaught(e: unknown): string {
+  const code = apiCodeOf(e);
+  if (code) return humanizeApiError({ error: caughtText(e), code });
   return humanizePs5Error(caughtText(e));
+}
+
+/** The words for an engine error by its `code` (api_types.rs `ApiErrorCode`), or null to leave
+ *  them to the text rules of {@link humanizePs5Error}. Every code is listed (tsc checks it), so a
+ *  new one is a decision here. A code reads the engine's text from its token on, never the call's
+ *  label: that holds a path, and a path is not a reason (`FS_MKDIR(/data/EACCES)`). */
+const WORDS_BY_CODE: Record<ApiErrorCode, ((error: string, code: ApiErrorCode) => string) | null> = {
+  // The helper refused: which refusal is in its reason token, and the text rules know the tokens.
+  payload_rejected: null,
+  // The console cannot be used: the engine's own sentence after the token, as the text rules
+  // have always shown it.
+  helper_not_ava1: refusedFor,
+  not_paired: refusedFor,
+  console_rest_mode: refusedFor,
+  ava1_unreachable: refusedFor,
+};
+
+/** "PS5 rejected the request: <token>: <the engine's sentence>". */
+function refusedFor(error: string, code: ApiErrorCode): string {
+  const at = error.indexOf(`${code}: `);
+  return te("err_payload_rejected", { reason: at >= 0 ? error.slice(at).trim() : code });
+}
+
+/** An engine error body (`{ error, code? }`) in the user's words: by its code when the code
+ *  decides them, else by the text, as {@link humanizePs5Error} always has. An unknown or missing
+ *  code is the text alone. */
+export function humanizeApiError(body: ApiErrorLike): string {
+  const code = knownApiCode(body.code);
+  const words = code ? WORDS_BY_CODE[code] : null;
+  return code && words ? words(body.error, code) : humanizePs5Error(body.error);
+}
+
+/** An Uninstall's error, in uninstall words. The PS5's uninstall call
+ *  (sceAppInstUtilAppUnInstall, which the helper makes, and Kraken Mount too) belongs to the same
+ *  installer service as installs and answers with the same 0x80B2xxxx codes, so the shared
+ *  humanizer read a refused uninstall as an install fetch failure and told the user to send the
+ *  helper. Anything not specific to an uninstall still goes through {@link humanizePs5Error}. */
+export function humanizeUninstallError(raw: string): string {
+  // A registration-only removal of a game the PS5 installed itself (#884): already its own words.
+  if (installRefusal(raw)) return humanizePs5Error(raw);
+  if (/uninstall_unavailable/i.test(raw)) return te("err_uninstall_unavailable");
+  if (/unregister_unmount_failed/i.test(raw)) return te("err_uninstall_unmount_failed");
+  const code =
+    /uninstall_refused:(0x[0-9a-f]{8})/i.exec(raw)?.[1] ??
+    /\b0x80B2_?[0-9a-f]{4}\b/i.exec(raw)?.[0]?.replace("_", "");
+  if (code) return te("err_uninstall_sony_refused", { code: `0x${code.slice(2).toUpperCase()}` });
+  if (/uninstall_refused:unknown/i.test(raw)) return te("err_uninstall_refused", { code: "unknown" });
+  return humanizePs5Error(raw);
 }
 
 /** Rewrite a raw engine/payload error string into a single line of
@@ -93,6 +147,11 @@ export function humanizePs5Error(
   raw = (raw ?? "") + codeForms;
   if (!raw) return "";
 
+  // The helper refused because another device (or the PS5 itself) is using it: who, in the
+  // user's language ("path_writing: X is still being copied ...", leases.h).
+  const inUse = leaseRefusalText(raw, te);
+  if (inUse) return inUse;
+
   // ─── The app's own display, not the transfer ───────────────────────
   // React stopped a re-render loop (error #185) while the queue updated a row. The engine's job
   // never saw it, so the transfer may well have finished. The queue logs the stack for a report.
@@ -117,11 +176,30 @@ export function humanizePs5Error(
   if (/register_system_title/.test(raw)) return te("err_register_system_title");
   if (/register_title_id_unsafe/.test(raw)) return te("err_register_title_id_unsafe");
 
+  // ─── A save left open on the Save Data screen ───────────────────────
+  // The engine refuses to copy, share or restore a save while one is open on the console
+  // (save_copy.rs OPEN_ERROR, save_backup.rs SAVE_OPEN_ERROR): "A save is open in Save Data.
+  // Close it first." Nobody knew what was open or where to close it. The names are the screen's
+  // and the button's own, in the language shown.
+  if (/A save is open in Save Data/i.test(raw)) {
+    return te("err_save_open_close_first", {
+      screen: te("saves_title"),
+      close: te("saves_close"),
+      open: te("saves_open_v2"),
+    });
+  }
+
   // ─── Remote Play pairing ───────────────────────────────────────────
   // The console refused the registration with "a pairing is pending" (rp_regist.rs), also when
   // Enable Remote Play on its own screen is not on, whatever the registry says: unpairing and
   // pairing again changes nothing, so the step is on the console.
-  if (/80108b03/i.test(raw)) return te("err_pair_pending");
+  if (isPairPending(raw)) return te("err_pair_pending");
+
+  // ─── macOS folder access (#1022) ───────────────────────────────────
+  {
+    const access = macFolderAccess(raw);
+    if (access) return macFolderAccessText(access);
+  }
 
   // ─── Source / local filesystem ─────────────────────────────────────
   // "can't read source folder: /Users/me/game" — the engine failed to
@@ -159,7 +237,7 @@ export function humanizePs5Error(
   // ─── Uninstall the PS5 refused (#476) ──────────────────────────────
   {
     const m = raw.match(/uninstall_refused:(0x[0-9a-f]{8}|unknown)/i);
-    if (m) return te("err_uninstall_refused", { code: m[1] });
+    if (m) return humanizeUninstallError(raw);
   }
   if (/uninstall_unavailable/i.test(raw)) return te("err_uninstall_unavailable");
 
@@ -178,12 +256,25 @@ export function humanizePs5Error(
 
   // ─── Extracting an archive on the console (the extractor payload) ────
   {
+    // Stopped after part of the archive was deleted ("Delete the archive as it's unpacked"):
+    // why it stopped, then what is gone and where everything unpacked so far is.
+    const pf = partlyFreed(raw);
+    if (pf) {
+      const why = /^fs_extract_cancelled/.test(pf.cause)
+        ? te("err_extract_free_stopped")
+        : pf.cause
+          ? humanizePs5Error(pf.cause)
+          : "";
+      return te("err_extract_partly_freed", { reason: why || pf.cause || "?", folder: pf.folder, n: pf.left });
+    }
     const m = raw.match(/fs_extract_(\w+)/i);
     if (m) {
       const cause = m[1].toLowerCase();
       switch (cause) {
         case "no_space":
           return te("err_extract_no_space");
+        case "free_refused":
+          return te("err_extract_free_refused");
         case "destination_exists":
           return te("err_extract_exists");
         case "busy":
@@ -252,7 +343,8 @@ export function humanizePs5Error(
 
   // ─── PS5 unreachable at connect time ───────────────────────────────
   // :9120 is the helper's single AVA1 port; :9114/:9113 still appear in older engine messages.
-  if (/connect to .+:(9114|9120)/i.test(raw)) {
+  // `console_unreachable`: the engine's code for a check that could not reach the helper.
+  if (/connect to .+:(9114|9120)/i.test(raw) || /\bconsole_unreachable\b/.test(raw)) {
     return te("err_connect_mgmt");
   }
   if (/connect to .+:9113/i.test(raw)) {
@@ -585,7 +677,7 @@ export function humanizePs5Error(
   if (/\b0x80B2[0-9A-Fa-f]{4}\b/i.test(raw)) {
     // Other 0x80B2_xxxx — PlayGo errors, not pkg-format errors.
     // Don't blame the file.
-    return te("err_install_80b2_generic");
+    return te("err_install_80b2_generic_v2");
   }
 
   // ─── BGFT init failure (0xE0000001 = BGFT_ERR_LIB_NOT_LOADABLE) ──
@@ -708,4 +800,43 @@ export function humanizePs5Error(
   if (m) return te("err_payload_rejected", { reason: m[1] });
 
   return raw;
+}
+
+type MacPlace = "Desktop" | "Documents" | "Downloads" | "Volumes";
+
+/** A read on this computer that macOS holds behind its folder-access dialog, or refused (#1022).
+ *  The engine says it with a token (local_access.rs): `(mac_folder_access_waiting:Documents)`.
+ *  A refusal the engine did not word (one in the middle of a transfer, or from the app itself)
+ *  arrives as the OS error on a path in a guarded place: EPERM "Operation not permitted
+ *  (os error 1)" or EACCES "Permission denied (os error 13)". The PS5 has no /Users or /Volumes,
+ *  so a console's own permission errors never match. */
+function macFolderAccess(raw: string): { waiting: boolean; place: MacPlace } | null {
+  const token = /mac_folder_access_(waiting|denied):(Desktop|Documents|Downloads|Volumes)\b/.exec(raw);
+  if (token) return { waiting: token[1] === "waiting", place: token[2] as MacPlace };
+  if (!/Operation not permitted|Permission denied|os error (?:1|13)\b/i.test(raw)) return null;
+  const home = /\/Users\/[^/\s]+\/(Desktop|Documents|Downloads)(?=[/\s:'")]|$)/.exec(raw);
+  if (home) return { waiting: false, place: home[1] as MacPlace };
+  if (/(?:^|[\s:'"(])\/Volumes\/[^/\s]/.test(raw)) return { waiting: false, place: "Volumes" };
+  return null;
+}
+
+/** Each place's words, and the switch System Settings shows for it under Files and Folders. */
+const MAC_PLACE_KEYS: Record<MacPlace, { folder: string; switch: string }> = {
+  Desktop: { folder: "err_mac_place_desktop", switch: "err_mac_switch_desktop" },
+  Documents: { folder: "err_mac_place_documents", switch: "err_mac_switch_documents" },
+  Downloads: { folder: "err_mac_place_downloads", switch: "err_mac_switch_downloads" },
+  Volumes: { folder: "err_mac_place_volumes", switch: "err_mac_switch_volumes" },
+};
+
+function macFolderAccessText({ waiting, place }: { waiting: boolean; place: MacPlace }): string {
+  const keys = MAC_PLACE_KEYS[place];
+  const folder = te(keys.folder);
+  return waiting
+    ? te("err_mac_folder_waiting", { folder })
+    : te("err_mac_folder_denied", { folder, switch: te(keys.switch) });
+}
+
+/** The console refused a pairing with 80108b03: Remote Play is not ready for the user on it. */
+export function isPairPending(raw: string): boolean {
+  return /80108b03/i.test(raw);
 }

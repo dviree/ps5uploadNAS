@@ -47,7 +47,7 @@
 # to the LAN interface (e.g. `-p 192.168.1.10:19113:19113`), not 0.0.0.0 on a
 # public host.
 
-FROM rust:1.99.1-alpine3.24@sha256:44819b27be4c97b0e4d7203bd2e02c4820f97700211b6a37fb4c246a2de59383 AS builder
+FROM rust:1.100.1-alpine3.24@sha256:18f976945a72e7862f00f6aa3b3c96e4abb0db4316dbb098498b0eb1b936c915 AS builder
 
 # g++ compiles unrar's bundled C++ (for the ps5upload-unrar helper) against
 # musl; musl target links static.
@@ -73,6 +73,8 @@ COPY AUTOMATION.md API.md MCP.md ./
 COPY payload payload
 # The built-in Play Together hub serves the website's Share page (src/builtin_hub.rs).
 COPY site/share/index.html site/share/index.html
+# Thanks & Support's names and links (GET /api/support, src/support_api.rs).
+COPY client/src/data/supporters.json client/src/data/support.json client/src/data/
 WORKDIR /build/engine
 # --locked: the image is built from a tag; the lockfile must already satisfy
 # Cargo.toml (a stale lock after a squash merge fails here, not re-resolves).
@@ -136,6 +138,8 @@ ENV HOME=/data TMPDIR=/tmp PS5UPLOAD_DOCKER=1
 # they survive a container upgrade: `-v ps5upload-data:/data`.
 VOLUME ["/data"]
 EXPOSE 19113
+# PS5Upload Play finds the engine on the LAN (UDP probe; reaches the container with host networking).
+EXPOSE 19261/udp
 # Run as an unprivileged user (65532 = nobody in distroless convention).
 # scratch has no /etc/passwd, so we use a raw numeric UID — the kernel
 # doesn't need a passwd entry to run a process. Port 19113 > 1024 so

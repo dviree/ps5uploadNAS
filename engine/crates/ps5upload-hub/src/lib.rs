@@ -7,11 +7,17 @@
 //! payload. [`Shared::log`] only takes `&'static str` names and numbers, so a log line cannot
 //! carry anything a client sent.
 
+pub mod client;
 pub mod config;
+pub mod geo;
 pub mod hub;
 pub mod limits;
 pub mod metrics;
+pub mod names;
+pub mod rooms;
+pub mod site;
 pub mod stun;
+pub mod throttle;
 
 use std::io;
 use std::net::SocketAddr;
@@ -41,6 +47,12 @@ pub enum Field {
 pub struct Shared {
     pub config: Config,
     pub metrics: Metrics,
+    /// Play Rooms counters (`rooms.rs`).
+    pub rooms: rooms::RoomMetrics,
+    /// Who the clients are (`client.rs`): counts by kind, and the gate's refusals.
+    pub clients: client::ClientMetrics,
+    /// Website visit counts (`site.rs`): counters only, nothing per visitor.
+    pub site: site::SiteStats,
     pub(crate) state: Mutex<hub::State>,
     pub(crate) shutdown: watch::Sender<bool>,
     pub(crate) next_conn: AtomicU64,
@@ -61,8 +73,30 @@ impl Shared {
         (self.log)(&line);
     }
 
+    /// An IP → country table in place of `HUB_GEO_FILE` (tests and tools).
+    pub fn set_geo(&self, g: geo::Geo) {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .set_geo(g);
+    }
+
     pub fn metrics_text(&self) -> String {
-        self.metrics.render(&hub::gauges(self))
+        let mut s = self.metrics.render(&hub::gauges(self));
+        self.clients.render(self.client_policy().gate, &mut s);
+        s.push_str(&rooms::render(self));
+        self.site.render(&mut s);
+        s
+    }
+
+    /// The client gate in force (the config, then the control lines).
+    pub fn client_policy(&self) -> client::Policy {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .lobby
+            .control
+            .client
     }
 }
 
@@ -145,6 +179,9 @@ impl Hub {
         let shared = Arc::new(Shared {
             state: Mutex::new(hub::State::new(&config)),
             metrics: Metrics::default(),
+            rooms: rooms::RoomMetrics::default(),
+            clients: client::ClientMetrics::default(),
+            site: site::SiteStats::default(),
             shutdown,
             next_conn: AtomicU64::new(1),
             connections: AtomicUsize::new(0),
@@ -162,6 +199,7 @@ impl Hub {
             )));
         }
         tasks.push(tokio::spawn(hub::sweeper(shared.clone(), stun_table)));
+        tasks.push(tokio::spawn(rooms::sweeper(shared.clone())));
         let app = hub::router(shared.clone(), metrics_here);
         let app = match extra {
             Some(r) => app.merge(r),

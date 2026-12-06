@@ -1,5 +1,6 @@
 /* The console web UI's settings file: see include/webui_settings.h. */
 #include "webui_settings.h"
+#include "atomic_file.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -18,6 +19,9 @@ void webui_settings_defaults(webui_settings_t *out) {
     out->tile = 1;
     out->enabled = 1;
     out->start_cheats = 0;
+    out->tz_set = 0;
+    out->tz_min = 0;
+    out->smb_read_ahead = 1;
 }
 
 int webui_settings_tile_wanted(const webui_settings_t *s) { return s->enabled && s->tile; }
@@ -70,22 +74,40 @@ int webui_settings_load(const char *path, webui_settings_t *out) {
     rc = webui_json_bool(buf + a, b - a, "start_cheats", &v);
     if (rc < 0) return 1;
     if (rc == 1) s.start_cheats = v;
+    rc = webui_json_bool(buf + a, b - a, "smb_read_ahead", &v);
+    if (rc < 0) return 1;
+    if (rc == 1) s.smb_read_ahead = v;
+    {
+        long long tz = 0;
+        /* a bad value is Automatic, never a garbled file (see the header) */
+        if (webui_json_i64(buf + a, b - a, "tz_min", &tz) == 1 && webui_tz_setting_ok((long)tz)) {
+            s.tz_set = 1;
+            s.tz_min = (int)tz;
+        }
+    }
     *out = s;
     return 0;
 }
 
 int webui_settings_save(const char *path, const webui_settings_t *s) {
-    char tmp[1024], text[128];
+    char tmp[1024], text[192];
     size_t len, done = 0;
     int fd, k;
 
     k = snprintf(tmp, sizeof tmp, "%s.tmp", path); /* same directory as `path`: the rename never crosses a mount */
     if (k < 0 || (size_t)k >= sizeof tmp) return -1;
-    k = snprintf(text, sizeof text, "{\"lan\":%s,\"tile\":%s,\"enabled\":%s,\"start_cheats\":%s}",
+    /* smb_read_ahead is written only when off (on by default since #1017's window): the file of
+     * anyone who never turned it off stays as it was */
+    k = snprintf(text, sizeof text, "{\"lan\":%s,\"tile\":%s,\"enabled\":%s,\"start_cheats\":%s%s",
                  s->lan ? "true" : "false", s->tile ? "true" : "false", s->enabled ? "true" : "false",
-                 s->start_cheats ? "true" : "false");
+                 s->start_cheats ? "true" : "false", s->smb_read_ahead ? "" : ",\"smb_read_ahead\":false");
+    if (k < 0 || (size_t)k >= sizeof text) return -1;
     len = (size_t)k;
-    fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0666);
+    if (s->tz_set && webui_tz_setting_ok(s->tz_min)) k = snprintf(text + len, sizeof text - len, ",\"tz_min\":%d}", s->tz_min);
+    else k = snprintf(text + len, sizeof text - len, "}");
+    if (k < 0 || (size_t)k >= sizeof text - len) return -1;
+    len += (size_t)k;
+    fd = state_file_open_fd(tmp, O_WRONLY | O_TRUNC, STATE_FILE_MODE);
     if (fd < 0) return -1;
     while (done < len) {
         ssize_t w = write(fd, text + done, len - done);

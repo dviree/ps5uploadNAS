@@ -122,9 +122,29 @@ int main(void) {
     CHECK(str("state", v, sizeof v) == 1 && strcmp(v, "off") != 0);
     CHECK(boolean("signed_in") == 1);
 
+    /* PS5Upload Play's forward: only to a peer the node knows (this node has none: no control
+     * server), only a real port; its state follows the node. */
+    {
+        unsigned lp = 0;
+        const char *ferr = NULL;
+        char fj[160];
+        CHECK(tailnet_node_forward_open(0x64650203u, 19113, &lp, &ferr) == -1 && !strcmp(ferr, "unknown_peer"));
+        CHECK(tailnet_node_forward_open(0xC0A80102u, 19113, &lp, &ferr) == -1 && !strcmp(ferr, "unknown_peer"));
+        CHECK(tailnet_node_forward_open(0x64650203u, 0, &lp, &ferr) == -1 && !strcmp(ferr, "bad_port"));
+        CHECK(tailnet_node_forward_json(fj, sizeof fj) > 0 && !strcmp(fj, "{\"state\":\"off\"}"));
+        tailnet_node_forward_close(); /* nothing open: a no-op */
+    }
+
     /* renew: the same node signs in again; refused while off */
     CHECK(call("{\"op\":\"renew\"}") > 0 && boolean("ok") == 1 && boolean("enabled") == 1);
     CHECK(call("{\"op\":\"disable\"}") > 0 && boolean("enabled") == 0);
+    {
+        unsigned lp = 0;
+        const char *ferr = NULL;
+        char fj[160];
+        CHECK(tailnet_node_forward_open(0x64650203u, 19113, &lp, &ferr) == -1 && !strcmp(ferr, "tailnet_off"));
+        CHECK(tailnet_node_forward_json(fj, sizeof fj) > 0 && !strcmp(fj, "{\"state\":\"tailnet_off\"}"));
+    }
     CHECK(call("{\"op\":\"renew\"}") > 0 && strstr(out, "not_running"));
 
     /* the allow-list: a fresh setup lets in only listed devices; "all" is an explicit choice */
@@ -219,6 +239,49 @@ int main(void) {
         CHECK(strstr(out, "\"blocked_recent\":[]"));
         CHECK(call("{\"op\":\"allow\",\"allow_mode\":\"listed\",\"allow\":\"100.64.0.5,100.101.2.3\"}") > 0);
         CHECK(call("{\"op\":\"disable\"}") > 0 && strstr(out, "\"blocked_recent\":[]"));
+    }
+
+    /* Relay addresses the app resolved (#1044: a relay given only by name, no DNS on the console):
+     * shown in the status, saved, kept across a restart, pushed into a running node; bad lists
+     * are refused whole; an empty list clears. No DERP map here, so nothing to resolve. */
+    {
+        CHECK(call("") > 0 && str("derp_addrs", v, sizeof v) == 1 && v[0] == 0);
+        CHECK(strstr(out, "\"derp_resolve\":[]") != NULL);
+        CHECK(call("{\"op\":\"derp_addrs\",\"derp_addrs\":\"relay.example.com=192.0.2.9,Relay2.example.com=192.0.2.10,"
+                   "relay.example.com=192.0.2.11\"}") > 0 &&
+              boolean("ok") == 1);
+        CHECK(str("derp_addrs", v, sizeof v) == 1 &&
+              !strcmp(v, "relay.example.com=192.0.2.11,Relay2.example.com=192.0.2.10"));
+        CHECK(file_has(path, "\"derp_addrs\":\"relay.example.com=192.0.2.11,Relay2.example.com=192.0.2.10\""));
+        static const char *bad[] = {
+            "{\"op\":\"derp_addrs\",\"derp_addrs\":\"relay.example.com\"}",           /* no address */
+            "{\"op\":\"derp_addrs\",\"derp_addrs\":\"relay.example.com=0.0.0.0\"}",   /* zero */
+            "{\"op\":\"derp_addrs\",\"derp_addrs\":\"relay.example.com=1.2.3\"}",     /* not IPv4 */
+            "{\"op\":\"derp_addrs\",\"derp_addrs\":\"relay.example.com=::1\"}",       /* IPv6 */
+            "{\"op\":\"derp_addrs\",\"derp_addrs\":\"re\\\"lay=192.0.2.1\"}",         /* not a host name */
+            "{\"op\":\"derp_addrs\",\"derp_addrs\":\"=192.0.2.1\"}",
+            "{\"op\":\"derp_addrs\",\"derp_addrs\":7}",
+        };
+        for (size_t i = 0; i < sizeof bad / sizeof bad[0]; i++)
+            CHECK(call(bad[i]) > 0 && strstr(out, "bad_request"));
+        char many[4096];
+        size_t ml = (size_t)snprintf(many, sizeof many, "{\"op\":\"derp_addrs\",\"derp_addrs\":\"");
+        for (int i = 0; i < 17; i++) ml += (size_t)snprintf(many + ml, sizeof many - ml, "%sr%d.example=192.0.2.%d", i ? "," : "", i, i + 1);
+        snprintf(many + ml, sizeof many - ml, "\"}");
+        CHECK(call(many) > 0 && strstr(out, "bad_request")); /* 17: one over the limit */
+        CHECK(call("") > 0 && str("derp_addrs", v, sizeof v) == 1 &&
+              !strcmp(v, "relay.example.com=192.0.2.11,Relay2.example.com=192.0.2.10")); /* unchanged */
+        /* kept across a restart; pushed into a running node (and on every start) */
+        tailnet_node_shutdown();
+        tailnet_node_set_dir(dir);
+        CHECK(call("") > 0 && str("derp_addrs", v, sizeof v) == 1 &&
+              !strcmp(v, "relay.example.com=192.0.2.11,Relay2.example.com=192.0.2.10"));
+        CHECK(call("{\"op\":\"enable\"}") > 0 && boolean("enabled") == 1);
+        CHECK(call("{\"op\":\"derp_addrs\",\"derp_addrs\":\"relay.example.com=192.0.2.12\"}") > 0 && boolean("ok") == 1);
+        CHECK(str("derp_addrs", v, sizeof v) == 1 && !strcmp(v, "relay.example.com=192.0.2.12"));
+        CHECK(call("{\"op\":\"derp_addrs\",\"derp_addrs\":\"\"}") > 0 && boolean("ok") == 1);
+        CHECK(str("derp_addrs", v, sizeof v) == 1 && v[0] == 0);
+        CHECK(call("{\"op\":\"disable\"}") > 0);
     }
 
     /* Rest mode, in every state the host can reach. The PS5 freezes the process and the core
@@ -340,6 +403,97 @@ int main(void) {
         }
     }
     CHECK(call("{\"op\":\"disable\"}") > 0 && !strcmp(tailnet_node_brief(), "off"));
+
+    /* "Also reach these ports": off by default; a list with ranges, "All TCP ports", the FTP
+     * helper; refused: bad entries, the helper's own console-only ports, too many; kept across a
+     * restart and pushed into a running node (counters in the status). */
+    {
+        char sp[512];
+        snprintf(sp, sizeof sp, "%s/settings.json", dir);
+        CHECK(call("") > 0 && strstr(out, "\"extra_ports\":{\"on\":false,\"all\":false,\"list\":\"\",\"ftp\":false,"
+                                          "\"active\":0,\"total\":0,\"refused\":0}"));
+        CHECK(call("{\"op\":\"ports\",\"extra_ports\":\"2121, 8084 744,2122-2130,8084\"}") > 0 && boolean("ok") == 1);
+        CHECK(strstr(out, "\"extra_ports\":{\"on\":true,\"all\":false,\"list\":\"2121,8084,744,2122-2130\",\"ftp\":false"));
+        CHECK(file_has(sp, "\"extra_ports\":\"2121,8084,744,2122-2130\"") && file_has(sp, "\"all_ports\":false"));
+        const char *bad[] = {"0",     "65536", "2130-2122", "21a",  "-5",   "5-",          "1-2-3",
+                             "9181",  "9187",  "1-1025",    "8,9,", "123456", "2121;2122", "9180"};
+        for (size_t i = 0; i < sizeof bad / sizeof bad[0]; i++) {
+            char body[128];
+            snprintf(body, sizeof body, "{\"op\":\"ports\",\"extra_ports\":\"%s\"}", bad[i]);
+            int n = call(body);
+            int refused = n > 0 && strstr(out, "\"ok\":false");
+            /* "8,9," is fine (a trailing comma) */
+            CHECK(!strcmp(bad[i], "8,9,") ? !refused : refused);
+            if (!strcmp(bad[i], "9181") || !strcmp(bad[i], "9180")) CHECK(strstr(out, "reserved_port") != NULL);
+            if (!strcmp(bad[i], "1-1025")) CHECK(strstr(out, "too_many_ports") != NULL);
+        }
+        CHECK(call("{\"op\":\"ports\",\"extra_ports\":\"9100-9200\"}") > 0 && boolean("ok") == 1); /* a range around 9181: fine */
+        {
+            /* more than TN_EXTRA_RANGES_MAX entries */
+            char body[512] = "{\"op\":\"ports\",\"extra_ports\":\"";
+            for (int i = 0; i < 33; i++) snprintf(body + strlen(body), sizeof body - strlen(body), "%d,", 3000 + i);
+            snprintf(body + strlen(body), sizeof body - strlen(body), "\"}");
+            CHECK(call(body) > 0 && strstr(out, "too_many_ports"));
+        }
+        CHECK(call("{\"op\":\"ports\",\"extra_ports\":\"2121\",\"all_ports\":\"yes\"}") > 0 && strstr(out, "bad_request"));
+        CHECK(call("{\"op\":\"ports\",\"all_ports\":true,\"ftp_pasv\":true}") > 0 && boolean("ok") == 1);
+        CHECK(strstr(out, "\"extra_ports\":{\"on\":true,\"all\":true,\"list\":\"9100-9200\",\"ftp\":true"));
+        CHECK(file_has(sp, "\"all_ports\":true") && file_has(sp, "\"ftp_pasv\":true"));
+        /* kept across a restart, pushed into a running node */
+        tailnet_node_shutdown();
+        tailnet_node_set_dir(dir);
+        CHECK(call("{\"op\":\"enable\"}") > 0 && boolean("enabled") == 1);
+        CHECK(strstr(out, "\"extra_ports\":{\"on\":true,\"all\":true,\"list\":\"9100-9200\",\"ftp\":true,\"active\":0,"
+                          "\"total\":0,\"refused\":0}"));
+        /* off: an empty list and both switches off */
+        CHECK(call("{\"op\":\"ports\",\"extra_ports\":\"\",\"all_ports\":false,\"ftp_pasv\":false}") > 0);
+        CHECK(strstr(out, "\"extra_ports\":{\"on\":false,\"all\":false,\"list\":\"\",\"ftp\":false"));
+        CHECK(call("{\"op\":\"disable\"}") > 0);
+    }
+
+    /* "Extra public address" (#1055): empty by default; IPv4 literals with a port, up to 4, repeats
+     * dropped; refused: host names, IPv6, private and reserved addresses, too many, a missing field;
+     * saved, kept across a restart, pushed into a running node; "" clears it. */
+    {
+        char sp[512];
+        snprintf(sp, sizeof sp, "%s/settings.json", dir);
+        CHECK(call("") > 0 && strstr(out, "\"extra_endpoints\":{\"list\":\"\",\"max\":4,\"hits\":0}"));
+        CHECK(call("{\"op\":\"endpoints\",\"extra_endpoints\":\"203.0.113.5:40000, 198.51.100.7:41641,203.0.113.5:40000\"}") > 0 &&
+              boolean("ok") == 1);
+        CHECK(strstr(out, "\"extra_endpoints\":{\"list\":\"203.0.113.5:40000,198.51.100.7:41641\",\"max\":4"));
+        CHECK(file_has(sp, "\"extra_endpoints\":\"203.0.113.5:40000,198.51.100.7:41641\""));
+        struct {
+            const char *in, *err;
+        } bad[] = {
+            {"vps.example.com:40000", "bad_endpoint"}, {"203.0.113.5", "bad_endpoint"},
+            {"203.0.113.5:70000", "bad_endpoint"},     {"[2001:db8::1]:40000", "ipv6_unsupported"},
+            {"192.168.1.20:41641", "not_public"},      {"100.101.102.103:41641", "not_public"},
+            {"1.1.1.1:1,1.1.1.2:1,1.1.1.3:1,1.1.1.4:1,1.1.1.5:1", "too_many_endpoints"},
+        };
+        for (size_t i = 0; i < sizeof bad / sizeof bad[0]; i++) {
+            char body[160];
+            snprintf(body, sizeof body, "{\"op\":\"endpoints\",\"extra_endpoints\":\"%s\"}", bad[i].in);
+            CHECK(call(body) > 0 && strstr(out, "\"ok\":false") && strstr(out, bad[i].err));
+        }
+        CHECK(call("{\"op\":\"endpoints\"}") > 0 && strstr(out, "bad_request"));
+        CHECK(call("{\"op\":\"endpoints\",\"extra_endpoints\":5}") > 0 && strstr(out, "\"ok\":false"));
+        /* nothing changed by the refusals */
+        CHECK(file_has(sp, "\"extra_endpoints\":\"203.0.113.5:40000,198.51.100.7:41641\""));
+        /* kept across a restart, pushed into a running node */
+        tailnet_node_shutdown();
+        tailnet_node_set_dir(dir);
+        CHECK(call("{\"op\":\"enable\"}") > 0 && boolean("enabled") == 1);
+        CHECK(strstr(out, "\"extra_endpoints\":{\"list\":\"203.0.113.5:40000,198.51.100.7:41641\",\"max\":4,\"hits\":0}"));
+        CHECK(call("{\"op\":\"endpoints\",\"extra_endpoints\":\"198.51.100.7:40001\"}") > 0 && boolean("ok") == 1);
+        CHECK(strstr(out, "\"list\":\"198.51.100.7:40001\""));
+        /* the other settings are untouched by it */
+        CHECK(call("{\"op\":\"ports\",\"extra_ports\":\"2121\"}") > 0 && strstr(out, "\"list\":\"198.51.100.7:40001\""));
+        CHECK(call("{\"op\":\"ports\",\"extra_ports\":\"\"}") > 0);
+        CHECK(call("{\"op\":\"endpoints\",\"extra_endpoints\":\"\"}") > 0 && boolean("ok") == 1);
+        CHECK(strstr(out, "\"extra_endpoints\":{\"list\":\"\",\"max\":4"));
+        CHECK(file_has(sp, "\"extra_endpoints\":\"\""));
+        CHECK(call("{\"op\":\"disable\"}") > 0);
+    }
 
     /* a restart while paused stays paused; switched on later it starts cleanly */
     tailnet_node_shutdown();

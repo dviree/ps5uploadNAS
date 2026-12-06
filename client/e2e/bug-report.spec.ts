@@ -47,10 +47,10 @@ test("one page builds a redacted report of the whole time frame and pre-fills Gi
   await page.goto("/bug-report", { waitUntil: "domcontentloaded" });
   const main = page.getByRole("main");
 
-  // Nothing to build until there's a description; the bar says why.
+  // Nothing to build until there's a description; the bar says why (the button still answers a
+  // press: it takes you to the field, see bug-report-phone.spec.ts).
   const create = main.getByRole("button", { name: "Create report" });
   await expect(create).toBeVisible({ timeout: 30_000 });
-  await expect(create).toBeDisabled();
   await expect(main.getByTestId("br-blocked")).toContainText("Describe what went wrong");
   await main.getByLabel("What went wrong?").fill("The helper crashed while I had the Hardware screen open.");
   // No log checkboxes: only how far back.
@@ -71,6 +71,8 @@ test("one page builds a redacted report of the whole time frame and pre-fills Gi
   expect(b.entries.find((e) => e.path === "report.md")?.text).toContain("signal 11");
 
   // GitHub, then Discord
+  // Post to GitHub waits until the user says they'll drag the zip in (GitHub links can't carry it).
+  await main.getByRole("checkbox", { name: "I'll drag the zip into the issue before I submit it" }).check();
   await main.getByRole("button", { name: "Post to GitHub" }).click();
   await main.getByRole("button", { name: "Post to Discord" }).click();
   // Discord copies the text first, then opens the channel (a page that lost focus cannot write the clipboard).
@@ -85,6 +87,6 @@ test("one page builds a redacted report of the whole time frame and pre-fills Gi
   expect(gh.searchParams.get("what-happened")).toContain("The helper crashed");
   // Everything recorded in the window, no picking: the crash reaches the issue's logs field.
   expect(gh.searchParams.get("logs")).toContain("signal 11");
-  expect(gh.searchParams.get("platform")).toBe("Browser / self-hosted web UI");
+  expect(gh.searchParams.get("platform")).toBe("Browser (web UI or Docker engine)");
   expect(opened[1]).toBe("https://discord.com/channels/1464735724434624524/1465533832953462794");
 });

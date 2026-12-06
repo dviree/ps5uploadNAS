@@ -74,19 +74,44 @@ describe("helper log collection", () => {
    * tx/ is listed or read (a console without the directory used to cost a failed list). */
   it("collects the AVA1 event log and reads nothing under tx/", async () => {
     const reads = consoleWith({
-      "/data/ps5upload": ["stderr.log", "stderr.log.old", "crash.log"],
+      "/data/ps5upload": ["stderr.log", "stderr.log.old", "crash.log", "ava1_events.log", "ava1_events.log.old"],
       "/data/ps5upload/ava": ["events.log", "events.log.old", "identity", "peers"],
     });
     const { payload_logs } = await buildPs5Snapshot({ redact: true });
-    expect(reads).toContain("/data/ps5upload/ava/events.log");
-    expect(reads).toContain("/data/ps5upload/ava/events.log.old");
+    expect(reads).toContain("/data/ps5upload/ava1_events.log");
+    expect(reads).toContain("/data/ps5upload/ava1_events.log.old");
     expect(reads.some((p) => p.includes("/tx/"))).toBe(false);
-    // never the identity or the peer list: they are secrets, not logs
+    // nothing in the trust store's folder: the console refuses those reads, and the identity
+    // and the peer list are secrets, not logs
+    expect(reads.some((p) => p.startsWith("/data/ps5upload/ava/"))).toBe(false);
     expect(reads.some((p) => p.endsWith("/identity") || p.endsWith("/peers"))).toBe(false);
     const names = payload_logs.map((f) => f.name);
     expect(names).toContain("ava_events.log");
     expect(names).toContain("ava_events_old.log");
     expect(names.some((n) => n.startsWith("tx_") || n.startsWith("shards_"))).toBe(false);
+  });
+
+  /* #986: the USB adapter daemon's log says where an upload's time went in it after each busy
+   * stretch; it comes with its earlier part, and the daemon's key file never does. */
+  it("collects the USB adapter daemon's log, never its key", async () => {
+    const reads = consoleWith({
+      "/data/ps5upload/usbnet": ["usbnet.log", "usbnet.log.old", "daemon.key", "usbnet.pid", "settings"],
+    });
+    const { payload_logs } = await buildPs5Snapshot({ redact: true });
+    expect(reads).toContain("/data/ps5upload/usbnet/usbnet.log");
+    expect(reads).toContain("/data/ps5upload/usbnet/usbnet.log.old");
+    expect(reads.some((p) => p.endsWith("/daemon.key"))).toBe(false);
+    const names = payload_logs.map((f) => f.name);
+    expect(names).toContain("usbnet.log");
+    expect(names).toContain("usbnet_old.log");
+  });
+
+  /* #986: why the console's AVA1 server ended each of its last sessions and lanes. */
+  it("collects the AVA1 connection-end ring", async () => {
+    const reads = consoleWith({ "/data/ps5upload": ["stderr.log", "ava1_ends.log"] });
+    const { payload_logs } = await buildPs5Snapshot({ redact: true });
+    expect(reads).toContain("/data/ps5upload/ava1_ends.log");
+    expect(payload_logs.map((f) => f.name)).toContain("ava1_ends.log");
   });
 
   /* Reads go through the engine's ranged fs.read (48 KiB pages joined behind one call), capped

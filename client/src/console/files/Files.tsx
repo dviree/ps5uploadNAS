@@ -28,6 +28,8 @@ import { childToReveal, REVEAL_MS } from "../../lib/revealChild";
 import { ApiError, call } from "../api";
 import { errorText, type Message, type Volume } from "../home/Home";
 import { useJobs, type Job } from "../home/useJobs";
+import { inUseNames, leaseWords, useLeases } from "../sync/leases";
+import { leaseRefusalText } from "../../lib/consoleLeases";
 import { jobPercent } from "../home/TaskRow";
 import { useBackLevel } from "../backHistory";
 import { onNavAction, topModal } from "../nav";
@@ -41,13 +43,15 @@ import { DirList, ROW_WINDOW, viewKind } from "./DirList";
 import { canEject, DriveList, isImage, isSystemVolume, placeLabel } from "./DriveList";
 import { InfoDialog } from "./InfoDialog";
 import { BulkRenameDialog } from "./BulkRenameDialog";
+import { BulkInstallDialog } from "./BulkInstallDialog";
+import { addAllInOrder, hasInstallable, planBulkInstall, type BulkPkg } from "../../lib/bulkPkgInstall";
 import { runRenames, type RenameItem, type RenameResult, type RenameRow } from "./bulkRename";
-import { isFfpfsc, opCause, opResult, startOp, watchOp, type OpEnd } from "./opJob";
+import { isFfpfsc, opCause, opResult, skipTop, startOp, watchOp, type OpEnd } from "./opJob";
 import { UnpackDialog, unpackCauseText, unpackErrorText } from "./UnpackDialog";
 import { PkgDialog } from "./PkgDialog";
 import { installBusyText, installMessage, installPhaseText, installStoppable, isPayload, isPkg, loadPayload, payloadErrorText, startInstall } from "./pkg";
 import { ExtractDialog, extractCauseText, extractErrorText, type ExtractStart } from "./ExtractDialog";
-import { isExtractableArchive, toExtractResult } from "../../lib/archiveName";
+import { isExtractableArchive, partlyFreed, toExtractResult } from "../../lib/archiveName";
 import { VerifyDialog } from "./VerifyDialog";
 import {
   copyItems,
@@ -66,6 +70,8 @@ import {
   type BatchResult,
 } from "./move";
 import { extractLeftSomething, extractOpensDest, stillAsking } from "./askGuard";
+import { rateText, RateLine } from "../ui/rate";
+import { addToQueue } from "../queue/queue";
 import { batchOptions, currentBatch, startBatch, stopBatch, useBatch, waitJob, type BatchProgress } from "./batch";
 import {
   askConflict,
@@ -101,8 +107,9 @@ import { PhoneUploadDialog, UploadDialog } from "./UploadDialog";
 import { ShareDialog } from "./ShareDialog";
 import {
   isSmbPath,
-  listShares,
+  listSharesInfo,
   removeShare,
+  shareAddress,
   SmbJobError,
   smbCallErrorText,
   smbErrorText,
@@ -110,6 +117,8 @@ import {
   smbParts,
   smbUp,
   transferItems,
+  type SharesInfo,
+  type ShareProto,
   type SmbShare,
 } from "./smb";
 
@@ -131,6 +140,8 @@ export type FilesAsk =
   | { kind: "unpack"; name: string }
   /** A .pkg's preview and Install. */
   | { kind: "pkg"; name: string }
+  /** Install selected (#1121): the packages among `names`, in an order the user can change. */
+  | { kind: "installsel"; names: string[] }
   /** Install over a game that is installed already (Sony removes it first): asked once more. */
   | { kind: "reinstall"; name: string; title: string }
   /** Load a .elf/.bin into the console's payload loader. */
@@ -146,7 +157,7 @@ export type FilesAsk =
   | { kind: "upload" }
   /** On the console itself: how to upload here from a phone (its address, or LAN access to switch on). */
   | { kind: "phoneupload" }
-  | { kind: "pick"; op: "copy" | "move"; names: string[] }
+  | { kind: "pick"; op: "copy" | "move" | "queue"; names: string[] }
   | { kind: "info"; name: string }
   /** `edit`: straight into the text editor. */
   | { kind: "view"; name: string; type: ViewKind; edit?: boolean }
@@ -248,8 +259,15 @@ function replaceErrorText(e: ReplaceError): string {
 }
 
 /** A failed call as a short line; null for a 401 (the reload banner says it). */
+const NO_IN_USE: ReadonlyMap<string, string> = new Map();
+
 export function filesErrorText(err: unknown): string | null {
   if (err instanceof ReplaceError) return replaceErrorText(err);
+  // Another device (or this PS5) is using it: who, before anything else reads the code.
+  if (err instanceof ApiError) {
+    const inUse = leaseRefusalText(err.code, leaseWords);
+    if (inUse) return inUse;
+  }
   // A share copy's job failure is worded for a share whatever its token (no_space, bad_name…).
   const smb = err instanceof SmbJobError ? smbCallErrorText(err) : smbErrorText(err);
   if (smb) return smb;
@@ -329,6 +347,8 @@ export interface FilesViewProps {
   onShowPc?: (path: string) => void;
   /** Entries of the folder shown that a PC upload is writing into. */
   uploading?: ReadonlySet<string>;
+  /** Entries another device is using now: entry name -> "In use by ...". */
+  inUse?: ReadonlyMap<string, string>;
   /** The folder just come back out of, lit for a moment. */
   revealed?: string | null;
   onEject?: (path: string, force: boolean) => void;
@@ -376,7 +396,11 @@ export interface FilesViewProps {
   pwOver?: PwAsk | null;
   onPwOverCancel?: () => void;
   onMkdir: (name: string) => void;
-  onPicked: (op: "copy" | "move", names: string[], destDir: string) => void;
+  onPicked: (op: "copy" | "move" | "queue", names: string[], destDir: string) => void;
+  /** Add the package at `path` to the console's queue (#982). */
+  onQueueInstall?: (path: string, name: string) => void;
+  /** Install selected (#1121): add the packages (in `dir`) to the console's queue in this order. */
+  onInstallSelected?: (dir: string, ordered: BulkPkg[]) => void;
   /** Open `dir` in Files with `name` focused (a search result); null name: the folder itself. */
   onReveal?: (dir: string, name: string | null) => void;
   /** Create an empty file named so in the folder shown (then it opens in the editor). */
@@ -389,9 +413,18 @@ export interface FilesViewProps {
   onOpenSettings?: () => void;
   /** Saved network shares (null: not read, or a helper without them). */
   shares?: SmbShare[] | null;
+  /** The kinds of server the helper can save; null: an older helper (SMB only). */
+  shareProtocols?: ShareProto[] | null;
   /** A share was added or edited (the dialog closed). */
   onShareSaved?: (s: SmbShare, added: boolean) => void;
   onShareRemove?: (id: string) => void;
+}
+
+/** Why an item could not be added to the console's queue (#982). */
+export function queueErrorText(e: unknown): string {
+  if (e instanceof ApiError && e.code === "queue_full") return t("cw_queue_full");
+  if (e instanceof ApiError && (e.status === 404 || e.code === "not_found")) return t("cw_queue_unsupported");
+  return filesErrorText(e) ?? String(e);
 }
 
 /** `line` · 45% · 1.2 GB / 2.6 GB, when the batch reports its bytes (a network-share copy, unpack). */
@@ -400,7 +433,8 @@ function withBytes(line: string, b: Busy): string {
   if (total <= 0) return line;
   const done = Math.min(b.bytesDone ?? 0, total);
   const pct = Math.min(100, Math.floor((done / total) * 100));
-  return `${line} · ${t("cw_home_percent", { n: pct })} · ${formatBytes(done)} / ${formatBytes(total)}`;
+  const rate = rateText(b.rate, b.elapsedS);
+  return `${line} · ${t("cw_home_percent", { n: pct })} · ${formatBytes(done)} / ${formatBytes(total)}${rate ? ` · ${rate}` : ""}`;
 }
 
 /** "Copying 3 of 40" (item `at` is being sent or is running), or "Stopping…". */
@@ -413,14 +447,15 @@ export function busyText(b: Busy | null): string | null {
   }
   const at = Math.max(1, b.at);
   if (b.op === "copy") return withBytes(t("cw_files_batch_copy", { at, total: b.total }), b);
-  if (b.op === "move") return t("cw_files_batch_move", { at, total: b.total });
+  if (b.op === "move") return withBytes(t("cw_files_batch_move", { at, total: b.total }), b);
   if (b.op === "chmod") return t("cw_files_fixperm_batch", { at, total: b.total });
   if (b.op === "rename") return t("cw_files_br_batch", { at, total: b.total });
   if (b.op === "unpack") return withBytes(t("cw_files_unpack_batch", { name: baseName(b.paths?.[0] ?? "") }), b);
   if (b.op === "extract") return withBytes(t("cw_files_extract_batch", { name: baseName(b.paths?.[0] ?? "") }), b);
   if (b.op === "install") {
     const name = baseName(b.paths?.[0] ?? "");
-    return `${name}: ${installBusyText(installPhaseText(b.phase), b.bytesDone ?? 0, b.bytesTotal ?? 0)}`;
+    const rate = rateText(b.rate, b.elapsedS);
+    return `${name}: ${installBusyText(installPhaseText(b.phase), b.bytesDone ?? 0, b.bytesTotal ?? 0)}${rate ? ` · ${rate}` : ""}`;
   }
   return t("cw_files_batch_delete", { at, total: b.total });
 }
@@ -430,10 +465,13 @@ export function busyText(b: Busy | null): string | null {
  * folder can be pinned; a file can be verified; a .ffpfsc can be decompressed.
  */
 export function sheetActions(names: string[], entries: Entry[], pinned: boolean | null, remote = false): SheetAction[] {
-  if (names.length !== 1) return ["clipcopy", "cut", "copy", "move", "bulkrename", "fixperm", "delete"];
+  if (names.length !== 1) {
+    const several: SheetAction[] = ["clipcopy", "cut", "copy", "move", "bulkrename", "fixperm", "delete"];
+    return hasInstallable(names, entries, isPkg) ? ["installsel", ...several] : several;
+  }
   const e = entries.find((x) => x.name === names[0]);
   const out: SheetAction[] = [];
-  if (e && e.kind === "file" && isPkg(e.name)) out.push("install");
+  if (e && e.kind === "file" && isPkg(e.name)) out.push("install", "queue");
   if (e && e.kind === "file" && isPayload(e.name)) out.push("loadpayload");
   if (e && e.kind !== "dir" && viewKind(e.name)) out.push("view");
   // Any small file opens in the text editor (a .cfg, .conf, .sh…); a binary one says it cannot.
@@ -449,9 +487,23 @@ export function sheetActions(names: string[], entries: Entry[], pinned: boolean 
   return out;
 }
 
-/** On a network share only Copy works: into the clipboard (to paste on the console) or Copy to… a console folder. */
-export function smbSheetActions(): SheetAction[] {
-  return ["clipcopy", "copy"];
+/**
+ * On a network share only Copy works: into the clipboard (to paste on the console) or Copy to… a
+ * console folder. A package there can also be installed (#1001): the console's queue brings it
+ * over and installs it, the same way Games installs one it found on a share.
+ */
+export function smbSheetActions(names: string[] = [], entries: Entry[] = []): SheetAction[] {
+  const e = names.length === 1 ? entries.find((x) => x.name === names[0]) : undefined;
+  const out: SheetAction[] = ["clipcopy", "copy", "queue"];
+  if (e && e.kind === "file" && isPkg(e.name)) out.unshift("install");
+  if (names.length > 1 && hasInstallable(names, entries, isPkg)) out.unshift("installsel");
+  return out;
+}
+
+/** The queue key Games gives a share's package ("<share id>:<path in the share>"), so its page shows an install started in Files. */
+export function shareQueueKey(path: string): string | undefined {
+  const s = smbParts(path);
+  return s && s.rel ? `${s.id}:${s.rel}` : undefined;
 }
 
 /** `names` as bulk rename items, in the order the list shows them (numbering follows it). */
@@ -530,6 +582,7 @@ export function extractMessage(end: OpEnd | { end: "error"; error: unknown }, me
     if (r.skipped > 0) parts.push(t("cw_files_extract_done_skipped_v2", { n: r.skipped }));
     if (r.unsafe > 0) parts.push(t("cw_files_extract_done_unsafe_v2", { n: r.unsafe }));
     if (r.links > 0) parts.push(t("cw_files_extract_done_links_v2", { n: r.links }));
+    if (r.partsFreed > 0) parts.push(t("cw_files_extract_freed", { size: formatBytes(r.bytesFreed) }));
     return { tone: "info", text: parts.join(" ") };
   }
   if (end.end === "cancelled") return { tone: "info", text: t(merged ? "cw_files_extract_stopped_merge" : "cw_files_extract_stopped") };
@@ -539,6 +592,17 @@ export function extractMessage(end: OpEnd | { end: "error"; error: unknown }, me
     return why ? { tone: "error", text: t("cw_files_extract_failed", { reason: why }) } : null;
   }
   const cause = opCause(end.status);
+  // Stopped after part of the archive was deleted as it unpacked: why, then what is gone and where
+  // everything unpacked so far is.
+  const gone = partlyFreed(end.status?.message ?? "");
+  if (gone) {
+    const inner = gone.cause.replace(/[:\s].*$/, "");
+    const reason =
+      inner === "fs_extract_cancelled"
+        ? t("cw_files_extract_free_stopped")
+        : (extractCauseText(inner) ?? t("cw_files_unpack_failed_generic", { cause: inner || "?" }));
+    return { tone: "error", text: t("cw_files_extract_err_partly_freed", { reason, folder: gone.folder, n: gone.left }) };
+  }
   const why = extractCauseText(cause) ?? t("cw_files_unpack_failed_generic", { cause: cause || "?" });
   return { tone: "error", text: t("cw_files_extract_failed", { reason: why }) };
 }
@@ -620,7 +684,7 @@ function placeAskView(p: FilesViewProps) {
           title={s.name}
           actions={["open", "shareedit", "shareremove"]}
           busy={false}
-          note={`${s.host}/${s.share}`}
+          note={shareAddress(s)}
           onClose={p.onDismiss}
           onChoose={(act) => {
             if (act === "open") p.onOpen(s.path);
@@ -633,7 +697,7 @@ function placeAskView(p: FilesViewProps) {
     case "shareedit": {
       const s = a.id ? (p.shares?.find((x) => x.id === a.id) ?? null) : null;
       if (a.id && !s) return null;
-      return <ShareDialog share={s} onSaved={(saved) => p.onShareSaved?.(saved, !s)} onCancel={p.onDismiss} />;
+      return <ShareDialog share={s} protocols={p.shareProtocols ?? null} onSaved={(saved) => p.onShareSaved?.(saved, !s)} onCancel={p.onDismiss} />;
     }
     case "shareremove": {
       const s = p.shares?.find((x) => x.id === a.id);
@@ -725,7 +789,7 @@ function askView(p: FilesViewProps) {
       return (
         <ActionsSheet
           title={namesTitle(a.names)}
-          actions={isSmbPath(path) ? smbSheetActions() : sheetActions(a.names, p.dir.entries, pinnedOf(a.names[0]), !!p.remote)}
+          actions={isSmbPath(path) ? smbSheetActions(a.names, p.dir.entries) : sheetActions(a.names, p.dir.entries, pinnedOf(a.names[0]), !!p.remote)}
           busy={p.busy != null}
           note={busyText(p.busy)}
           onClose={p.onDismiss}
@@ -755,7 +819,15 @@ function askView(p: FilesViewProps) {
               case "unpack":
                 return p.onAsk({ kind: "unpack", name });
               case "install":
+                // On a share the package is not read here (no preview): it goes to the queue, which copies and installs it.
+                if (isSmbPath(path)) return p.onQueueInstall?.(joinPath(path, name), name);
                 return p.onAsk({ kind: "pkg", name });
+              case "installsel":
+                return p.onAsk({ kind: "installsel", names: a.names });
+              case "queue":
+                // From a share: a copy into a console folder, picked first. A package here: its install.
+                if (isSmbPath(path)) return p.onAsk({ kind: "pick", op: "queue", names: a.names });
+                return p.onQueueInstall?.(joinPath(path, name), name);
               case "loadpayload":
                 return p.onAsk({ kind: "payload", name });
               case "extract":
@@ -881,6 +953,16 @@ function askView(p: FilesViewProps) {
           onClose={p.onDismiss}
         />
       );
+    case "installsel":
+      return (
+        <BulkInstallDialog
+          dir={path}
+          plan={planBulkInstall(a.names, p.dir.entries, isPkg)}
+          readInfo={!isSmbPath(path)}
+          onInstall={(ordered) => p.onInstallSelected?.(path, ordered)}
+          onCancel={p.onDismiss}
+        />
+      );
     case "reinstall":
       return (
         <ConfirmDialog
@@ -922,7 +1004,7 @@ function askView(p: FilesViewProps) {
     case "pick":
       return (
         <PathPicker
-          title={t(a.op === "copy" ? "cw_files_copy_to" : "cw_files_move_to")}
+          title={t(a.op === "move" ? "cw_files_move_to" : a.op === "queue" ? "cw_queue_add" : "cw_files_copy_to")}
           subtitle={namesTitle(a.names)}
           volumes={p.volumes ?? []}
           shares={isSmbPath(path) ? undefined : (p.shares ?? undefined)}
@@ -980,6 +1062,9 @@ function TasksLine({ tasks }: { tasks: Job[] }) {
     <div className="cw-msg" role="status">
       {t("cw_files_tasks", { n: tasks.length })}
       {pct != null ? ` · ${t("cw_home_percent", { n: pct })}` : ""}
+      {tasks.length === 1 ? (
+        <RateLine id={tasks[0].job} done={tasks[0].bytes_done} total={tasks[0].bytes_total} elapsedS={tasks[0].elapsed_s} prefix=" · " />
+      ) : null}
       <div className="cw-bar" aria-hidden>
         <div className={`cw-bar-fill${pct == null ? " is-unknown" : ""}`} style={{ width: `${pct ?? 100}%` }} />
       </div>
@@ -1283,6 +1368,7 @@ export function FilesView(p: FilesViewProps) {
             onActions={(name) => p.onAsk({ kind: "sheet", names: [name] })}
             label={p.path}
             uploading={p.uploading}
+            inUse={p.inUse}
             revealed={p.revealed}
           />
           {p.dir.more ? (
@@ -1342,13 +1428,13 @@ function useVolumes(path: string | null, tick: number): { volumes: Volume[] | nu
   return { volumes, error };
 }
 
-/** The saved network shares, read on open and each time the drive list shows again (null until read). */
-function useShares(path: string | null, tick: number): SmbShare[] | null {
-  const [shares, setShares] = useState<SmbShare[] | null>(null);
+/** The saved network servers and the kinds the helper can save, read on open and each time the drive list shows again (null until read). */
+function useShares(path: string | null, tick: number): SharesInfo | null {
+  const [shares, setShares] = useState<SharesInfo | null>(null);
   const atDrives = path == null;
   useEffect(() => {
     let live = true;
-    listShares().then(
+    listSharesInfo().then(
       (v) => {
         if (live) setShares(v);
       },
@@ -1375,7 +1461,8 @@ export function Files({ ctx }: { ctx: SectionContext }) {
   const [volumesTick, setVolumesTick] = useState(0);
   const { volumes, error: volumesError } = useVolumes(path, volumesTick);
   const [sharesTick, setSharesTick] = useState(0);
-  const shares = useShares(path, sharesTick);
+  const sharesInfo = useShares(path, sharesTick);
+  const shares = sharesInfo?.shares ?? null;
   const dir = useDir(path);
   const { jobs, uploading } = useJobs();
   const [selecting, setSelecting] = useState(false);
@@ -1393,7 +1480,7 @@ export function Files({ ctx }: { ctx: SectionContext }) {
   const [askError, setAskError] = useState<string | null>(null);
   const { prefs, settled: prefsSettled, pin, unpin, visit, forget } = usePrefs();
   /** Files was moved somewhere (or opened at a place): the last location is not restored any more. */
-  const moved = useRef(wanted != null);
+  const moved = useRef(wanted != null || ctx.params?.view === "shares");
   /** The folder restored from the last visit (left for the drive list when it is gone). */
   const restored = useRef<string | null>(null);
   /** The last folder recorded as visited. */
@@ -1487,7 +1574,17 @@ export function Files({ ctx }: { ctx: SectionContext }) {
   // object, not its strings: the PC's "Show on TV" of the folder Files was
   // already opened at must open it again after the user browsed elsewhere.
   const params = ctx.params;
+  /** Focus the Network shares section once the drive list has it (opened at view "shares"). */
+  const sharesFocus = useRef(false);
+  const pendingExtract = useRef<{ dir: string; name: string } | null>(null);
   useEffect(() => {
+    if (params?.view === "shares") {
+      // The Library's "Network shares" (#994): the drive list, at its shares (add, edit, remove).
+      if (editingRef.current) return;
+      sharesFocus.current = true;
+      go(null, null);
+      return;
+    }
     if (params?.path == null) return;
     // The text editor is open: the PC's "Show on TV" does not take the folder (and the edits)
     // away under it.
@@ -1496,10 +1593,35 @@ export function Files({ ctx }: { ctx: SectionContext }) {
       return;
     }
     go(params.path, params.focus ?? "");
+    // A game page's "Extract…" (R4): the extract dialog of that archive, once its folder is shown.
+    pendingExtract.current = params.ask === "extract" && params.focus ? { dir: params.path, name: params.focus } : null;
+    if (pendingExtract.current && pathRef.current === params.path) {
+      pendingExtract.current = null;
+      setAsk({ kind: "extract", name: params.focus ?? "" });
+    }
   }, [params, go]);
+  useEffect(() => {
+    const want = pendingExtract.current;
+    if (!want || path !== want.dir) return;
+    pendingExtract.current = null;
+    setAsk({ kind: "extract", name: want.name });
+  }, [path]);
+  useEffect(() => {
+    const el = root.current;
+    if (!sharesFocus.current || path != null || shares == null || !el || topModal()) return;
+    sharesFocus.current = false;
+    const target = el.querySelector<HTMLElement>("[data-share-open]") ?? el.querySelector<HTMLElement>('[data-action="smb-add"]');
+    if (target) restoreFocus(anchorOf(target));
+  }, [path, shares]);
   // Opened by the PC ("Show on TV"): say so, or that the folder is gone.
   useHandoffNotice(ctx.params, setMessage);
   const uploadingHere = useMemo(() => uploadingNames(path, uploading), [path, uploading]);
+  // Entries another device is using right now (the helper's leases): "In use by ...".
+  const leases = useLeases();
+  const inUseHere = useMemo(
+    () => (leases.length ? inUseNames(path, dir.entries.map((e) => e.name), leases) : NO_IN_USE),
+    [path, dir.entries, leases],
+  );
 
   // Opened without a place: back where Files was last (a folder that is gone falls back to the drives).
   useEffect(() => {
@@ -1701,9 +1823,22 @@ export function Files({ ctx }: { ctx: SectionContext }) {
   );
 
   const onPicked = useCallback(
-    (op: "copy" | "move", names: string[], destDir: string) => {
+    (op: "copy" | "move" | "queue", names: string[], destDir: string) => {
       setAsk(null);
       if (path == null) return;
+      if (op === "queue") {
+        // Into the console's queue (#982): each item a copy of its own, run one after another.
+        if (isSmbPath(destDir)) return;
+        void (async () => {
+          try {
+            for (const n of names) await addToQueue({ kind: "copy", src: joinPath(path, n), dest: joinPath(destDir, n), name: n });
+            setMessage({ tone: "info", text: t("cw_queue_added_n", { n: names.length }) });
+          } catch (e) {
+            setMessage({ tone: "error", text: queueErrorText(e) });
+          }
+        })();
+        return;
+      }
       const kinds = new Map(dir.entries.map((e) => [e.name, e.kind]));
       const items = () => names.map((n) => ({ path: joinPath(path, n), dir: kinds.get(n) === "dir" }));
       if (isSmbPath(path)) {
@@ -1935,9 +2070,14 @@ export function Files({ ctx }: { ctx: SectionContext }) {
       const body = {
         path: src,
         dest: start.dest,
-        ...(password ? { password } : {}),
+        // Asked for now, or already given to list the archive for "Choose items".
+        ...((password ?? start.password) ? { password: password ?? start.password } : {}),
         ...(start.merge ? { merge: true } : {}),
         ...(start.replace ? { replace: true } : {}),
+        // "Choose items" (#969): the top-level entries left out.
+        ...(start.skip && start.skip.length > 0 ? { top: skipTop(start.skip) } : {}),
+        // "Delete the archive as it's unpacked": the helper deletes it, part by part.
+        ...(start.free ? { free: true } : {}),
       };
       const run = startBatch(
         "extract",
@@ -2367,6 +2507,7 @@ export function Files({ ctx }: { ctx: SectionContext }) {
           void showOnPc(x).then((m) => mounted.current && setMessage(m));
         }}
         uploading={uploadingHere}
+        inUse={inUseHere}
         revealed={revealed}
         onEject={onEject}
         onUnmount={onUnmount}
@@ -2414,8 +2555,35 @@ export function Files({ ctx }: { ctx: SectionContext }) {
         remote={remote}
         onOpenSettings={ctx.hasSection("settings") ? () => ctx.openSection("settings") : undefined}
         onPicked={onPicked}
+        onQueueInstall={(pkg, name) => {
+          setAsk(null);
+          addToQueue({ kind: "install", src: pkg, name, key: shareQueueKey(pkg) }).then(
+            () => setMessage({ tone: "info", text: t("cw_queue_added", { name }) }),
+            (e: unknown) => setMessage({ tone: "error", text: queueErrorText(e) }),
+          );
+        }}
+        onInstallSelected={(from, ordered) => {
+          setAsk(null);
+          setSelecting(false);
+          setSelected([]);
+          void addAllInOrder(ordered, (pk) =>
+            addToQueue({ kind: "install", src: joinPath(from, pk.name), name: pk.name, key: shareQueueKey(joinPath(from, pk.name)) }).catch(
+              (e: unknown) => {
+                throw new Error(queueErrorText(e));
+              },
+            ),
+          ).then(({ added, failed }) => {
+            if (failed.length === 0) {
+              setMessage({ tone: "info", text: t("cw_queue_added_n", { n: added.length }) });
+              return;
+            }
+            const why = failed.map((f) => `${f.name}: ${f.message}`).join("; ");
+            setMessage({ tone: "error", text: `${t("cw_files_install_sel_failed", { n: failed.length, total: ordered.length })} ${why}` });
+          });
+        }}
         onReveal={onReveal}
         shares={shares}
+        shareProtocols={sharesInfo?.protocols ?? null}
         onShareSaved={onShareSaved}
         onShareRemove={onShareRemove}
       />

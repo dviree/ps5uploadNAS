@@ -19,21 +19,24 @@
  */
 import { useEffect, useRef, useState } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { Square, Undo2, Volume2, VolumeX } from "lucide-react";
+import { Pin, PinOff, Ratio, Square, Undo2, Volume2, VolumeX } from "lucide-react";
 
 import { Spinner } from "../../components";
 import { useTr } from "../../state/lang";
-import { rpInput, useRemotePlayStore, type PipKind } from "../../state/remotePlay";
+import { rpInput, soundToggle, useRemotePlayStore, type PipKind } from "../../state/remotePlay";
 import { isMobile } from "../../lib/platform";
 import { isTauriEnv, safeUnlisten } from "../../lib/tauriEnv";
 import { log } from "../../state/logs";
 import { visibleArea } from "./pipArea";
 import { phaseText } from "../../lib/rpPhaseText";
 import { friendsPlaying } from "../../lib/rpStopConfirm";
+import { friendsConfirmed } from "../../lib/friendsGuard";
 import { closeTauriPopups, TAURI_PIP_PREFIX } from "../../lib/pipPopups";
+import { applyPipOnTop, togglePipOnTop } from "../../lib/pipOnTop";
+import { applyPipShape, shapeWatcher, togglePipKeepShape } from "../../lib/pipShape";
 import { PadAsks, usePadLink } from "./PhonePads";
 import { JoinAsks } from "./PlayTogether";
-import { useJoinHost } from "./playTogetherState";
+import { seatAsks, useJoinHost } from "./playTogetherState";
 
 const PIP_WIDTH = 480;
 const PIP_HEIGHT = 270;
@@ -174,6 +177,9 @@ export async function openPip(opts: { title: string; onBack: () => void }): Prom
 
   if (kind === "video") return openVideoPip(stream.canvas);
 
+  // The saved Keep on top, for the window about to open (not awaited: window.open must stay in
+  // the click). Sent again once it is open, in case this arrives after it.
+  if (kind === "popup") void applyPipOnTop();
   let win: Window | null = null;
   try {
     win =
@@ -227,11 +233,20 @@ export async function openPip(opts: { title: string; onBack: () => void }): Prom
       if (unlisten) safeUnlisten(unlisten);
     });
     void keepToVisibleArea(win, host, cur.cleanups);
+    void applyPipOnTop();
+    // Keep the picture's shape: the window follows the stream's shape (it can change with the
+    // stream, or with Crop to 21:9), sent now and whenever it changes.
+    const sendShape = shapeWatcher((shape) => void applyPipShape(undefined, shape));
+    const watchShape = () => sendShape(useRemotePlayStore.getState().stream?.pictureShape ?? Number.NaN);
+    watchShape();
+    const shapePoll = window.setInterval(watchShape, 1000);
+    cur.cleanups.push(() => window.clearInterval(shapePoll));
   }
   store.setPip(kind, win);
   cur.root.render(
     <MiniPlayer
       win={win}
+      kind={kind}
       onBack={() => {
         closePip();
         void focusMainWindow();
@@ -355,8 +370,9 @@ function watchStreamEnd(cur: NonNullable<typeof open>): void {
   cur.cleanups.push(unsub);
 }
 
-/** The picture, filling its window, with a bar on hover: sound, back to the app, Stop. */
-function MiniPlayer({ win, onBack }: { win: Window; onBack: () => void }) {
+/** The picture, filling its window, with a bar on hover: sound, keep the picture's shape and keep
+ *  on top (desktop app), back to the app, Stop. */
+function MiniPlayer({ win, kind, onBack }: { win: Window; kind: PipKind; onBack: () => void }) {
   const tr = useTr();
   const stream = useRemotePlayStore((s) => s.stream);
   const phase = useRemotePlayStore((s) => s.phase);
@@ -419,7 +435,7 @@ function MiniPlayer({ win, onBack }: { win: Window; onBack: () => void }) {
           one larger than this window: the picture was cut on the right and bottom (#566). */}
       <div ref={canvasHost} className="rp-place pointer-events-none absolute inset-0 z-0 flex items-center justify-center" />
       <PadAsks pending={padLink.pending} />
-      <JoinAsks addr={target?.host ?? null} asks={join.asks} seatNext={join.seatNext} nextProfile={join.nextProfile?.name ?? null} />
+      <JoinAsks addr={target?.host ?? null} asks={join.asks} seatNext={join.seatNext} nextProfile={join.nextProfile?.name ?? null} seatAsks={seatAsks(join)} />
       {passcode && (
         <div className="absolute inset-0 z-20 flex flex-col items-center justify-center gap-2 bg-black/80 px-3 text-center text-sm text-white" role="alert" data-testid="rp-pip-passcode">
           {tr("rp_passcode_title", undefined, "Enter this PS5 user's passcode")}
@@ -430,12 +446,13 @@ function MiniPlayer({ win, onBack }: { win: Window; onBack: () => void }) {
       )}
       {stopAsk !== null && (
         <div className="absolute inset-0 z-20 flex flex-col items-center justify-center gap-2 bg-black/80 px-3 text-center text-sm text-white" role="alertdialog" data-testid="rp-pip-stop-ask">
-          {tr("pt_confirm_stop", { n: stopAsk }, `Stopping Play ends Play Together for ${stopAsk} friend(s). Continue?`)}
+          {tr("pt_confirm_stop", { n: stopAsk }, `Stopping Play ends the Play Room for ${stopAsk} friend(s). Continue?`)}
           <div className="flex gap-2">
             <button
               type="button"
               onClick={() => {
                 setStopAsk(null);
+                friendsConfirmed();
                 stop();
               }}
               className="rounded-full bg-[var(--color-danger,#dc2626)] px-3 py-1 text-xs font-medium text-white"
@@ -468,7 +485,7 @@ function MiniPlayer({ win, onBack }: { win: Window; onBack: () => void }) {
           type="button"
           aria-label={muted ? tr("rp_unmute", undefined, "Sound on") : tr("rp_mute", undefined, "Mute")}
           title={muted ? tr("rp_unmute", undefined, "Sound on") : tr("rp_mute", undefined, "Mute")}
-          onClick={() => setPrefs({ muted: !prefs.muted, volume: prefs.volume || 1 })}
+          onClick={() => setPrefs(soundToggle(prefs))}
           className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-black/40 text-white hover:bg-white/20"
         >
           {muted ? <VolumeX size={15} /> : <Volume2 size={15} />}
@@ -487,6 +504,40 @@ function MiniPlayer({ win, onBack }: { win: Window; onBack: () => void }) {
           className="w-20 min-w-0 accent-white"
         />
         <span className="min-w-0 flex-1" />
+        {kind === "popup" && (
+          <button
+            type="button"
+            aria-label={tr("rp_pip_keep_shape", undefined, "Keep the picture's shape")}
+            aria-pressed={prefs.pipKeepShape}
+            title={
+              prefs.pipKeepShape
+                ? tr("rp_pip_keep_shape_on", undefined, "Keep the picture's shape when resizing: on")
+                : tr("rp_pip_keep_shape_off", undefined, "Keep the picture's shape when resizing: off")
+            }
+            onClick={() => void togglePipKeepShape()}
+            className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-white hover:bg-white/20 ${prefs.pipKeepShape ? "bg-white/25" : "bg-black/40"}`}
+            data-testid="rp-pip-keep-shape"
+          >
+            <Ratio size={15} />
+          </button>
+        )}
+        {kind === "popup" && (
+          <button
+            type="button"
+            aria-label={tr("rp_pip_on_top", undefined, "Keep on top")}
+            aria-pressed={prefs.pipOnTop}
+            title={
+              prefs.pipOnTop
+                ? tr("rp_pip_on_top_on", undefined, "Keep on top: on")
+                : tr("rp_pip_on_top_off", undefined, "Keep on top: off")
+            }
+            onClick={() => void togglePipOnTop()}
+            className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-white hover:bg-white/20 ${prefs.pipOnTop ? "bg-white/25" : "bg-black/40"}`}
+            data-testid="rp-pip-on-top"
+          >
+            {prefs.pipOnTop ? <Pin size={15} /> : <PinOff size={15} />}
+          </button>
+        )}
         <button
           type="button"
           aria-label={tr("rp_pip_back", undefined, "Back to the app")}

@@ -58,12 +58,16 @@
   "/api/ps5/connect-timings": "consoles",
   "/api/ps5/console-shares": "console-files",
   "/api/ps5/console-tasks": "jobs",
+  "/api/ps5/console-sync": "jobs",
+  "/api/ps5/leases": "jobs",
+  "/api/ps5/console-library": "games",
   "/api/ps5/disk-usage": "console-files",
   "/api/ps5/dump": "games",
   "/api/ps5/elfldr": "consoles",
   "/api/ps5/fan-boost": "hardware",
   "/api/ps5/files": "console-files",
   "/api/ps5/focus": "games",
+  "/api/ps5/folder-sizes": "console-files",
   "/api/ps5/fs": "console-files",
   "/api/ps5/game-icon": "games",
   "/api/ps5/game-meta": "games",
@@ -86,6 +90,7 @@
   "/api/ps5/sdk": "games",
   "/api/ps5/smp": "shadowmount",
   "/api/ps5/smp-meta": "shadowmount",
+  "/api/ps5/space-check": "health",
   "/api/ps5/status": "consoles",
   "/api/ps5/title-sdk-pair": "games",
   "/api/ps5/users": "users",
@@ -182,6 +187,29 @@
    "summary": "This device's drive folders on every console, with their status"
   },
   "GET /api/engine/update": {
+   "responses": {
+    "200": {
+     "content": {
+      "application/json": {
+       "schema": {
+        "properties": {
+         "friends_playing": {
+          "description": "Who plays through Play Together now, read fresh on each call: an update or restart ends their game, so ask first. Empty when nobody is in.",
+          "items": {
+           "properties": {
+            "console": { "type": "string" },
+            "friends": { "items": { "type": "string" }, "type": "array" }
+           },
+           "type": "object"
+          },
+          "type": "array"
+         }
+        }
+       }
+      }
+     }
+    }
+   },
    "summary": "Whether a newer engine release exists"
   },
   "GET /api/fakelibs/scan/{id}": {
@@ -198,6 +226,9 @@
   },
   "GET /api/jobs/{id}/summary": {
    "summary": "A finished job's transfer summary"
+  },
+  "GET /api/join/bridge": {
+   "summary": "A socket that joins a friend's internet Play Together room as a WebRTC guest for PS5Upload Play"
   },
   "GET /api/join/relay": {
    "summary": "A socket that forwards a guest page to the host engine's /api/join/ws or /api/join/signal"
@@ -301,10 +332,22 @@
    "summary": "How each console's last status check went"
   },
   "GET /api/ps5/console-shares": {
-   "summary": "The network shares saved on the console"
+   "summary": "The network servers saved on the console (SMB, FTP, FTPS, WebDAV)"
   },
   "GET /api/ps5/console-tasks": {
    "summary": "Tasks started on the console page, with their progress"
+  },
+  "GET /api/ps5/console-sync": {
+   "summary": "Who uses what on the console, as this engine follows it (leases, the journal's position, titles_rev)"
+  },
+  "GET /api/ps5/leases": {
+   "summary": "The console's lease table: installs, uploads, copies, deletes in progress and who runs them"
+  },
+  "POST /api/ps5/leases/check": {
+   "summary": "Whether a delete, move or install on the console may start now, and who is in the way"
+  },
+  "GET /api/ps5/console-library": {
+   "summary": "The console's shared library cache: each scanned source with its revision"
   },
   "GET /api/ps5/disk-usage/{id}": {
    "summary": "How a disk usage measurement stands",
@@ -376,6 +419,12 @@
   },
   "GET /api/ps5/files/prefs": {
    "summary": "The console file manager's pinned and recent folders"
+  },
+  "GET /api/ps5/folder-sizes": {
+   "summary": "Known sizes of a console folder and the folders in it, with when each was measured"
+  },
+  "GET /api/ps5/folder-sizes/queue": {
+   "summary": "The folders being measured and waiting"
   },
   "GET /api/ps5/fs/op-status": {
    "summary": "Progress of a console file operation"
@@ -773,14 +822,17 @@
   "POST /api/ps5/cleanup/scan": {
    "summary": "Start a console clean-up scan"
   },
+  "POST /api/ps5/space-check": {
+   "summary": "Find space on an M.2 or USB drive that no file uses"
+  },
   "POST /api/ps5/cleanup/scan/{id}/apply": {
    "summary": "Delete chosen items of a clean-up scan"
   },
   "POST /api/ps5/console-shares/remove": {
-   "summary": "Remove a share saved on the console"
+   "summary": "Remove a network server saved on the console"
   },
   "POST /api/ps5/console-shares/save": {
-   "summary": "Add or edit a share saved on the console (the console signs in first)"
+   "summary": "Add or edit a network server saved on the console (the console signs in first; 409 asks to trust a TLS certificate)"
   },
   "POST /api/ps5/console-tasks/cancel": {
    "summary": "Stop a task started on the console page"
@@ -929,6 +981,12 @@
   },
   "POST /api/ps5/files/prefs/set": {
    "summary": "Pin, unpin or note a visit to a folder"
+  },
+  "POST /api/ps5/folder-sizes/cancel": {
+   "summary": "Stop measuring folders"
+  },
+  "POST /api/ps5/folder-sizes/measure": {
+   "summary": "Queue console folders to be measured in the background"
   },
   "POST /api/ps5/fs/chmod": {
    "summary": "Change a console path's permissions"
@@ -1144,6 +1202,12 @@
   "POST /api/transfer/tar": {
    "summary": "Upload a tar or .zst archive to the console, unpacked"
   },
+  "GET /api/transfer/unfinished": {
+   "summary": "Uploads this computer started on a console that stopped and left its queue"
+  },
+  "POST /api/transfer/unfinished/discard": {
+   "summary": "Delete an unfinished upload on the console, with the part already written"
+  },
   "POST /api/zip/inspect": {
    "summary": "Read a ZIP archive on this computer"
   },
@@ -1181,6 +1245,12 @@
   },
   "POST /api/ps5/tailnet": {
    "summary": "Put the console on Tailscale, pause, sign out, rename it or change who may reach it"
+  },
+  "GET /api/ps5/usbnet": {
+   "summary": "The console's USB network adapter (experimental): its state and address, and whether transfers use it"
+  },
+  "POST /api/ps5/usbnet": {
+   "summary": "Turn the console's USB network adapter on or off, set its address, or turn its large packets on or off (experimental)"
   },
   "GET /api/tailnet": {
    "summary": "This engine's own Tailscale node and the consoles it reaches through it"

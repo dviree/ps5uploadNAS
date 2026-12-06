@@ -259,6 +259,75 @@ fn packaged_scenario(source: &Path, name: &str, language: Option<&str>) -> serde
     serde_json::from_slice(container.payload(entry)).unwrap()
 }
 
+/// The chunk count of the `playgo-chunk.dat` a package of `source` carries.
+fn packaged_chunk_count(source: &Path, name: &str) -> u16 {
+    let output_dir = TempDir::new(name);
+    let request = BuildRequest {
+        time: Some((1_700_000_000, 0)),
+        seed: Some([7; 16]),
+        playgo_chunks: 1,
+        ..BuildRequest::new(source, output_dir.path())
+    };
+    let report = build::build(&request, &mut |_| {}).unwrap();
+    assert!(report.verify.ok());
+    let mut pkg = PkgFile::open(&report.path).unwrap();
+    let head = pkg.read_at(0, fih::HEADER_LEN).unwrap();
+    let parsed = fih::parse(&head).unwrap();
+    let container = cnt::read(&mut pkg, parsed.cnt_offset).unwrap();
+    let entry = container.entry(cnt::ids::PLAYGO_CHUNK).unwrap();
+    ps5upload_fpkg::playgo::source_chunk_count(container.payload(entry)).unwrap()
+}
+
+/// A package has every PlayGo chunk its game asks about. The console answers a question about a
+/// chunk the package doesn't declare with an error (0x80B2000C, measured on FW 13.60). An
+/// Unreal game's pak chunks are PlayGo chunks (`pakchunk3-ps5.pak` is chunk 3), and a dump's own
+/// chunk table says how many chunks its game was shipped with.
+#[test]
+fn a_package_declares_the_chunks_its_game_asks_about() {
+    // Bytes that don't compress, so the image has a 64 KiB unit for every chunk.
+    let noise = |len: usize| -> Vec<u8> {
+        let mut x = 0x2545_F491_4F6C_DD1Du64;
+        (0..len)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                x as u8
+            })
+            .collect()
+    };
+    let plain = TempDir::new("chunks-plain");
+    write_tree(plain.path());
+    std::fs::write(plain.path().join("data/noise.bin"), noise(500 * 1024)).unwrap();
+    assert_eq!(packaged_chunk_count(plain.path(), "chunks-plain-out"), 1);
+
+    let unreal = TempDir::new("chunks-unreal");
+    write_tree(unreal.path());
+    let paks = unreal.path().join("Game/Content/Paks");
+    std::fs::create_dir_all(&paks).unwrap();
+    for (name, len) in [
+        ("pakchunk0-ps5.pak", 300 * 1024),
+        ("pakchunk0-ps5.utoc", 2048),
+        ("pakchunk3-ps5.ucas", 200 * 1024),
+    ] {
+        std::fs::write(paks.join(name), noise(len)).unwrap();
+    }
+    assert_eq!(packaged_chunk_count(unreal.path(), "chunks-unreal-out"), 4);
+
+    // The dump's own chunk table (left out of the package as a stale copy) counts too.
+    let own = TempDir::new("chunks-own");
+    write_tree(own.path());
+    std::fs::write(own.path().join("data/noise.bin"), noise(500 * 1024)).unwrap();
+    let chunks: Vec<Vec<u32>> = (0..6).map(|k| vec![k]).collect();
+    let mchunks: Vec<(u64, u64)> = (0..6).map(|k| (k * 0x10000, 0x10000)).collect();
+    std::fs::write(
+        own.path().join("sce_sys/playgo-chunk.dat"),
+        ps5upload_fpkg::playgo::chunk_dat(CONTENT_ID, &chunks, &mchunks, true),
+    )
+    .unwrap();
+    assert_eq!(packaged_chunk_count(own.path(), "chunks-own-out"), 6);
+}
+
 /// The fixture game's `param.json`, naming the title in `named` and starting in `default`.
 fn write_param(root: &Path, default: &str, named: &[&str]) {
     let names: String = named
@@ -505,6 +574,171 @@ fn a_build_never_overwrites_an_existing_package() {
     let error = build::build(&request, &mut |_| {}).err().unwrap();
     assert!(error.to_string().contains("output already exists"));
     assert_eq!(std::fs::read(&first.path).unwrap(), original);
+}
+
+/// An Output folder the engine can't write (a read-only Docker mount, a folder of another
+/// user): the build stops at its plan with the package's exact path and what to change, not a
+/// bare "Read-only file system (os error 30)", and the source is never written.
+#[cfg(unix)]
+#[test]
+fn an_output_folder_it_cannot_write_is_named_with_the_fix() {
+    use std::os::unix::fs::PermissionsExt;
+    let source_dir = TempDir::new("locked-source");
+    let output_dir = TempDir::new("locked-out");
+    write_tree(source_dir.path());
+    let before: Vec<_> = std::fs::read_dir(source_dir.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    let locked = output_dir.path();
+    std::fs::set_permissions(locked, std::fs::Permissions::from_mode(0o555)).unwrap();
+    // Root writes anyway: nothing to prove then.
+    let probe = locked.join("probe");
+    let as_root = std::fs::write(&probe, b"x").is_ok();
+    let _ = std::fs::remove_file(&probe);
+    let request = BuildRequest::new(source_dir.path(), locked);
+    let result = build::build(&request, &mut |_| {});
+    std::fs::set_permissions(locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+    if as_root {
+        return;
+    }
+    let error = result.err().expect("the build must fail").to_string();
+    assert!(error.starts_with("Cannot write "), "{error}");
+    assert!(
+        error.contains(&locked.join(CONTENT_ID).display().to_string()),
+        "{error}"
+    );
+    assert!(error.contains(".pkg.partial"), "{error}");
+    assert!(error.contains("Output folder"), "{error}");
+    let after: Vec<_> = std::fs::read_dir(source_dir.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(before, after, "nothing was written into the source");
+}
+
+/// A file takes the package's name while the package is being made: the finished, checked
+/// package is kept under its `.partial` name (hours of work), not removed with the error.
+#[test]
+fn a_package_whose_name_was_taken_meanwhile_is_kept() {
+    use ps5upload_fpkg::build::{BuildControl, Stage};
+    let source_dir = TempDir::new("taken-source");
+    let named = TempDir::new("taken-name");
+    let out = TempDir::new("taken-out");
+    write_tree(source_dir.path());
+    let name = build::build(
+        &BuildRequest::new(source_dir.path(), named.path()),
+        &mut |_| {},
+    )
+    .unwrap()
+    .path
+    .file_name()
+    .unwrap()
+    .to_owned();
+    let taken = out.path().join(&name);
+    let request = BuildRequest::new(source_dir.path(), out.path());
+    let mut on_stage = |s: Stage| {
+        if s == Stage::Verify {
+            std::fs::write(&taken, b"someone else's file").unwrap();
+        }
+    };
+    let mut control = BuildControl {
+        stage: Some(&mut on_stage),
+        ..BuildControl::default()
+    };
+    let error = build::build_controlled(&request, &mut |_| {}, &mut control)
+        .err()
+        .unwrap()
+        .to_string();
+    let _ = control;
+    let partial = out
+        .path()
+        .join(format!("{}.partial", name.to_string_lossy()));
+    assert!(error.contains("kept"), "{error}");
+    assert!(
+        partial.is_file(),
+        "the finished package was removed: {error}"
+    );
+    assert!(ps5upload_fpkg::verify::written_in_full(&partial));
+    assert!(ps5upload_fpkg::finish::is_kept(&partial));
+    assert_eq!(std::fs::read(&taken).unwrap(), b"someone else's file");
+}
+
+/// #1002: a build that stopped during its read-back left a whole package under its `.partial`
+/// name. It is told from one that stopped while writing, and checking it alone finishes it.
+#[test]
+fn a_written_but_unchecked_package_is_checked_and_named() {
+    let source_dir = TempDir::new("finish-source");
+    let output_dir = TempDir::new("finish-out");
+    write_tree(source_dir.path());
+    let built = build::build(
+        &BuildRequest::new(source_dir.path(), output_dir.path()),
+        &mut |_| {},
+    )
+    .unwrap();
+    let bytes = std::fs::read(&built.path).unwrap();
+    let partial = output_dir.path().join(format!("{CONTENT_ID}.pkg.partial"));
+    // As the engine's death during Verify leaves it.
+    std::fs::rename(&built.path, &partial).unwrap();
+    assert_eq!(build::final_name_of(&partial), Some(built.path.clone()));
+    assert_eq!(build::final_name_of(&built.path), None);
+    assert_eq!(
+        build::final_name_of(&output_dir.path().join("Game.exfat.partial")),
+        None
+    );
+    assert!(verify::written_in_full(&partial));
+
+    // Stopped while writing: the end is missing, or the header (written last) is.
+    let cut = output_dir.path().join("Cut.pkg.partial");
+    std::fs::write(&cut, &bytes[..bytes.len() - 4096]).unwrap();
+    assert!(!verify::written_in_full(&cut));
+    let headless = output_dir.path().join("Headless.pkg.partial");
+    let mut no_head = bytes.clone();
+    no_head[..0x10000].fill(0);
+    std::fs::write(&headless, &no_head).unwrap();
+    assert!(!verify::written_in_full(&headless));
+    let error = build::finish_written(&cut, DEFAULT_PASSCODE, None, None, &mut |_, _| {})
+        .err()
+        .unwrap();
+    assert!(
+        error.to_string().contains("not written to its end"),
+        "{error}"
+    );
+    assert!(cut.exists(), "never removed here");
+
+    // Written whole but with a damaged block: said, and the file stays for the user to decide.
+    let damaged = output_dir.path().join("Damaged.pkg.partial");
+    let mut bad = bytes.clone();
+    bad[0x10000 + 100] ^= 0xFF;
+    std::fs::write(&damaged, &bad).unwrap();
+    assert!(verify::written_in_full(&damaged));
+    let error = build::finish_written(&damaged, DEFAULT_PASSCODE, None, None, &mut |_, _| {})
+        .err()
+        .unwrap();
+    assert!(error.to_string().contains("failed verification"), "{error}");
+    assert!(damaged.exists());
+    assert!(!output_dir.path().join("Damaged.pkg").exists());
+
+    let mut seen = 0u64;
+    let report = build::finish_written(&partial, DEFAULT_PASSCODE, None, None, &mut |done, _| {
+        seen = done
+    })
+    .unwrap();
+    assert!(report.verify.ok(), "{}", report.verify);
+    assert_eq!(report.path, built.path);
+    assert_eq!(report.content_id, CONTENT_ID);
+    assert_eq!(report.size, bytes.len() as u64);
+    assert!(seen > 0);
+    assert!(!partial.exists());
+    assert_eq!(std::fs::read(&built.path).unwrap(), bytes);
+
+    // A package already under the final name is never replaced.
+    std::fs::write(&partial, &bytes).unwrap();
+    let error = build::finish_written(&partial, DEFAULT_PASSCODE, None, None, &mut |_, _| {})
+        .err()
+        .unwrap();
+    assert!(error.to_string().contains("already exists"), "{error}");
+    assert!(partial.exists());
 }
 
 #[test]
@@ -966,6 +1200,174 @@ fn estimates_rank_the_levels_and_cover_the_game() {
     // The tree is mostly a 600 KiB run of one byte: well under its size once compressed.
     assert!(e.balanced.bytes < 600 * 1024);
     assert!(e.fast.seconds <= e.smallest.seconds);
+}
+
+/// A package too big for the console it is for is refused before a byte of the game is read or
+/// written: 300 GiB (a sparse file, so no disk is used) is past what 9.60 opens.
+#[cfg(unix)]
+#[test]
+fn a_package_too_big_for_its_firmware_is_refused_before_any_work() {
+    use ps5upload_fpkg::package_limit::Firmware;
+    let source_dir = TempDir::new("too-big-src");
+    let out = TempDir::new("too-big-out");
+    write_tree(source_dir.path());
+    let huge = std::fs::File::create(source_dir.path().join("data/huge.bin")).unwrap();
+    huge.set_len(300 << 30).unwrap();
+    drop(huge);
+    let mut request = BuildRequest::new(source_dir.path(), out.path());
+    request.level = ps5upload_fpkg::kraken::Level::Stored;
+    request.size_target.target = Firmware::parse("9.60");
+    let started = std::time::Instant::now();
+    let mut lines = Vec::new();
+    let err = build::build(&request, &mut |l| lines.push(l.to_string()))
+        .map(|_| ())
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("This package would be 300.5 GiB. PS5 firmware 7.xx to 10.xx can't open a fake package larger than 256 GiB")
+            && err.contains("Keep it as a game image instead"),
+        "{err}"
+    );
+    assert!(started.elapsed() < std::time::Duration::from_secs(60));
+    assert!(
+        !lines.iter().any(|l| l.contains("planning")),
+        "refused before planning: {lines:?}"
+    );
+    assert_eq!(
+        std::fs::read_dir(out.path()).unwrap().count(),
+        0,
+        "nothing written"
+    );
+}
+
+/// The layout index a build reports is the descriptor it wrote, and the plan predicts it.
+#[test]
+fn a_build_reports_its_layout_index() {
+    let source_dir = TempDir::new("index-src");
+    let out = TempDir::new("index-out");
+    write_tree(source_dir.path());
+    for i in 0..300 {
+        let dir = source_dir.path().join(format!("data/many/{}", i % 9));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(format!("f{i}.bin")), vec![i as u8; 100 + i * 37]).unwrap();
+    }
+    let mut request = BuildRequest::new(source_dir.path(), out.path());
+    request.time = Some((1_700_000_000, 0));
+    let report = build::build(&request, &mut |_| {}).unwrap();
+    let naps = outer_file(&report.path, "naps_pkg_layout.dat");
+    assert_eq!(report.layout_index, naps.len() as u64);
+    assert!(report.warnings.iter().all(|w| !w.contains("layout index")));
+    // Predicted from the plan and the stored image's length, which the descriptor records.
+    let image = outer_file(&report.path, "pfs_image.dat");
+    let blocks = ps5upload_fpkg::kraken_image::describe(&naps).unwrap();
+    let files = u64::from_le_bytes(naps[0..8].try_into().unwrap()) & 0xFF_FFFF;
+    let mount = blocks.last().map(|b| b.logical + b.len).unwrap();
+    assert_eq!(
+        ps5upload_fpkg::kraken_image::layout_len(
+            files + 1 - 3,
+            mount,
+            image.len() as u64,
+            blocks.len() as u64
+        ),
+        report.layout_index
+    );
+}
+
+/// A game with a file no compressor shrinks (`size` bytes of a hashed counter, made as it is
+/// read: nothing on disk) beside the real tree.
+struct Incompressible {
+    inner: Box<dyn source::SourceTree>,
+    files: Vec<source::SourceFile>,
+    size: u64,
+}
+
+const NOISE: &str = "data/noise.bin";
+
+/// `len` bytes of noise at `offset`: each 8-byte word from its own index, so any range reads
+/// the same bytes.
+fn noise(offset: u64, len: usize) -> Vec<u8> {
+    let skip = (offset % 8) as usize;
+    let mut out = Vec::with_capacity(len + 16);
+    let mut word = offset / 8;
+    while out.len() < len + skip {
+        let mut x = word.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0x2545_F491_4F6C_DD1D;
+        x ^= x >> 31;
+        x = x.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        x ^= x >> 29;
+        out.extend_from_slice(&x.to_le_bytes());
+        word += 1;
+    }
+    out[skip..skip + len].to_vec()
+}
+
+impl source::SourceTree for Incompressible {
+    fn files(&self) -> &[source::SourceFile] {
+        &self.files
+    }
+    fn read(&mut self, path: &str) -> ps5upload_fpkg::Result<Vec<u8>> {
+        assert_ne!(path, NOISE, "the whole noise file is never read");
+        self.inner.read(path)
+    }
+    fn read_range(
+        &mut self,
+        path: &str,
+        offset: u64,
+        len: usize,
+    ) -> ps5upload_fpkg::Result<Vec<u8>> {
+        if path == NOISE {
+            let len = self.size.saturating_sub(offset).min(len as u64) as usize;
+            return Ok(noise(offset, len));
+        }
+        self.inner.read_range(path, offset, len)
+    }
+    fn describe(&self) -> String {
+        "a game with noise".into()
+    }
+}
+
+/// A compressed build whose uncompressed size is past the ceiling is refused before anything
+/// is written when a sample shows it doesn't shrink enough: 300 GiB of noise is past what 9.60
+/// opens, compressed or not.
+#[test]
+fn a_compressed_package_that_wont_shrink_enough_is_refused_before_any_work() {
+    use ps5upload_fpkg::package_limit::Firmware;
+    if std::env::var("PS5UPLOAD_FPKG_KRAKEN_STORE").as_deref() == Ok("1") {
+        return;
+    }
+    let source_dir = TempDir::new("noise-src");
+    let out = TempDir::new("noise-out");
+    write_tree(source_dir.path());
+    let mut request = BuildRequest::new(source_dir.path(), out.path());
+    request.kraken = true;
+    request.level = ps5upload_fpkg::kraken::Level::Fast;
+    request.size_target.target = Firmware::parse("9.60");
+    request.reader = Some(build::SourceReader(std::sync::Arc::new(|inner| {
+        let size = 300u64 << 30;
+        let mut files = inner.files().to_vec();
+        files.push(source::SourceFile {
+            path: NOISE.into(),
+            size,
+        });
+        Ok(Box::new(Incompressible { inner, files, size }) as Box<dyn source::SourceTree>)
+    })));
+    let mut lines = Vec::new();
+    let err = build::build(&request, &mut |l| lines.push(l.to_string()))
+        .map(|_| ())
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.starts_with("This package would be about 29")
+            && err.contains(
+                "PS5 firmware 7.xx to 10.xx can't open a fake package larger than 256 GiB"
+            ),
+        "{err}"
+    );
+    assert!(
+        lines.iter().any(|l| l.contains("sampling how far")),
+        "{lines:?}"
+    );
+    assert!(!lines.iter().any(|l| l.contains("planning")), "{lines:?}");
+    assert_eq!(std::fs::read_dir(out.path()).unwrap().count(), 0);
 }
 
 // Test scratch paths removed when the test process exits (engine/test-support/test_tmp.rs).

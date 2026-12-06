@@ -21,6 +21,8 @@ const build = vi.fn();
 const extract = vi.fn();
 const cleanupExtract = vi.fn(async () => ({ ok: true }));
 const deletePackage = vi.fn(async () => ({ ok: true }));
+const unchecked = vi.fn(async (..._a: unknown[]): Promise<unknown[]> => []);
+const finishWritten = vi.fn();
 const jobStatus = vi.fn();
 const jobCancel = vi.fn();
 const jobPause = vi.fn();
@@ -43,6 +45,8 @@ vi.mock("../api/fpkg", () => ({
     runningJobs: (...a: unknown[]) => runningJobs(...a),
     inspect: (...a: unknown[]) => inspect(...a),
     deletePackage: (...a: unknown[]) => deletePackage(...(a as [])),
+    unchecked: (...a: unknown[]) => unchecked(...a),
+    finishWritten: (...a: unknown[]) => finishWritten(...a),
   },
 }));
 vi.mock("../api/ps5", () => ({
@@ -81,7 +85,12 @@ vi.mock("../api/remote", () => ({
   },
 }));
 // The console of the moment: what the connection bar says when the install starts.
-const conn = { host: "10.0.0.2", payloadStatus: "up" };
+const conn = {
+  host: "10.0.0.2",
+  payloadStatus: "up",
+  ps5Kernel: null as string | null,
+  runtimeByHost: {} as Record<string, { ps5Kernel: string | null }>,
+};
 vi.mock("./connection", () => ({ useConnectionStore: { getState: () => conn } }));
 // The roster the recorded install target is checked against.
 const roster = { profiles: [] as { id: string; name: string; host: string }[] };
@@ -91,6 +100,7 @@ vi.mock("./roster", async (orig) => ({
 }));
 
 import {
+  LOST_AFTER_MS,
   POLL_MS,
   archiveIsUnpacked,
   archiveStem,
@@ -135,6 +145,8 @@ describe("fpkg pipeline", () => {
     remoteFetch.mockReset().mockResolvedValue({ job_id: "c1" });
     cleanupFetched.mockClear();
     deletePackage.mockClear();
+    unchecked.mockReset().mockResolvedValue([]);
+    finishWritten.mockReset();
     conn.host = "10.0.0.2";
     conn.payloadStatus = "up";
     roster.profiles = [];
@@ -382,6 +394,26 @@ describe("fpkg pipeline", () => {
     await tick();
     expect(installStream).toHaveBeenCalledWith("/out/a.pkg", "10.0.0.2", expect.anything());
     expect(useFpkgConversion.getState().pipeline).toMatchObject({ phase: "done", host: "10.0.0.2" });
+  });
+
+  it("checks the package size against the firmware of the console the run is for, not the one on screen", async () => {
+    conn.ps5Kernel = "FreeBSD 11.0 r218215/releases/09.60: Jul 18 2023";
+    conn.runtimeByHost = { "10.0.0.9": { ps5Kernel: "FreeBSD 11.0 r218215/releases/13.60: Jul 18 2026" } };
+    try {
+      await useFpkgConversion.getState().start(req, { install: true, host: "10.0.0.9" });
+      expect(build).toHaveBeenLastCalledWith(expect.objectContaining({ consoleFirmware: "13.60" }));
+      useFpkgConversion.setState({ pipeline: { phase: "idle" } });
+      // A console whose firmware is not known yet sends none, never the on-screen one's.
+      await useFpkgConversion.getState().start(req, { install: true, host: "10.0.0.7" });
+      expect(build.mock.calls[build.mock.calls.length - 1][0]).not.toHaveProperty("consoleFirmware");
+      useFpkgConversion.setState({ pipeline: { phase: "idle" } });
+      // No console named: the one on screen.
+      await useFpkgConversion.getState().start(req, { install: false, host: null });
+      expect(build).toHaveBeenLastCalledWith(expect.objectContaining({ consoleFirmware: "9.60" }));
+    } finally {
+      conn.ps5Kernel = null;
+      conn.runtimeByHost = {};
+    }
   });
 
   it("stops with the package kept when the chosen console left the roster during the build", async () => {
@@ -993,7 +1025,11 @@ describe("fpkg pipeline", () => {
   it("fails, not spins, when the engine stops answering, and stops the build it gave up on", async () => {
     jobStatus.mockRejectedValue(new Error("connection refused"));
     await useFpkgConversion.getState().start(req, { install: false, host: null });
+    // A few seconds without an answer is not the end of a build (#1002).
     for (let i = 0; i < 7; i++) await tick();
+    expect(jobCancel).not.toHaveBeenCalled();
+    expect(useFpkgConversion.getState().pipeline.phase).toBe("running");
+    await vi.advanceTimersByTimeAsync(LOST_AFTER_MS + 5_000);
     expect(jobCancel).toHaveBeenCalledWith("j1");
     expect(useFpkgConversion.getState().pipeline).toMatchObject({
       phase: "failed",
@@ -1005,11 +1041,118 @@ describe("fpkg pipeline", () => {
     jobStatus.mockRejectedValue(new Error("connection refused"));
     jobCancel.mockRejectedValue(new Error("connection refused"));
     await useFpkgConversion.getState().start(req, { install: false, host: null });
-    for (let i = 0; i < 7; i++) await tick();
+    await vi.advanceTimersByTimeAsync(LOST_AFTER_MS + 5_000);
     expect(useFpkgConversion.getState().pipeline).toMatchObject({
       phase: "failed",
       message: expect.stringContaining("may still be running"),
     });
+  });
+
+  const verifying = { status: "running", stage: { id: "verify", index: 4, count: 5, done: 1, total: 2 } };
+  const writtenNow = () => ({ path: "/out/a.pkg.partial", name: "a.pkg.partial", bytes: 210, modified_ms: Date.now() + 1000 });
+
+  it("a busy engine that misses a dozen reads during Verify is not declared dead (#1002)", async () => {
+    jobStatus.mockResolvedValueOnce(verifying);
+    for (let i = 0; i < 12; i++) jobStatus.mockRejectedValueOnce(new Error("engine request failed: timed out"));
+    jobStatus.mockResolvedValueOnce(verifying).mockResolvedValue({ status: "done", dest: "/out/a.pkg", bytes_sent: 210 });
+    await useFpkgConversion.getState().start(req, { install: false, host: null });
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(jobCancel).not.toHaveBeenCalled();
+    expect(useFpkgConversion.getState().pipeline).toMatchObject({ phase: "done", packagePath: "/out/a.pkg" });
+  });
+
+  it("never stops a build during Verify when the engine gives no answer: the written package is kept", async () => {
+    jobStatus.mockResolvedValueOnce(verifying).mockRejectedValue(new Error("connection refused"));
+    unchecked.mockResolvedValue([writtenNow()]);
+    await useFpkgConversion.getState().start(req, { install: false, host: null });
+    await vi.advanceTimersByTimeAsync(LOST_AFTER_MS + 10_000);
+    // Stopping a build at its read-back deletes the package it has just written.
+    expect(jobCancel).not.toHaveBeenCalled();
+    expect(useFpkgConversion.getState().pipeline).toMatchObject({
+      phase: "failed",
+      stage: "verify",
+      message: expect.stringContaining("may still be running"),
+      unchecked: { path: "/out/a.pkg.partial", bytes: 210 },
+    });
+    expect(unchecked).toHaveBeenCalledWith("/out");
+  });
+
+  it("an engine that restarted during Verify ends the run at once, and the written package is checked and installed without a rebuild", async () => {
+    jobStatus.mockResolvedValueOnce(verifying).mockRejectedValue(new Error("engine 404: job not found"));
+    // Another game's older leftover in the folder is not this run's.
+    unchecked.mockResolvedValue([writtenNow(), { ...writtenNow(), path: "/out/old.pkg.partial", modified_ms: 1 }]);
+    await useFpkgConversion.getState().start(req, { install: true, host: "10.0.0.2" });
+    await tick();
+    await vi.advanceTimersByTimeAsync(3_000);
+    expect(jobCancel).not.toHaveBeenCalled();
+    const failed = useFpkgConversion.getState().pipeline;
+    expect(failed).toMatchObject({
+      phase: "failed",
+      stage: "verify",
+      mode: "convert-install",
+      message: expect.stringContaining("started again"),
+      unchecked: { path: "/out/a.pkg.partial", bytes: 210 },
+    });
+
+    // "Check and finish": the one stage, then the install the run was for. Nothing is built.
+    build.mockClear();
+    finishWritten.mockResolvedValue({ job_id: "f1" });
+    jobStatus.mockReset().mockResolvedValueOnce(verifying).mockResolvedValue({
+      status: "done",
+      dest: "/out/a.pkg",
+      bytes_sent: 210,
+      tx_id_hex: "UP0000-PPSA01234_00-TESTGAME00000000",
+    });
+    installStream.mockResolvedValue({ ok: true });
+    await useFpkgConversion.getState().finishWritten();
+    expect(finishWritten).toHaveBeenCalledWith("/out/a.pkg.partial", expect.any(Boolean));
+    expect(useFpkgConversion.getState().pipeline).toMatchObject({ phase: "running", stage: "verify" });
+    await tick();
+    await tick();
+    await tick();
+    expect(build).not.toHaveBeenCalled();
+    expect(installStream).toHaveBeenCalledWith("/out/a.pkg", "10.0.0.2", expect.anything());
+    expect(useFpkgConversion.getState().pipeline).toMatchObject({ phase: "done", packagePath: "/out/a.pkg" });
+  });
+
+  it("a package found after a restart is checked on its own, and a refused check keeps it offered", async () => {
+    finishWritten.mockResolvedValue({ job_id: "f2" });
+    jobStatus.mockResolvedValue({ status: "done", dest: "/out/a.pkg", bytes_sent: 210 });
+    await useFpkgConversion.getState().finishWritten("/out/a.pkg.partial", { outputDir: "/out" });
+    await tick();
+    expect(useFpkgConversion.getState().pipeline).toMatchObject({ phase: "done", mode: "convert", packagePath: "/out/a.pkg" });
+    expect(installStream).not.toHaveBeenCalled();
+
+    useFpkgConversion.setState({ pipeline: { phase: "idle" } });
+    finishWritten.mockRejectedValue(new Error("/out/a.pkg.partial is in use"));
+    unchecked.mockResolvedValue([writtenNow()]);
+    await useFpkgConversion.getState().finishWritten("/out/a.pkg.partial", { outputDir: "/out" });
+    expect(useFpkgConversion.getState().pipeline).toMatchObject({
+      phase: "failed",
+      stage: "verify",
+      message: expect.stringContaining("in use"),
+      unchecked: { path: "/out/a.pkg.partial" },
+    });
+    // Deleting it is the user's choice, and takes the offer away.
+    // (An earlier test puts its own mock in the place of this one.)
+    const { fpkg } = await import("../api/fpkg");
+    (fpkg as unknown as { deletePackage: unknown }).deletePackage = deletePackage;
+    await useFpkgConversion.getState().deleteUnchecked("/out/a.pkg.partial");
+    expect(deletePackage).toHaveBeenCalledWith("/out/a.pkg.partial");
+    expect(useFpkgConversion.getState().pipeline).not.toHaveProperty("unchecked");
+  });
+
+  it("a build that failed while writing has no package to offer", async () => {
+    jobStatus
+      .mockResolvedValueOnce({ status: "running", stage: { id: "compress", index: 2, count: 5, done: 1, total: 2 } })
+      .mockResolvedValueOnce({ status: "failed", error: "disk full" });
+    unchecked.mockResolvedValue([writtenNow()]);
+    await useFpkgConversion.getState().start(req, { install: false, host: null });
+    await tick();
+    await tick();
+    expect(useFpkgConversion.getState().pipeline).toMatchObject({ phase: "failed", stage: "compress" });
+    expect(useFpkgConversion.getState().pipeline).not.toHaveProperty("unchecked");
+    expect(unchecked).not.toHaveBeenCalled();
   });
 
   it("tolerates a few missed polls without failing", async () => {
@@ -1018,7 +1161,8 @@ describe("fpkg pipeline", () => {
       .mockRejectedValueOnce(new Error("timeout"))
       .mockResolvedValue({ status: "done", dest: "/out/a.pkg", bytes_sent: 1 });
     await useFpkgConversion.getState().start(req, { install: false, host: null });
-    for (let i = 0; i < 4; i++) await tick();
+    // Each miss is asked about again a little later.
+    await vi.advanceTimersByTimeAsync(10_000);
     expect(jobCancel).not.toHaveBeenCalled();
     expect(useFpkgConversion.getState().pipeline).toMatchObject({ phase: "done" });
   });

@@ -2,7 +2,6 @@ import { describe, expect, it } from "vitest";
 
 import {
   backoffMs,
-  delayTone,
   encodePadFrame,
   formatCode,
   joinSocketUrl,
@@ -118,11 +117,20 @@ describe("engine messages", () => {
         streamSeat: false,
         playsAs: null,
         seatNote: null,
+        waitProfile: false,
         moveFirst: false,
         hostUser: null,
         tookHost: false,
+        padRefused: false,
+        role: null,
+        viewer: null,
       },
     });
+    // The PS5 keeps refusing their controller (#1079): only a real true counts.
+    expect(readServerMessage('{"status":{"player":2,"state":"picking_user","pad_refused":true}}')).toMatchObject({
+      status: { padRefused: true },
+    });
+    expect(readServerMessage('{"status":{"player":2,"pad_refused":"yes"}}')).toMatchObject({ status: { padRefused: false } });
     // Picking a user: ✕ waits for a move, the host's own PS5 user is named, and whether the host's
     // game already ended once while they picked (an engine from before says none of it).
     expect(
@@ -138,6 +146,11 @@ describe("engine messages", () => {
     expect(readServerMessage('{"status":{"player":3,"state":"picking_user","seat_note":"signed_out","plays_as":null}}')).toMatchObject({
       status: { playsAs: null, seatNote: "signed_out" },
     });
+    // A guest from Rooms or a code waits for the host's profile choice (13.1.10): only a real true.
+    expect(readServerMessage('{"status":{"player":2,"state":"picking_user","wait_profile":true}}')).toMatchObject({
+      status: { waitProfile: true },
+    });
+    expect(readServerMessage('{"status":{"player":2,"wait_profile":"yes"}}')).toMatchObject({ status: { waitProfile: false } });
     // On the host's stream's own controller (#687): playing as the host's PS5 user.
     expect(readServerMessage('{"status":{"player":1,"state":"playing","stream_seat":true}}')).toMatchObject({
       status: { player: 1, streamSeat: true },
@@ -217,10 +230,6 @@ describe("links and timing", () => {
     expect(parseJoinLink(link.replace(lan, encodeURIComponent("http://evil.example/x")))!.origin).toBe("https://hub.example.com");
     // A broken fingerprint is no invite.
     expect(parseJoinLink(link.replace(fp, "AB:CD"))).toBeNull();
-  });
-
-  it("colours a delay", () => {
-    expect([null, 20, 59, 60, 119, 120, 400].map(delayTone)).toEqual(["none", "good", "good", "fair", "fair", "slow", "slow"]);
   });
 
   it("reads a typed short code and shows it in two halves", () => {

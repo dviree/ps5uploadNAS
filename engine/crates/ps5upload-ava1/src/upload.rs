@@ -632,6 +632,48 @@ const REMOTE_SOURCE_READERS: usize = 16;
 /// gives up.
 pub(crate) const STALL_LIMIT: Duration = Duration::from_secs(600);
 
+/// The link an upload took, in words, for its log line.
+/// `why`: why the USB adapter was not chosen (`Pool::why_not_usb`), for the console's own port.
+pub(crate) fn link_words(l: ps5upload_core::route::Link, why: Option<&str>) -> String {
+    match l {
+        ps5upload_core::route::Link::Usb { mbps } => {
+            format!("through the console's USB adapter ({mbps} Mb/s)")
+        }
+        ps5upload_core::route::Link::Console => match why {
+            Some(why) => format!(
+                "through the console's own network port (the USB adapter was not chosen: {why})"
+            ),
+            None => {
+                "through the console's own network port (the USB adapter was not chosen)".into()
+            }
+        },
+    }
+}
+
+#[cfg(test)]
+mod link_words_tests {
+    use super::*;
+    use ps5upload_core::route::Link;
+
+    #[test]
+    fn the_log_line_names_the_link() {
+        assert_eq!(
+            link_words(Link::Usb { mbps: 10000 }, None),
+            "through the console's USB adapter (10000 Mb/s)"
+        );
+        assert!(link_words(Link::Console, None).contains("own network port"));
+        // #986: the line says why the adapter was not used.
+        assert_eq!(
+            link_words(
+                Link::Console,
+                Some("the adapter has no address yet (not serving)")
+            ),
+            "through the console's own network port (the USB adapter was not chosen: the \
+             adapter has no address yet (not serving))"
+        );
+    }
+}
+
 pub(crate) fn hex(b: &[u8; 16]) -> String {
     ava1::hex::encode(b)
 }
@@ -939,6 +981,8 @@ pub fn upload_with_seq_in(
         let mut gate = SessionGate::default();
         let mut busy = 0u32;
         let (mut last_at, mut last_durable) = (Instant::now(), 0u64);
+        // A session that dropped mid-job, and what the console said about how it ended (#986).
+        let (mut dropped_sid, mut console_end): (Option<[u8; 16]>, Option<String>) = (None, None);
         loop {
             if cancel.load(Ordering::Relaxed) {
                 return Err(anyhow!("transfer_cancelled"));
@@ -950,9 +994,16 @@ pub fn upload_with_seq_in(
                 return Err(SessionGate::stalled(
                     pool,
                     console,
-                    format!("no durable progress for {STALL_LIMIT:?}; giving up"),
+                    with_console_end(
+                        format!("no durable progress for {STALL_LIMIT:?}; giving up"),
+                        console_end.as_deref(),
+                    ),
                 ));
             }
+            // A session the pool made on a path the router has left since (the console's own
+            // port, before its USB adapter came up) is let go first when only reads hold it, so
+            // this attempt dials the path chosen now (#986).
+            pool.forget_idle_if_moved(console).await;
             let session = match pool.session(console).await {
                 Ok(s) => s,
                 Err(e) => {
@@ -971,6 +1022,29 @@ pub fn upload_with_seq_in(
                 hex(&job_id),
                 progress.bytes_durable.load(Ordering::Relaxed)
             );
+            // The last session dropped under this job: now that the console answers again, ask it
+            // why it ended that one (its side of the drop; the engine saw only a closed link).
+            if let Some(sid) = dropped_sid.take() {
+                console_end = crate::session_ends::fetch(console, sid).await;
+                let short: String = sid[..8].iter().map(|b| format!("{b:02x}")).collect();
+                match &console_end {
+                    Some(why) => ps5upload_core::clog!(
+                        Warn,
+                        "transfer",
+                        "ava1 send {} to {console}: the session that dropped (id {}): {why}",
+                        hex(&job_id),
+                        short
+                    ),
+                    None => ps5upload_core::clog!(
+                        Info,
+                        "transfer",
+                        "ava1 send {} to {console}: the console has no record of how the dropped \
+                         session (id {}) ended (an older helper, or it had not noticed yet)",
+                        hex(&job_id),
+                        short
+                    ),
+                }
+            }
             progress.telemetry.lock().unwrap().peer_key = Some(session.peer_key());
             readback = Readback::choose(cfg.verify_writes, opts.kind, session.peer_caps());
             if readback == Readback::Unsupported && !told_unsupported {
@@ -986,6 +1060,29 @@ pub fn upload_with_seq_in(
             }
             bridge.set_readback(readback == Readback::On);
             bridge.set_session(&session);
+            // Which of the console's links this attempt's session went through (its USB
+            // adapter or its own address), from what the handshake dialled.
+            let via = pool.link_of(console, &session).await;
+            // One line per attempt (#986): which link this upload took, and, over the console's
+            // own port, why the adapter was not used.
+            if let Some(l) = via {
+                let why = match l {
+                    ps5upload_core::route::Link::Console => {
+                        Some(pool.why_not_usb(console, &session).await)
+                    }
+                    ps5upload_core::route::Link::Usb { .. } => None,
+                };
+                ps5upload_core::clog!(
+                    Info,
+                    "transfer",
+                    "ava1 send {} to {console}: {}",
+                    hex(&job_id),
+                    link_words(l, why.as_deref())
+                );
+            }
+            if let Some(live) = cfg.progress_live.as_deref() {
+                live.note_link(via);
+            }
             let mut link = session.job(job_id);
             let o = SendOptions {
                 kind: opts.kind,
@@ -1085,6 +1182,7 @@ pub fn upload_with_seq_in(
                 }
                 Ok(r) => return Err(refusal(r.status, r.message.unwrap_or_default()).into()),
                 Err(SendError::Disconnected(why)) => {
+                    dropped_sid = Some(crate::session_ends::session_id(&session));
                     let durable = progress.bytes_durable.load(Ordering::Relaxed);
                     // Whatever ended the session (a dead control link, a lane refused because the
                     // console already dropped the session, a replayed join), a fresh handshake is
@@ -1172,6 +1270,14 @@ pub fn upload_with_seq_in(
         ),
     }
     outcome
+}
+
+/// A failure's text, with how the console said the last dropped session ended (#986) when it did.
+fn with_console_end(bare: String, console_end: Option<&str>) -> String {
+    match console_end {
+        Some(why) => format!("{bare} (after a dropped session: {why})"),
+        None => bare,
+    }
 }
 
 /// The first wait after a connection that was doing real work.
@@ -1319,6 +1425,79 @@ pub fn upload_dir_skip_existing_in(
         other => other?,
     }
     upload_with_in(pool, &cfg.addr, job_id, manifest, source, opts, cfg)
+}
+
+/// Takes up an unfinished upload on the console (#1120, [`crate::unfinished`]) from `src_dir`,
+/// which may be another folder than the one it started from. Its files must have the same paths
+/// and sizes (`UploadFailure` `unfinished_mismatch` otherwise, before anything is read or sent).
+/// Every file is hashed here first, and the job opens again under its own id with the verify
+/// policy and `JF_REVERIFY` (AVA1 SPEC.md §11.5): the console keeps a finished file only when its
+/// hash matches, keeps part-written files and checks them by hash when they finish (sending one
+/// again whole when it differs), and the rest is sent. Only the user's "Resume from" runs this;
+/// a normal upload or resume never does.
+pub fn upload_dir_recover_in(
+    pool: &Pool,
+    cfg: &TransferConfig,
+    job_id: [u8; 16],
+    src_dir: &Path,
+) -> Result<TransferResult> {
+    let fail = |reason: &str, detail: String| -> anyhow::Error {
+        UploadFailure {
+            reason: reason.into(),
+            detail,
+        }
+        .into()
+    };
+    let job = crate::unfinished::find_in(pool, &cfg.addr, job_id)?.ok_or_else(|| {
+        fail(
+            "unfinished_not_found",
+            "the console no longer has this unfinished upload".into(),
+        )
+    })?;
+    if job.running {
+        return Err(fail(
+            "unfinished_running",
+            "this upload is being sent right now".into(),
+        ));
+    }
+    if job.single_file {
+        return Err(fail(
+            "unfinished_single_file",
+            "a single file is resumed from its upload, not from a folder".into(),
+        ));
+    }
+    let source = dir_source_for(cfg, src_dir);
+    let excludes = cfg.excludes.clone();
+    let mut manifest = manifest::walk(source.as_ref(), &|p: &str| {
+        ps5upload_core::excludes::is_excluded_strings(Path::new(p), &excludes)
+    })?;
+    if let Some(why) = crate::unfinished::mismatch(&job, &manifest) {
+        return Err(fail("unfinished_mismatch", why));
+    }
+    let mut opts = SendOptions::upload(&job.dest);
+    let hashing = Hashing {
+        cancel: cfg.cancel.clone(),
+        done: cfg.progress_verify.clone(),
+    };
+    match apply_verify_policy(source.as_ref(), &mut manifest, &mut opts, &hashing) {
+        Err(e) if e.kind() == io::ErrorKind::Interrupted => {
+            return Err(anyhow!("transfer_cancelled"))
+        }
+        other => other?,
+    }
+    opts.flags = job.flags | gen::JF_REVERIFY;
+    // The hashes this computer kept for the job describe the folder it started from: read the
+    // new one instead.
+    let _ = std::fs::remove_dir_all(pool.ava_dir().join("send").join(hex(&job_id)));
+    upload_with_in(pool, &cfg.addr, job_id, manifest, source, opts, cfg)
+}
+
+pub fn upload_dir_recover(
+    cfg: &TransferConfig,
+    job_id: [u8; 16],
+    src_dir: &Path,
+) -> Result<TransferResult> {
+    upload_dir_recover_in(pool(), cfg, job_id, src_dir)
 }
 
 pub fn upload_dir_skip_existing(
@@ -1649,6 +1828,13 @@ fn upload_list_group_in(
 ) -> Result<TransferResult> {
     // Exactly manifest::walk's order (depth-first preorder: component comparison).
     files.sort_by(|a, b| a.0.split('/').cmp(b.0.split('/')));
+    // Two sources for one place on the PS5: only one could arrive, and the job would say both did.
+    if let Some(w) = files.windows(2).find(|w| w[0].0 == w[1].0) {
+        return Err(anyhow!(
+            "two files in this list go to the same place on the PS5 ({}): send them separately or rename one",
+            w[0].0
+        ));
+    }
     let mut all: Vec<Entry> = Vec::new();
     let mut dirs = std::collections::BTreeSet::new();
     for (rel, _) in &files {
@@ -2168,5 +2354,20 @@ mod tests {
             "ava1_no_identity"
         );
         let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+#[cfg(test)]
+mod console_end_tests {
+    use super::with_console_end;
+
+    #[test]
+    fn a_stall_after_a_drop_says_how_the_console_ended_the_session() {
+        let bare = "no durable progress for 600s; giving up".to_string();
+        assert_eq!(with_console_end(bare.clone(), None), bare);
+        assert_eq!(
+            with_console_end(bare, Some("the console ended lane 2: peer-reset")),
+            "no durable progress for 600s; giving up (after a dropped session: the console ended lane 2: peer-reset)"
+        );
     }
 }

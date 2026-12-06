@@ -2,10 +2,8 @@
 // (LICENSES/playactor-ISC.txt); the rest of this file is part of ps5upload (GPL-3.0).
 //! Remote Play registration — how a console hands us a wake credential.
 //!
-//! Ported from playactor (ISC), cross-checked against chiaki. chiaki is
-//! AGPL-3.0 and this project is GPL-3.0, so chiaki was read to confirm
-//! behaviour and never copied; the algorithm and key tables here come from
-//! the ISC implementation.
+//! Ported from the ISC-licensed code named in the header; the algorithm and
+//! key tables here come from that implementation.
 //!
 //! Registration is the only way to obtain the `user-credential` that a DDP
 //! WAKEUP needs (see [`crate::ddp`]). It needs two things: the console's
@@ -79,8 +77,7 @@ pub struct Registration {
 ///
 /// The conversion is genuinely strange, and both reference implementations
 /// do exactly this: read the hex into bytes, read *those bytes* as ASCII,
-/// then parse that text as a hexadecimal number. playactor's author left a
-/// "this is so bizarre, but here it is" next to it.
+/// then parse that text as a hexadecimal number.
 /// NUL-pad a key the console reported as bare text out to the 16-byte form.
 ///
 /// `PS5-RegistKey` arrives as the ASCII characters only (e.g. 16 hex chars for
@@ -269,20 +266,117 @@ fn pin_not_answering(detail: &str) -> anyhow::Error {
 /// bare `SRC3` datagram answered with `RES3`. A failure to bind 9295
 /// locally is tolerated — some hosts will not allow it, and the console
 /// still answers a request from an ephemeral port.
+///
+/// Home first. When home does not answer, the router looks again (#1055) and a console it now
+/// sends through Tailscale is searched for there (UDP 9295 is on the helper's tailnet allow-list
+/// since #1055; an older helper drops it, and the error says to send the helper again).
 fn regist_search(host: &str, timeout: Duration) -> Result<()> {
-    let addr = resolve(host, REGIST_PORT)?;
+    let bare = crate::events::console_host(host);
+    let bare = bare.as_str();
+    let routed = crate::route::dial(bare, REGIST_PORT, true);
+    let addr = match routed {
+        Some(a) => a,
+        None => resolve(host, REGIST_PORT)?,
+    };
+    // Through Tailscale the search and its answer cross a relay that can take over a second each
+    // way (#1055): it waits longer there.
+    let away_wait = timeout.max(SEARCH_WAIT_TAILNET);
+    let first_wait = if routed.is_some() { away_wait } else { timeout };
+    match search_at(addr, first_wait, routed.is_some()) {
+        Err(home) if routed.is_none() && home.downcast_ref::<NotAnswering>().is_some() => {
+            let Some(away) = crate::route::home_failed(bare, "pairing")
+                .then(|| crate::route::dial(bare, REGIST_PORT, true))
+                .flatten()
+            else {
+                return Err(home);
+            };
+            crate::clog!(
+                Info,
+                "pairing",
+                "rp_regist: {bare}: no answer at home; searching through Tailscale ({away})"
+            );
+            search_at(away, away_wait, true)
+        }
+        r => r,
+    }
+}
+
+/// Where pairing's TCP request goes: the console, or the router's way to it when away.
+fn regist_addr(host: &str) -> Result<std::net::SocketAddr> {
+    let bare = crate::events::console_host(host);
+    let bare = bare.as_str();
+    match crate::route::dial(bare, REGIST_PORT, false) {
+        Some(a) => Ok(a),
+        None => resolve(host, REGIST_PORT),
+    }
+}
+
+/// A receive that ran out of time. Rust gives a socket read timeout as `WouldBlock` on Unix
+/// ("Resource temporarily unavailable", os error 11 on Linux and Android, 35 on macOS and iOS)
+/// and `TimedOut` on Windows: both mean only that nothing came back in time.
+pub(crate) fn is_read_timeout(e: &std::io::Error) -> bool {
+    crate::net::is_read_timeout(e)
+}
+
+/// What a search that got nothing back says: a plain "no answer within" instead of the raw
+/// EAGAIN text, and through Tailscale, the helper that may be too old to pass it.
+fn search_silence(
+    addr: std::net::SocketAddr,
+    timeout: Duration,
+    tailnet: bool,
+    e: &std::io::Error,
+) -> String {
+    let what = if is_read_timeout(e) {
+        format!(
+            "no answer to the search on {addr} within {} s",
+            timeout.as_secs().max(1)
+        )
+    } else {
+        format!("no answer to the search on {addr}: {e}")
+    };
+    if tailnet {
+        format!(
+            "{what}, through Tailscale. An older PS5 helper does not pass pairing over \
+             Tailscale: send the helper again after updating, or pair once on the home network"
+        )
+    } else {
+        what
+    }
+}
+
+/// How long a search through Tailscale waits for the console at least.
+const SEARCH_WAIT_TAILNET: Duration = Duration::from_secs(10);
+/// A search with no answer yet is sent again this often.
+const SEARCH_RESEND_EVERY: Duration = Duration::from_secs(1);
+
+/// One search at `addr`; `tailnet` when the router sent it there.
+fn search_at(addr: std::net::SocketAddr, timeout: Duration, tailnet: bool) -> Result<()> {
     let socket = UdpSocket::bind(("0.0.0.0", REGIST_PORT))
         .or_else(|_| UdpSocket::bind("0.0.0.0:0"))
         .map_err(|e| anyhow!("binding a socket for the registration search: {e}"))?;
-    socket.set_read_timeout(Some(timeout))?;
-    socket
-        .send_to(b"SRC3", addr)
-        .map_err(|e| anyhow!("sending SRC3 to {addr}: {e}"))?;
-
+    // A console answers every SRC3; the first RES3 is the answer. Asked again every second, so
+    // one datagram lost on a relay does not end the search (#1055).
+    let deadline = std::time::Instant::now() + timeout;
     let mut buf = [0u8; 1024];
-    let (n, _) = socket.recv_from(&mut buf).map_err(|e| NotAnswering {
-        detail: format!("no answer to the search on {addr}: {e}"),
-    })?;
+    let n = loop {
+        socket
+            .send_to(b"SRC3", addr)
+            .map_err(|e| anyhow!("sending SRC3 to {addr}: {e}"))?;
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        socket.set_read_timeout(Some(
+            left.min(SEARCH_RESEND_EVERY).max(Duration::from_millis(1)),
+        ))?;
+        match socket.recv_from(&mut buf) {
+            Ok((n, _)) => break n,
+            Err(e) if is_read_timeout(&e) && std::time::Instant::now() < deadline => continue,
+            Err(e) => {
+                return Err(NotAnswering {
+                    detail: search_silence(addr, timeout, tailnet, &e),
+                }
+                .into())
+            }
+        }
+    };
     if !buf[..n].starts_with(b"RES3") {
         bail!(
             "unexpected answer to the registration search: {:?}",
@@ -293,8 +387,9 @@ fn regist_search(host: &str, timeout: Duration) -> Result<()> {
 }
 
 pub(crate) fn resolve(host: &str, port: u16) -> Result<std::net::SocketAddr> {
-    let bare = host.split(':').next().unwrap_or(host);
-    format!("{bare}:{port}")
+    let bare = crate::events::console_host(host);
+    let bare = bare.as_str();
+    (bare, port)
         .to_socket_addrs()
         .map_err(|e| anyhow!("resolving {bare}: {e}"))?
         .next()
@@ -401,7 +496,10 @@ fn reason_text(code: &str) -> &'static str {
             "Remote Play isn't ready on the PS5. On the console, the user you play as must show as \
              signed in (Settings › Users and Accounts) and Enable Remote Play must be on \
              (Settings › System › Remote Play). If either is off or greyed out, run the offline \
-             sign-in in Play › Set up, restart the PS5 and press Pair again. Still refused? Pair \
+             sign-in in Play › Set up, restart the PS5 and press Pair again. If the user is gone \
+             from the PS5 since its account ID was set (known on consoles whose system language \
+             was changed, such as Japan models), switch the PS5 back to its original language \
+             and set the ID again. Still refused? Pair \
              with the PIN the PS5 shows in Settings › System › Remote Play › Link Device \
              (Play › Set up › Pair with the PIN shown on the PS5)"
         }
@@ -445,6 +543,13 @@ fn exchange(
     let mut raw = Vec::new();
     // The answer is a short HTTP reply; one past the cap is refused, never taken cut short.
     if let Err(e) = crate::net::read_to_end_capped_into(&mut stream, REGIST_REPLY_MAX, &mut raw) {
+        if raw.is_empty() && is_read_timeout(&e) {
+            // Not "os error 11": nothing came back in time.
+            return Err(anyhow!(
+                "reading the console's reply: no answer from {addr} within {} s",
+                wait.as_secs().max(1)
+            ));
+        }
         if raw.is_empty() || e.kind() == std::io::ErrorKind::InvalidData {
             return Err(anyhow!("reading the console's reply: {e}"));
         }
@@ -486,7 +591,7 @@ pub fn register(host: &str, account_id_b64: &str, pin: u32) -> Result<Registrati
     getrandom_bytes(&mut nonce)?;
     let req_built = build_request_body(account_id_b64.trim(), pin, &nonce);
 
-    let addr = resolve(host, REGIST_PORT)?;
+    let addr = regist_addr(host)?;
     let mut req = format!(
         "POST {REGIST_PATH} HTTP/1.1\r\n\
          HOST: 10.0.2.15\r\n\
@@ -595,6 +700,99 @@ fn getrandom_bytes(buf: &mut [u8]) -> Result<()> {
 mod tests {
     use super::*;
 
+    /// An IPv6 console address (a Tailscale fd7a:… one) was cut at its first colon and pairing
+    /// said "resolving fd7a: No such host is known". The whole literal is the host now.
+    #[test]
+    fn an_ipv6_address_is_resolved_whole() {
+        let v6: std::net::SocketAddr = "[fd7a:115c:a1e0::2]:9295".parse().unwrap();
+        assert_eq!(resolve("fd7a:115c:a1e0::2", 9295).unwrap(), v6);
+        assert_eq!(resolve("[fd7a:115c:a1e0::2]:9120", 9295).unwrap(), v6);
+        assert_eq!(
+            resolve("192.0.2.7:9120", 9295).unwrap(),
+            "192.0.2.7:9295".parse().unwrap()
+        );
+    }
+
+    /// #1055: pairing over Tailscale failed with "Resource temporarily unavailable (os error
+    /// 11)": the search's receive ran out of time (Rust gives a read timeout as WouldBlock, which
+    /// is EAGAIN, 11 on Linux and Android). That is silence, and it is said as silence.
+    #[test]
+    fn a_search_nobody_answers_says_no_answer_not_os_error_11() {
+        let quiet = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let addr = quiet.local_addr().unwrap();
+        let e = search_at(addr, Duration::from_millis(300), false).unwrap_err();
+        let m = format!("{e:#}");
+        assert!(e.downcast_ref::<NotAnswering>().is_some(), "{m}");
+        assert!(m.contains("no answer to the search"), "{m}");
+        assert!(!m.contains("os error"), "{m}");
+        // Through Tailscale it also names the likely cause: a helper too old to pass it.
+        let m = format!(
+            "{:#}",
+            search_at(addr, Duration::from_millis(300), true).unwrap_err()
+        );
+        assert!(
+            m.contains("through Tailscale") && m.contains("send the helper again"),
+            "{m}"
+        );
+        assert!(!m.contains("os error"), "{m}");
+        drop(quiet);
+        // The raw errno is a read timeout on every platform.
+        assert!(is_read_timeout(&std::io::Error::from(
+            std::io::ErrorKind::WouldBlock
+        )));
+        assert!(is_read_timeout(&std::io::Error::from(
+            std::io::ErrorKind::TimedOut
+        )));
+        #[cfg(unix)]
+        assert!(is_read_timeout(&std::io::Error::from_raw_os_error(
+            libc::EAGAIN
+        )));
+        assert!(!is_read_timeout(&std::io::Error::from(
+            std::io::ErrorKind::ConnectionRefused
+        )));
+    }
+
+    /// #1055: one SRC3 (or its answer) lost on a relay ended the search with "os error 11". The
+    /// search is sent again every second within its wait, so the next one is answered.
+    #[test]
+    fn a_lost_search_is_sent_again_within_the_wait() {
+        let console = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let addr = console.local_addr().unwrap();
+        let t = std::thread::spawn(move || {
+            let mut b = [0u8; 64];
+            // The first one is "lost": never answered.
+            let (n, _) = console.recv_from(&mut b).unwrap();
+            assert_eq!(&b[..n], b"SRC3");
+            let (n, from) = console.recv_from(&mut b).unwrap();
+            assert_eq!(&b[..n], b"SRC3");
+            console.send_to(b"RES3", from).unwrap();
+        });
+        let t0 = std::time::Instant::now();
+        search_at(addr, Duration::from_secs(5), true).expect("the second search is answered");
+        assert!(t0.elapsed() < Duration::from_secs(3), "{:?}", t0.elapsed());
+        t.join().unwrap();
+    }
+
+    /// #1055: pairing never asked the router, so a console away on Tailscale was only ever
+    /// searched for at its home address. Now no answer at home asks the router again, and the
+    /// search goes the way it finds.
+    #[test]
+    fn a_search_with_no_answer_at_home_goes_the_way_the_router_finds() {
+        let console = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let away = console.local_addr().unwrap();
+        let t = std::thread::spawn(move || {
+            let mut b = [0u8; 64];
+            let (n, from) = console.recv_from(&mut b).unwrap();
+            assert_eq!(&b[..n], b"SRC3");
+            console.send_to(b"RES3", from).unwrap();
+        });
+        crate::route::tests::away_after_home_fails("192.0.2.246", away);
+        regist_search("192.0.2.246", Duration::from_millis(600)).expect("found away");
+        t.join().unwrap();
+        // And the TCP request follows the same way.
+        assert_eq!(regist_addr("192.0.2.246").unwrap(), away);
+    }
+
     /// The nonce source has to work on every platform we ship. It used to read
     /// `/dev/urandom`, so on Windows Wake & sign in failed with "os error 3" before sending
     /// anything — a platform-specific path in a cross-platform code path, which no test on a
@@ -643,7 +841,7 @@ mod tests {
         .is_ok());
     }
 
-    /// Vector from playactor's own test suite. If this drifts, the port of
+    /// Vector from the ported code's own test suite. If this drifts, the port of
     /// the key table or the PIN mixing is wrong.
     #[test]
     fn seed_matches_the_reference_implementation() {
@@ -657,7 +855,7 @@ mod tests {
         );
     }
 
-    /// Also from playactor's suite, and the reason the HMAC key is pinned.
+    /// Also from that suite, and the reason the HMAC key is pinned.
     #[test]
     fn iv_matches_the_reference_implementation() {
         let nonce = [
@@ -816,6 +1014,8 @@ mod tests {
         assert!(t.contains("Pair again"), "{t}");
         assert!(t.contains("Users and Accounts"), "{t}");
         assert!(t.contains("Pair with the PIN shown on the PS5"), "{t}");
+        // A user the console removed after an account ID change ends here too (#971).
+        assert!(t.contains("original language"), "{t}");
         assert_eq!(reason_text("80108B03"), reason_text("80108b03"));
     }
 
@@ -866,7 +1066,7 @@ pub struct PairResult {
     pub credential: String,
     /// Session credentials returned by the same registration handshake.
     /// Keeping these in the result lets the client configure Wake & sign in
-    /// without asking the user to copy secrets out of Chiaki manually.
+    /// without asking the user to copy secrets out of another app by hand.
     ///
     /// Both are the 16-byte form as 32 hex characters — what
     /// [`crate::rp_session::SessionCreds::from_hex`] parses and what the UI
@@ -1137,7 +1337,7 @@ fn with_retries<T>(
 }
 
 /// Pair with the PIN the PS5 itself shows (Settings › System › Remote Play › Link Device), the
-/// way PS Remote Play and chiaki-ng do: no helper, so any firmware. `account_id_b64` is the PSN
+/// way the console's own Remote Play pairing works: no helper, so any firmware. `account_id_b64` is the PSN
 /// account id of the user the console pairs (the base64 of its 8 bytes).
 pub fn pair_with_pin(host: &str, account_id_b64: &str, pin: &str) -> Result<PairResult> {
     let pin = parse_manual_pin(pin)?;
@@ -1322,8 +1522,8 @@ mod manual_pin_tests {
 
     #[test]
     fn a_typed_pin_builds_the_same_request_as_a_helper_pin() {
-        // The registration body is the helper path's, keyed on the typed PIN (chiaki regist.c:
-        // the PIN seeds the AES key the request and the reply are encrypted with).
+        // The registration body is the helper path's, keyed on the typed PIN (the PIN
+        // seeds the AES key the request and the reply are encrypted with).
         let nonce = [4u8; NONCE_LEN];
         let typed = build_request_body(
             "AAAAAAAAAAE=",

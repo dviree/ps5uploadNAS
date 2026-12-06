@@ -6,7 +6,8 @@
 //   - a child is `flex-1` with no floor (`basis-[…]`, `min-w-[…]`), is text and not a field, and
 //     is not cut to one line (`truncate`, also on what it holds: a cut name stays readable),
 //   - its siblings hold more buttons than a phone's row has room for beside readable text (their
-//     English labels are measured roughly; one icon button or a short "Copy" is fine).
+//     English labels are measured roughly; one icon button or a short "Copy" is fine; buttons in
+//     the other branch of a `cond ? a : b` are never beside it and do not count).
 // The fix: `flex-wrap` on the row and `basis-[12rem]` on the text, so the buttons go below it.
 // It reads class names in the source, so a row whose classes are built elsewhere is not seen;
 // a row that is fine as it is goes in ALLOW with the reason.
@@ -29,7 +30,12 @@ try {
 }
 
 /** `file:data-testid or first words of the text block`: rows that are fine, and why. */
-const ALLOW = new Map([]);
+const ALLOW = new Map([
+  // A saved payload's compact row: one button (Launch or Stop, never both) and ⋯ beside a name
+  // that breaks anywhere. It stays one row on a phone on purpose, and
+  // client/e2e/payloads-many-saved.spec.ts holds it to that at 360 px.
+  ["client/src/screens/Payloads/PayloadManagerPanel.tsx:pm-row-text", "compact row, tested at phone width"],
+]);
 
 /** Not the app's screens: the console's own page has its own styles. */
 const SKIP_DIRS = new Set(["console", "node_modules", "i18n"]);
@@ -129,6 +135,20 @@ function cutToOneLine(el) {
   return kids.length > 0 && kids.every((k) => /\b(truncate|line-clamp-1)\b/.test(classText(k)));
 }
 
+const ROW_BUTTONS = /^(button|a|Link|NavLink)$/;
+
+/** A button that shows a name cut to one line (`<button><Icon/><span className="truncate">…`). */
+function holdsCutName(el) {
+  let found = false;
+  const visit = (c) => {
+    if (found) return;
+    if (isJsx(c) && /\b(truncate|line-clamp-\d)\b/.test(classText(c))) found = true;
+    else ts.forEachChild(c, visit);
+  };
+  for (const c of el.children ?? []) visit(c);
+  return found;
+}
+
 // With `min-w-0` or without: index.css gives everything `min-width: 0`.
 const floorless = (cls) => has(cls, "flex-1") && !/(^|\s)(basis-\[|min-w-\[|basis-\d|sm:flex-1|w-full)/.test(cls);
 const nonWrappingRow = (cls) => (has(cls, "flex") || has(cls, "inline-flex")) && !/(^|\s)(flex-col|flex-wrap|flex-wrap-reverse)(\s|$)/.test(cls);
@@ -140,6 +160,18 @@ const labelOf = (el, sf) => {
   return el.getText(sf).replace(/\s+/g, " ").slice(0, 60);
 };
 
+/** `a` and `b` sit in the two branches of one `cond ? a : b`: never on show together. */
+function eitherOr(a, b) {
+  const above = new Map();
+  for (let n = a, from = null; n; from = n, n = n.parent) above.set(n, from);
+  for (let n = b, from = null; n; from = n, n = n.parent) {
+    if (!above.has(n)) continue;
+    const other = above.get(n);
+    return ts.isConditionalExpression(n) && from !== other && from !== n.condition && other !== n.condition;
+  }
+  return false;
+}
+
 const findings = [];
 for (const file of walk(ROOT)) {
   const rel = path.relative(REPO, file);
@@ -148,9 +180,14 @@ for (const file of walk(ROOT)) {
     if (ts.isJsxElement(n) && nonWrappingRow(classText(n))) {
       const kids = layoutChildren(n);
       for (const text of kids) {
-        if (!floorless(classText(text)) || cutToOneLine(text) || FIELDS.test(tagOf(text))) continue;
+        if (!floorless(classText(text))) continue;
+        // A row's name inside its own button (a file list: click the name to open it) is still the
+        // text, and cutting it to one line does not help when the buttons beside it take the whole
+        // width: the name is cut to nothing (#1068).
+        const nameButton = ROW_BUTTONS.test(tagOf(text)) && holdsCutName(text);
+        if (!nameButton && (cutToOneLine(text) || FIELDS.test(tagOf(text)))) continue;
         if (ts.isJsxSelfClosingElement(text) || !text.getText(sf).replace(/<[^>]*>/g, "").trim()) continue; // a spacer
-        const px = kids.filter((k) => k !== text).reduce((sum, k) => sum + controlsWidth(k), 0);
+        const px = kids.filter((k) => k !== text && !eitherOr(text, k)).reduce((sum, k) => sum + controlsWidth(k), 0);
         if (px <= ROOM_PX) continue;
         const row = classText(n);
         // The row sits at the wide breakpoint only (`hidden md:flex`), or stacks on a phone.

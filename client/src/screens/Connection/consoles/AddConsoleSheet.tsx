@@ -17,6 +17,8 @@ import { addTailnetConsole, tailnetConsoles, type FoundConsoles } from "../../..
 import { consoleIdentity } from "../../../api/ava1";
 import { cleanConsoleAddress, hostOf } from "../../../lib/addr";
 import { humanizeCaught } from "../../../lib/humanizeError";
+import { JoinFriendsOnly } from "../../Play/NoPs5";
+import { tvNavActive } from "../../../lib/tvNav";
 import { addAddress, addTarget, isTailnetIp, mergeFound, parseInvite, type FoundRow, type FoundSource, type Invite } from "./model";
 
 /** Whether this device can scan a QR code itself (a camera and the browser's barcode reader). */
@@ -244,6 +246,8 @@ export function AddSheetView({
           )}
         </p>
       ) : null}
+      {/* No PS5 at all: joining or watching a friend's room needs none (not on a TV: TvJoinCard). */}
+      {firstRun && !tvNavActive() ? <JoinFriendsOnly testId="consoles-add-join" /> : null}
 
       <section aria-labelledby="add-scan-title" className="flex flex-col gap-2">
         <div className="flex flex-wrap items-center gap-2">
@@ -425,10 +429,13 @@ export function AddConsoleSheet({
     if (initialInvite) setInvite(initialInvite);
   }, [initialInvite]);
 
+  // The scan whose answers still count: a newer scan, or closing the sheet, retires the rest.
+  const scanGen = useRef(0);
   const runScan = useCallback(async () => {
+    const gen = ++scanGen.current;
     setScan((s) => ({ ...s, scanning: true, lanError: null, tailnetError: null }));
     const lanP = discoverPs5()
-      .then((r) => ({ lan: r.candidates, err: r.error ?? null }))
+      .then((r) => ({ lan: Array.isArray(r?.candidates) ? r.candidates : [], err: r?.error ?? null }))
       .catch((e) => ({ lan: [] as DiscoveredHost[], err: humanizeCaught(e) }));
     const tnP = tailnetConsoles(true).catch(() => null);
     const lan = await lanP;
@@ -443,8 +450,10 @@ export function AddConsoleSheet({
           if (id) keys[h.ip] = id.key;
         }),
     );
+    if (gen !== scanGen.current) return;
     setScan((s) => ({ ...s, lan: lan.lan, lanError: lan.err, lanDone: true, lanKeys: keys }));
     const tn = await tnP;
+    if (gen !== scanGen.current) return;
     setScan((s) => ({ ...s, scanning: false, tailnet: tn }));
   }, []);
 
@@ -452,6 +461,7 @@ export function AddConsoleSheet({
     if (open) void runScan();
     else {
       // Closed: nothing carries over to the next Add (an invite already used, say).
+      scanGen.current++;
       setScan(EMPTY_SCAN);
       setScanningQr(false);
       setError(null);
@@ -493,7 +503,7 @@ export function AddConsoleSheet({
 
   const addAt = async (addr: string, name: string, busyKey: string, fromInvite: boolean, inviteKey: string | null = null) => {
     const value = cleanConsoleAddress(addr);
-    if (!value) return;
+    if (!value) return false;
     setBusy(busyKey);
     setError(null);
     try {
@@ -510,7 +520,7 @@ export function AddConsoleSheet({
               "A different PS5 answers at the address in this invite. Ask for a new invite on a device that uses the PS5, or add it with Scan.",
             ),
           );
-          return;
+          return false;
         }
       }
       const roster = useRosterStore.getState();
@@ -533,6 +543,7 @@ export function AddConsoleSheet({
         // at the address the list keeps for it.
         void usePairingStore.getState().openFor(pairAt);
       }
+      return true;
     } catch (e) {
       setError(
         tr(
@@ -541,6 +552,7 @@ export function AddConsoleSheet({
           "Couldn't add this PS5 ({err}). Check that it is on and that the address is right, then press Add again.",
         ),
       );
+      return false;
     } finally {
       setBusy(null);
     }
@@ -570,8 +582,11 @@ export function AddConsoleSheet({
         onAddTyped={() => {
           const v = typed.trim();
           if (!v) return;
-          setTyped("");
-          void addAt(v, "", "typed", false);
+          // Cleared only once it is added: after a failure the address is still there to fix
+          // or to Add again.
+          void addAt(v, "", "typed", false).then((ok) => {
+            if (ok) setTyped((cur) => (cur.trim() === v ? "" : cur));
+          });
         }}
         onPasted={setPasted}
         onScanQr={() => setScanningQr(true)}

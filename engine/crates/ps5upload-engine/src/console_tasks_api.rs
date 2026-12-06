@@ -2,7 +2,9 @@
 //! the helper (`ps5upload_core::console_tasks`); these routes forward.
 //!
 //! * `GET  /api/ps5/console-tasks?addr=` -> `{ok, supported, tasks[]}`: each task
-//!   `{id, kind, state, name, files_done, files_total, bytes_done, bytes_total, age_s, cancellable}`.
+//!   `{id, kind, state, name, files_done, files_total, bytes_done, bytes_total, age_s, elapsed_s?, cancellable}`;
+//!   `elapsed_s`: seconds since it started (how long it ran once ended), absent from an older helper.
+//!   `state` `queued` (id `queue:<n>`): waiting in the page's queue (#982); read-only here.
 //!   A helper older than this feature answers `supported: false` with no tasks, not an error.
 //! * `POST /api/ps5/console-tasks/cancel` `{addr, id}` -> `{ok}`: needs an explicit `addr`.
 //!
@@ -62,10 +64,13 @@ fn task_failed(e: &tokio::task::JoinError) -> Response {
 pub(crate) async fn list(State(state): State<AppState>, Query(q): Query<AddrQuery>) -> Response {
     let addr = console_addr_or_default(q.addr, &state.default_ps5_addr);
     match tokio::task::spawn_blocking(move || ct::list(&addr)).await {
-        Ok(Ok(t)) => {
-            Json(serde_json::json!({ "ok": true, "supported": t.supported, "tasks": t.tasks }))
-                .into_response()
-        }
+        Ok(Ok(t)) => Json(serde_json::json!({
+            "ok": true,
+            "supported": t.supported,
+            "tasks": t.tasks,
+            "titles_rev": t.titles_rev,
+        }))
+        .into_response(),
         Ok(Err(e)) => failure(&e),
         Err(e) => task_failed(&e),
     }

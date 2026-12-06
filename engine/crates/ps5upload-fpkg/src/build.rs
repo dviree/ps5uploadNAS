@@ -13,6 +13,7 @@ use crate::fih_write::{self, FihParams};
 use crate::inner;
 use crate::naps;
 use crate::outer_write;
+use crate::package_limit;
 use crate::pfsimage;
 use crate::plan::{self, Plan};
 use crate::sdk_rules;
@@ -69,6 +70,9 @@ pub struct BuildRequest {
     /// written. Everything after it (the checks, the `ampr_emu.index` made from the files
     /// packaged, the plan) sees only what it gives.
     pub reader: Option<SourceReader>,
+    /// The firmware the package's size is checked against before any work (see
+    /// [`crate::package_limit::check`]): a package the console can't open is refused.
+    pub size_target: crate::package_limit::SizeTarget,
 }
 
 /// The game as the build reads it, made from the source as it was opened, or why it can't be.
@@ -111,6 +115,7 @@ impl BuildRequest {
                 .unwrap_or_default(),
             language: None,
             reader: None,
+            size_target: Default::default(),
         }
     }
 }
@@ -210,6 +215,9 @@ pub struct BuildReport {
     pub verify: crate::verify::Report,
     /// Readiness findings that did not stop the build.
     pub warnings: Vec<String>,
+    /// `naps_pkg_layout.dat`'s length, which the header records as `napsMetadataSize` and the
+    /// console allocates whole to mount the package (see [`crate::package_limit`]).
+    pub layout_index: u64,
 }
 
 /// The stages a build goes through, in order: what a caller shows as a stage list.
@@ -349,14 +357,40 @@ fn build_mode(
     if files.is_empty() {
         return format_err(format!("{} has no files", tree.describe()));
     }
-    // Leftovers of an earlier build stay out of this one (see `sdk_rules`).
+    // Leftovers of an earlier build stay out of this one (see `sdk_rules`). In an Unreal game,
+    // what a run left in its `Saved` folders stays out too, empty folders included.
+    let unreal = sdk_rules::is_unreal_game(files.iter().map(|f| f.path.as_str()));
+    let empty_dirs: Vec<String> = tree
+        .empty_dirs()
+        .iter()
+        .filter(|d| {
+            let why = if unreal {
+                sdk_rules::unreal_saved(d)
+            } else {
+                None
+            };
+            if let Some(why) = why {
+                progress(&format!("leaving out {d}/ ({why})"));
+            }
+            why.is_none()
+        })
+        .cloned()
+        .collect();
     let before = files.len();
-    files.retain(|f| match sdk_rules::excluded(&f.path) {
-        Some(why) => {
-            progress(&format!("leaving out {} ({why})", f.path));
-            false
+    files.retain(|f| {
+        match sdk_rules::excluded(&f.path).or_else(|| {
+            if unreal {
+                sdk_rules::unreal_saved(&f.path)
+            } else {
+                None
+            }
+        }) {
+            Some(why) => {
+                progress(&format!("leaving out {} ({why})", f.path));
+                false
+            }
+            None => true,
         }
-        None => true,
     });
     if files.len() != before {
         progress(&format!(
@@ -364,12 +398,67 @@ fn build_mode(
             before - files.len()
         ));
     }
+    // A package the console can't open for its size is refused here, before the walk below
+    // reads a byte of the game (on a large game that walk alone takes minutes).
+    let early_param =
+        source::read_small(tree.as_mut(), "sce_sys/param.json", source::MAX_PARAM_BYTES)
+            .unwrap_or_default();
+    let param_sizes = package_limit::param_sizes(&early_param);
+    let required_fw = source::parse_param_json(&early_param)
+        .as_ref()
+        .and_then(firmware_version)
+        .and_then(|v| package_limit::Firmware::parse(&v));
+    let fit_of = |package: u64, estimated: bool| {
+        package_limit::check(
+            package,
+            estimated,
+            request.size_target.target,
+            request.size_target.console,
+            required_fw,
+            &param_sizes,
+        )
+    };
+    let compressing = request.kraken
+        && request.level != crate::kraken::Level::Stored
+        && std::env::var("PS5UPLOAD_FPKG_KRAKEN_STORE").as_deref() != Ok("1");
+    let mut notes: Vec<String> = Vec::new();
+    {
+        let early = plan::build_tree(&files, &empty_dirs, request.kraken)?;
+        let stored = estimate_size(&early)?;
+        let stored = stored + package_limit::container_allowance(stored / BLOCK);
+        let fit = fit_of(stored, false);
+        if let Some(refusal) = fit.refusal {
+            if !compressing {
+                return format_err(refusal);
+            }
+            // Compressed, it may yet fit: a sample of its blocks says how far it shrinks. Only
+            // a clear miss is refused now; the size once compressed is checked again exactly.
+            progress("sampling how far the game compresses, for the size check");
+            let ratio = sampled_ratio(tree.as_mut(), &files, request.level)?;
+            let estimate = (stored as f64 * ratio) as u64;
+            let fit = fit_of(estimate, true);
+            if let (Some(refusal), Some(limit)) = (fit.refusal, fit.limit) {
+                if estimate as f64 > limit.max_package as f64 * 1.03 {
+                    return format_err(refusal);
+                }
+            }
+        }
+        // A package that fits gets its notes (older firmware) once its size is exact, below.
+        if let Some(limit) = fit.limit {
+            progress(&format!(
+                "size check: {} GiB uncompressed, {} GiB the most PS5 firmware {} opens",
+                package_limit::gib(stored),
+                package_limit::gib(limit.max_package),
+                limit.band.describe(),
+            ));
+        }
+    }
     let readiness = source::readiness(tree.as_mut());
     // Only what this package will carry: `tree` is the game as it is packaged, so a game still
     // in packs here keeps its own `ampr_emu.index`, and any other gets one generated below. A
     // stale index that is about to be replaced is no warning.
     let packs_kept = source::packed_kind(tree.as_mut()).ok().flatten().is_some();
-    let warnings: Vec<String> = readiness
+    let mut warnings: Vec<String> = readiness
         .warnings()
         .filter(|c| source::applies::to_output(c.applies_to, packs_kept))
         .map(|c| format!("{}: {}", c.name, c.detail))
@@ -555,6 +644,18 @@ fn build_mode(
         request.language.as_deref(),
         &game_languages,
     ));
+    // Every PlayGo chunk the game may ask about has to exist (see `playgo::chunks_for_game`).
+    let playgo_chunks = crate::playgo::chunks_for_game(
+        request.playgo_chunks,
+        &own_chunks,
+        files.iter().map(|f| f.path.as_str()),
+    );
+    if playgo_chunks != request.playgo_chunks {
+        progress(&format!(
+            "PlayGo: {playgo_chunks} chunks, as many as the game's own chunk table or Unreal \
+             pak chunks need"
+        ));
+    }
     // What the container now carries, the image leaves out (see `CONTAINER_ONLY`).
     let mut carried: std::collections::HashSet<&str> = cnt_write::PRESENTATION
         .iter()
@@ -639,7 +740,7 @@ fn build_mode(
 
     enter(control, Stage::Plan);
     progress(&format!("planning {}", tree.describe()));
-    let mut plan = plan::build_tree(&files, tree.empty_dirs(), request.kraken)?;
+    let mut plan = plan::build_tree(&files, &empty_dirs, request.kraken)?;
     plan.mark_modules(|path| {
         tree.read_range(path, 0, 4)
             .is_ok_and(|head| plan::is_module_header(&head))
@@ -671,7 +772,8 @@ fn build_mode(
         .file_name
         .clone()
         .unwrap_or_else(|| content_id.clone());
-    std::fs::create_dir_all(&request.output_dir)?;
+    std::fs::create_dir_all(&request.output_dir)
+        .map_err(|e| crate::Error::Format(crate::finish::write_error(&request.output_dir, &e)))?;
     let final_path = request.output_dir.join(format!("{stem}.pkg"));
     let partial = request.output_dir.join(format!("{stem}.pkg.partial"));
     if final_path.exists() || partial.exists() {
@@ -692,7 +794,8 @@ fn build_mode(
                 .read(true)
                 .write(true)
                 .create_new(true)
-                .open(&partial)?;
+                .open(&partial)
+                .map_err(|e| crate::Error::Format(crate::finish::write_error(&partial, &e)))?;
             leftover.0 = Some(partial.clone());
             let mut read_range = |path: &str, offset: u64, len: usize| -> Result<Vec<u8>> {
                 if !sizes.contains_key(path) {
@@ -734,6 +837,17 @@ fn build_mode(
             };
             let idle = std::sync::atomic::AtomicBool::new(false);
             let cancel = control.cancel.unwrap_or(&idle);
+            // The package's size once compressed, exactly: the last word on whether it fits.
+            let found = std::cell::RefCell::new(Vec::<String>::new());
+            let size_check = |package: u64, index: u64| -> Result<()> {
+                let fit = fit_of(package, false);
+                if let Some(refusal) = fit.refusal {
+                    return format_err(refusal);
+                }
+                found.borrow_mut().extend(fit.note);
+                found.borrow_mut().extend(package_limit::index_note(index));
+                Ok(())
+            };
             let stream_request = stream::StreamRequest {
                 plan: &plan,
                 passcode: &request.passcode,
@@ -747,17 +861,21 @@ fn build_mode(
                 icon_png,
                 icon_dds,
                 extras,
-                playgo_chunks: request.playgo_chunks,
+                playgo_chunks,
                 kraken_spool: request.kraken.then(|| spool_for(&partial)),
                 level: request.level,
                 metadata_codec: request.metadata_codec,
+                size_check: Some(&size_check),
             };
             // A separate spool is only ever scratch, whatever happens to the build.
             let _spool = Leftover(match &stream_request.kraken_spool {
                 Some(stream::KrakenSpool::File(spool)) => Some(spool.clone()),
                 _ => None,
             });
-            stream::write_package(&mut file, &stream_request, &mut read_range, &mut p, cancel)?.size
+            let streamed =
+                stream::write_package(&mut file, &stream_request, &mut read_range, &mut p, cancel)?;
+            notes.extend(found.into_inner());
+            (streamed.size, streamed.layout_index)
         }
         Mode::InMemory => {
             if cancelled() {
@@ -833,12 +951,8 @@ fn build_mode(
 
             progress("writing the container");
             let outer_size = outer.image.len() as u64;
-            let playgo = crate::playgo::build(
-                &content_id,
-                &plan.mount_files(),
-                cnt_offset,
-                request.playgo_chunks,
-            )?;
+            let playgo =
+                crate::playgo::build(&content_id, &plan.mount_files(), cnt_offset, playgo_chunks)?;
             let cnt = cnt_write::write(&CntParams {
                 content_id: &content_id,
                 param_json: &param_json,
@@ -923,7 +1037,8 @@ fn build_mode(
                 let mut out = std::fs::OpenOptions::new()
                     .write(true)
                     .create_new(true)
-                    .open(&partial)?;
+                    .open(&partial)
+                    .map_err(|e| crate::Error::Format(crate::finish::write_error(&partial, &e)))?;
                 leftover.0 = Some(partial.clone());
                 out.write_all(&fih)?;
                 out.write_all(&outer.image)?;
@@ -931,9 +1046,17 @@ fn build_mode(
                 out.write_all(&si)?;
                 out.sync_all()?;
             }
-            cnt_offset + cnt.bytes.len() as u64 + si.len() as u64
+            let total = cnt_offset + cnt.bytes.len() as u64 + si.len() as u64;
+            notes.extend(fit_of(total, false).note);
+            notes.extend(package_limit::index_note(naps.len() as u64));
+            (total, naps.len() as u64)
         }
     };
+    let (written, layout_index) = written;
+    for note in notes {
+        progress(&format!("warning: {note}"));
+        warnings.push(note);
+    }
 
     enter(control, Stage::Verify);
     match control.sample {
@@ -951,25 +1074,46 @@ fn build_mode(
         }
     };
     // Stop ends the read-back as it does the write (a 155 GB package takes minutes to check).
-    let report = verify::verify_streaming_controlled(
+    let report = match verify::verify_streaming_controlled(
         &partial,
         &request.passcode,
         control.sample,
         control.cancel,
         &mut verify_bytes,
-    )?;
+    ) {
+        Ok(report) => report,
+        Err(e) => {
+            // Stopped by the user: the package goes, as it does when the write is stopped. A
+            // read-back that could not run (a read error, say) proves nothing against a package
+            // that took hours to write: it is kept, to be checked again (#1002).
+            let stopped = control
+                .cancel
+                .is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed));
+            if !stopped && verify::written_in_full(&partial) {
+                leftover.keep();
+                return format_err(format!(
+                    "the package was written but could not be checked ({e}). It is kept as {}: \
+                     check it again on the Convert screen",
+                    partial.display()
+                ));
+            }
+            return Err(e);
+        }
+    };
     if !report.ok() {
         return format_err(format!("the built package failed verification:\n{report}"));
     }
+    // Written and verified: from here the `.partial` is never removed. A rename that still
+    // fails after its retries leaves it for the user to rename, and so does a file that took
+    // the name while the package was being made (hours of work are not thrown away for it).
+    leftover.keep();
     if final_path.exists() {
-        return format_err(format!(
-            "output appeared during conversion: {}",
-            final_path.display()
+        return format_err(crate::finish::kept_message(
+            &partial,
+            &final_path,
+            &"a file with that name appeared during the conversion",
         ));
     }
-    // Written and verified: from here the `.partial` is never removed. A rename that still
-    // fails after its retries leaves it for the user to rename.
-    leftover.keep();
     if let Err(e) = crate::finish::rename(&partial, &final_path) {
         return format_err(crate::finish::kept_message(&partial, &final_path, &e));
     }
@@ -982,6 +1126,67 @@ fn build_mode(
         content_id,
         verify: report,
         warnings,
+        layout_index,
+    })
+}
+
+/// The name a build's `<name>.pkg.partial` gets once it is checked, or `None` for any other
+/// file name.
+pub fn final_name_of(partial: &Path) -> Option<PathBuf> {
+    let name = partial.file_name()?.to_str()?;
+    let cut = name.len().checked_sub(".partial".len())?;
+    let (stem, tail) = (name.get(..cut)?, name.get(cut..)?);
+    (tail.eq_ignore_ascii_case(".partial") && stem.to_ascii_lowercase().ends_with(".pkg"))
+        .then(|| partial.with_file_name(stem))
+}
+
+/// The last step of a build on its own: reads back a package that was written to its end but
+/// never checked (the build stopped during its read-back, #1002), and gives it its name. The
+/// file is never removed here, whatever the check finds: writing it again takes hours, and
+/// deleting it is the user's choice.
+pub fn finish_written(
+    partial: &Path,
+    passcode: &str,
+    sample: Option<u64>,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+    bytes: &mut dyn FnMut(u64, u64),
+) -> Result<BuildReport> {
+    let Some(final_path) = final_name_of(partial) else {
+        return format_err(format!(
+            "{} is not an unfinished package of a build",
+            partial.display()
+        ));
+    };
+    if !verify::written_in_full(partial) {
+        return format_err(format!(
+            "{} was not written to its end, so it cannot be checked and finished",
+            partial.display()
+        ));
+    }
+    if final_path.exists() {
+        return format_err(format!("{} already exists", final_path.display()));
+    }
+    let report = verify::verify_streaming_controlled(partial, passcode, sample, cancel, bytes)?;
+    if !report.ok() {
+        return format_err(format!(
+            "the package failed verification, and is kept as {}:\n{report}",
+            partial.display()
+        ));
+    }
+    if final_path.exists() {
+        return format_err(format!("{} already exists", final_path.display()));
+    }
+    if let Err(e) = crate::finish::rename(partial, &final_path) {
+        return format_err(crate::finish::kept_message(partial, &final_path, &e));
+    }
+    let size = std::fs::metadata(&final_path)?.len();
+    Ok(BuildReport {
+        path: final_path,
+        size,
+        content_id: report.content_id.clone(),
+        verify: report,
+        warnings: Vec::new(),
+        layout_index: 0,
     })
 }
 
@@ -1399,6 +1604,14 @@ pub struct Inspection {
     pub ps4_addon_data: Option<bool>,
     /// Inspected with an update merged in: what the merge is.
     pub ps4_merge: Option<crate::ps4_merge::MergeInfo>,
+    /// The add-on space (`acSizeInGib`) and size profile (`appSizeInGib`) the game's
+    /// `param.json` declares, which the console's size check counts
+    /// ([`crate::package_limit`]).
+    pub param_sizes: crate::package_limit::ParamSizes,
+    /// The package's layout index (`napsMetadataSize`) less its 8 bytes per 64 KiB of stored
+    /// image: add those for the package's size to get the whole, an estimate until it is built.
+    /// 0 for a source that isn't a PS5 game.
+    pub layout_index_fixed: u64,
 }
 
 impl Inspection {
@@ -1508,6 +1721,72 @@ fn probe_write_rate(dir: &Path, fill: &[u8]) -> Option<f64> {
     result.ok()
 }
 
+/// `wanted` blocks of the game (fewer for a small one), spread evenly through its files.
+fn sample_blocks(
+    tree: &mut dyn source::SourceTree,
+    files: &[SourceFile],
+    wanted: usize,
+) -> Result<Vec<Vec<u8>>> {
+    let total: u64 = files.iter().map(|f| f.size).sum();
+    let step = (total / wanted.max(1) as u64).max(1);
+    let mut blocks = Vec::new();
+    let (mut at, mut base) = (0u64, 0u64);
+    for f in files.iter().filter(|f| f.size > 0) {
+        while at < base + f.size && blocks.len() < wanted {
+            let offset = at - base;
+            let len = (f.size - offset).min(crate::kraken::BLOCK as u64) as usize;
+            blocks.push(tree.read_range(&f.path, offset, len)?);
+            at += step;
+        }
+        base += f.size;
+    }
+    Ok(blocks)
+}
+
+/// How far `level` shrinks the game, stored bytes over raw, from a sample of its blocks
+/// compressed on every thread the build gets. 1 when there is nothing to sample.
+fn sampled_ratio(
+    tree: &mut dyn source::SourceTree,
+    files: &[SourceFile],
+    level: crate::kraken::Level,
+) -> Result<f64> {
+    let threads = crate::workshop::workshop_threads().max(1);
+    let blocks = sample_blocks(tree, files, ESTIMATE_BLOCKS.max(threads * 4))?;
+    let raw: usize = blocks.iter().map(Vec::len).sum();
+    if raw == 0 {
+        return Ok(1.0);
+    }
+    let per = blocks.len().div_ceil(threads).max(1);
+    let stored: usize = std::thread::scope(|scope| {
+        let workers: Vec<_> = blocks
+            .chunks(per)
+            .map(|chunk| {
+                scope.spawn(move || {
+                    chunk
+                        .iter()
+                        .map(|b| {
+                            crate::kraken::encode_block_at(b, level)
+                                .iter()
+                                .map(|h| h.bytes().len())
+                                .sum::<usize>()
+                        })
+                        .sum::<usize>()
+                })
+            })
+            .collect();
+        // A worker that died counts as storing its blocks raw: the safe side for a size check.
+        workers
+            .into_iter()
+            .zip(blocks.chunks(per))
+            .map(|(w, chunk)| {
+                w.join()
+                    .unwrap_or_else(|_| chunk.iter().map(Vec::len).sum())
+            })
+            .sum()
+    });
+    Ok((stored as f64 / raw as f64).min(1.0))
+}
+
 /// Estimated package size and whole build time at each level. The size comes from a sample of
 /// the game's blocks, spread evenly through its files, compressed at every level. The time adds
 /// every stage: compression, bounded by the slower of the encoder (timed on all threads at
@@ -1515,7 +1794,7 @@ fn probe_write_rate(dir: &Path, fill: &[u8]) -> Option<f64> {
 /// the package's write and read-back at the output drive's measured speed (see
 /// [`build_seconds`]). Sizes are kept in level order (a slower level never shows larger).
 pub fn estimate(source_path: &Path, output_dir: Option<&Path>) -> Result<Estimates> {
-    use crate::kraken::{encode_block_at, Level, BLOCK};
+    use crate::kraken::{encode_block_at, Level};
     let mut tree = source::open(source_path)?;
     let files: Vec<SourceFile> = tree
         .files()
@@ -1529,19 +1808,7 @@ pub fn estimate(source_path: &Path, output_dir: Option<&Path>) -> Result<Estimat
     }
     // What the build's pool will get, "use less of this computer" included.
     let threads = crate::workshop::workshop_threads();
-    let wanted = ESTIMATE_BLOCKS.max(threads * 4);
-    let step = (total / wanted as u64).max(1);
-    let mut blocks = Vec::new();
-    let (mut at, mut base) = (0u64, 0u64);
-    for f in &files {
-        while at < base + f.size && blocks.len() < wanted {
-            let offset = at - base;
-            let len = (f.size - offset).min(BLOCK as u64) as usize;
-            blocks.push(tree.read_range(&f.path, offset, len)?);
-            at += step;
-        }
-        base += f.size;
-    }
+    let blocks = sample_blocks(tree.as_mut(), &files, ESTIMATE_BLOCKS.max(threads * 4))?;
     let read_rate = probe_read_rate(tree.as_mut(), &files)?.unwrap_or(f64::INFINITY);
     let raw: usize = blocks.iter().map(Vec::len).sum();
     // Every thread at once, timed by the wall clock: what the build's pool actually gets.
@@ -1639,6 +1906,8 @@ fn licence_only(source_path: &Path, info: &crate::ps4_pkg::Ps4Info) -> Inspectio
         ps4_title_id: Some(info.title_id()),
         ps4_addon_data: Some(false),
         ps4_merge: None,
+        param_sizes: Default::default(),
+        layout_index_fixed: 0,
     }
 }
 
@@ -1740,6 +2009,13 @@ pub fn inspect_with_update(
     } else {
         estimate_size(&plan::build(&files)?)?
     };
+    // The block layout a package build plans, with no stored image: only the image's own digests
+    // are left to add.
+    let layout_index_fixed = if files.is_empty() || ps4_game {
+        0
+    } else {
+        crate::package_limit::layout_index_bytes(&plan::build_with(&files, true)?, 0)
+    };
     let ps4_title_id = ps4_kind.map(|_| match &peeked {
         Some(p) if merge.is_none() => p.title_id(),
         _ => sfo_text("TITLE_ID").unwrap_or_default(),
@@ -1766,5 +2042,7 @@ pub fn inspect_with_update(
         ps4_title_id,
         ps4_addon_data: (ps4_kind == Some(Ps4Kind::Addon)).then_some(true),
         ps4_merge: merge,
+        param_sizes: crate::package_limit::param_sizes(&param),
+        layout_index_fixed,
     })
 }

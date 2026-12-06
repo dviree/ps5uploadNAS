@@ -65,6 +65,8 @@ pub struct Analysis {
     pub checks_host: bool,
     /// Calls `local_allowed` somewhere on its way.
     pub checks_peer: bool,
+    /// Calls the engine's "friends playing" guard (`together_guard::check`) on its way.
+    pub friends_guard: bool,
 }
 
 fn generic_args(segment: &syn::PathSegment) -> Vec<&Type> {
@@ -738,6 +740,15 @@ impl<'ast> Visit<'ast> for BodyScan<'_, '_> {
         if let Some(status) = status_of_path(&expr) {
             self.out.statuses.insert(status);
         }
+        let segments: Vec<String> = path
+            .path
+            .segments
+            .iter()
+            .map(|s| s.ident.to_string())
+            .collect();
+        if segments.ends_with(&["together_guard".to_string(), "check".to_string()]) {
+            self.out.friends_guard = true;
+        }
         match last_name(&expr).as_deref() {
             Some("host_is_local") => self.out.checks_host = true,
             Some("local_allowed") => self.out.checks_peer = true,
@@ -796,7 +807,9 @@ fn json_type_in(ty: &Type) -> Option<Type> {
     }
 }
 
-const SKIP_HELPERS: &[&str] = &["json_err"];
+/// Error answers: their bodies are not the route's answer (`payload_error`: `{ error, code? }`,
+/// api_types.rs in the engine).
+const SKIP_HELPERS: &[&str] = &["json_err", "payload_error"];
 
 /// Reads a handler: the function's, or the closure's and the function it forwards to.
 pub fn analyze<'a>(index: &'a Index, schemas: &mut Schemas<'a>, handler: &Handler) -> Analysis {

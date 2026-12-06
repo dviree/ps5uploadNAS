@@ -1,37 +1,30 @@
 name: Bug report
-description: Something in PS5Upload isn't working (for Remote Play, Play Together and installs there are forms of their own)
+description: Something in PS5Upload isn't working (for Remote Play, Play Rooms, PS5Upload Play and installs there are forms of their own)
 labels: ["bug"]
 body:
   - type: markdown
     attributes:
       value: |
-        Thanks for reporting! The fastest way to a fix: open **Bug Report** in the app's sidebar, press the button, and drag the zip it saves into this issue. It has the logs and your setup, and nothing private (no keys or passwords).
-  - type: dropdown
+        We can only look into reports that have **the bug report zip, a screenshot, or log lines**, plus your **PS5Upload version**. A report without them is **closed automatically** with a note on what to add, and **reopens by itself** once you add any of them in a comment: nobody has judged the bug yet.
+
+        **How to get the bug report zip** (it has the logs and your setup, and nothing private: no keys or passwords):
+        1. Open PS5Upload on the computer or phone where the problem happened, right after it happened.
+        2. Open **Bug Report** (in the sidebar; on a phone, **More › Bug report**) and press **Create report**. On a phone the zip goes to the Downloads folder (iPhone: Files › On My iPhone › PS5Upload).
+        3. Drag the zip into the **Bug report zip or screenshots** box below.
+
+        If the app won't open, or the problem is on the PS5's own screen, attach a screenshot or a phone photo that shows the error instead (Windows `Win+Shift+S`, macOS `Shift+Cmd+4`).
+  - type: input
     id: area
     attributes:
       label: Where in the app?
-      options:
-        - Connecting to the PS5 / the helper payload
-        - Games library / launching / stopping games
-        - Files (browse, copy, move, delete, mount)
-        - Saves (backup, restore, copy)
-        - Payloads (send, autoload, updates, Payload Manager)
-        - Cheats
-        - Console page on the PS5 (PS5Upload tile)
-        - Hardware / temperatures / fan / power
-        - Tailscale
-        - Web UI (browser)
-        - Phone app (Android / iOS)
-        - AI agents (MCP)
-        - Settings / updates / language
-        - Something else
+      description: "One of: Connecting to the PS5 / the helper payload · Games library / launching / stopping games · Files (browse, copy, move, delete, mount) · Saves (backup, restore, copy) · Payloads (send, autoload, updates, Payload Manager) · Cheats · Console page on the PS5 (PS5Upload tile) · Minion queue (copies and installs on the PS5) · Play Room · PS5Upload Play (on the PS5) · Chat & voice · USB network adapter · Save sync · Hardware / temperatures / fan / power · Tailscale · Web UI (browser) · Phone app (Android / iOS) · AI agents (MCP) · Settings / updates / language · Something else"
     validations:
       required: true
   - type: textarea
     id: what-happened
     attributes:
       label: What happened, and what did you expect?
-      description: Include any error message or code exactly as shown (e.g. 0x80B2116F). A screenshot helps.
+      description: Include any error message or code exactly as shown (e.g. 0x80B2116F).
       placeholder: "When I ..., I expected ..., but ..."
     validations:
       required: true
@@ -40,46 +33,35 @@ body:
     attributes:
       label: Steps to make it happen again
       placeholder: "1. ...\n2. ...\n3. ..."
-  - type: dropdown
+  - type: input
     id: frequency
     attributes:
       label: How often?
-      options:
-        - Every time
-        - Sometimes
-        - Once
+      description: "One of: Every time · Sometimes · Once"
+  - type: input
+    id: started
+    attributes:
+      label: When did it start?
+      description: "One of: After updating the app · After a firmware update · Always · Don't know"
   - type: input
     id: version
     attributes:
       label: PS5Upload version
-      placeholder: "e.g. 12.0.0 (Help › About)"
+      placeholder: "e.g. 13.0.4 (Help › About)"
     validations:
       required: true
-  - type: dropdown
+  - type: input
     id: platform
     attributes:
       label: The app runs on
-      options:
-        - macOS (Apple Silicon)
-        - macOS (Intel)
-        - Windows (x64)
-        - Windows (ARM64)
-        - Linux (x64)
-        - Linux (ARM64)
-        - Android
-        - iOS / iPadOS
-        - Browser (web UI or Docker engine)
+      description: "One of: macOS (Apple Silicon) · macOS (Intel) · Windows (x64) · Windows (ARM64) · Linux (x64) · Linux (ARM64) · Android · iOS / iPadOS · Browser (web UI or Docker engine)"
     validations:
       required: true
-  - type: dropdown
+  - type: input
     id: model
     attributes:
       label: PS5 model
-      options:
-        - PS5 (original / "phat")
-        - PS5 Slim
-        - PS5 Pro
-        - Not sure
+      description: "One of: PS5 (original / \"phat\") · PS5 Slim · PS5 Pro · Not sure"
   - type: input
     id: firmware
     attributes:
@@ -91,8 +73,16 @@ body:
       label: Other payloads running on the PS5
       description: How you jailbroke, and anything else loaded (kstuff, etaHEN, ShadowMount+, Payload Manager, ftpsrv, ...), with versions if you know them.
   - type: textarea
+    id: report-zip
+    attributes:
+      label: Bug report zip or screenshots
+      description: "Required: an issue without the zip, log lines or a screenshot is closed automatically until you add one, and then reopens by itself. Drag the zip from the app's Bug Report page here (the app can't attach it for you). Can't make the zip? Drop screenshots or a phone photo of the error, and the file from Activity & Logs › Logs › Download."
+      placeholder: "Drag the zip or the screenshots here"
+    validations:
+      required: true
+  - type: textarea
     id: logs
     attributes:
-      label: Logs (if you have no bug report zip)
-      description: The error and a few lines around it from Activity & Logs.
+      label: Logs (optional)
+      description: Extra log lines, if you want to point at something.
       render: shell

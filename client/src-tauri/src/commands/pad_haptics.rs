@@ -4,13 +4,13 @@
 //! than rumble levels: the engine passes on 10 ms frames of 3 kHz stereo s16le PCM (rp_stream
 //! `StreamSink::haptics`), the page hands each to `pad_haptics_push`, and they are played on
 //! the controller's own USB audio device, whose channels 3 and 4 are the left and right
-//! actuators (1 and 2 are its speaker and headphones, left silent). As chiaki-ng does
-//! (`StreamSession::PushHapticsFrame`): stereo → 4 channels, 3 kHz → 48 kHz.
+//! actuators (1 and 2 are its speaker and headphones, left silent): stereo → 4 channels,
+//! 3 kHz → 48 kHz.
 //!
 //! Over Bluetooth the pad has no audio device (its haptics travel in vendor reports nobody has
 //! documented), and a Mac shows the USB device as stereo until it is set to 4 channels in
 //! Audio MIDI Setup; then no stream opens here, `pad_haptics_push` answers false, and the page
-//! turns the haptics into rumble instead (lib/dualSense.ts), as chiaki-ng does.
+//! turns the haptics into rumble instead (lib/dualSense.ts).
 
 // The HID and audio sides are desktop-only; on a phone only the commands' answers remain.
 #![cfg_attr(any(target_os = "android", target_os = "ios"), allow(dead_code))]
@@ -29,7 +29,7 @@ const PREFILL: usize = OUT_RATE as usize / 50;
 const MAX_QUEUED: usize = OUT_RATE as usize / 12;
 
 /// Names the controller's audio device goes by: "DualSense Wireless Controller" on macOS and
-/// Windows, "Wireless Controller" (ALSA's card) on Linux (chiaki DUALSENSE_AUDIO_DEVICE_NEEDLE).
+/// Windows, "Wireless Controller" (ALSA's card) on Linux.
 const NEEDLES: [&str; 2] = ["DualSense", "Wireless Controller"];
 
 pub fn is_dualsense_audio(name: &str) -> bool {
@@ -197,7 +197,7 @@ mod output {
             if e.kind() == cpal::ErrorKind::Xrun {
                 return;
             }
-            eprintln!("[pad-haptics] stream error: {e}");
+            crate::commands::pad_dualsense::note(&format!("[pad-haptics] stream error: {e}"));
             stop.store(true, Ordering::Relaxed);
         };
         fn cb<T: cpal::Sample + cpal::FromSample<f32>>(
@@ -220,7 +220,10 @@ mod output {
         match s {
             Ok(s) => s.play().ok().map(|_| s),
             Err(e) => {
-                eprintln!("[pad-haptics] cannot open {}: {e}", device_name(d));
+                crate::commands::pad_dualsense::note(&format!(
+                    "[pad-haptics] cannot open {}: {e}",
+                    device_name(d)
+                ));
                 None
             }
         }
@@ -231,11 +234,13 @@ mod output {
             .into_iter()
             .find_map(|d| build(&d, stop.clone()).map(|s| (s, device_name(&d))));
         let Some((stream, name)) = stream else {
-            eprintln!("[pad-haptics] no DualSense audio device with 4 channels at 48 kHz");
+            crate::commands::pad_dualsense::note(
+                "[pad-haptics] no DualSense audio device with 4 channels at 48 kHz",
+            );
             STATE.store(CLOSED, Ordering::Relaxed);
             return;
         };
-        eprintln!("[pad-haptics] playing haptics on {name}");
+        crate::commands::pad_dualsense::note(&format!("[pad-haptics] playing haptics on {name}"));
         STATE.store(PLAYING, Ordering::Relaxed);
         while !stop.load(Ordering::Relaxed) {
             std::thread::sleep(Duration::from_millis(100));
@@ -258,7 +263,9 @@ mod output {
                 .name("pad-haptics".into())
                 .spawn(move || run(stop));
             if let Err(e) = spawned {
-                eprintln!("[pad-haptics] could not start: {e}");
+                crate::commands::pad_dualsense::note(&format!(
+                    "[pad-haptics] could not start: {e}"
+                ));
                 STATE.store(CLOSED, Ordering::Relaxed);
                 *cur = None;
             }
@@ -305,6 +312,12 @@ pub fn pad_haptics_set(on: bool) -> bool {
 /// pad's stream is still opening); false tells the page to make rumble of it instead.
 #[tauri::command]
 pub fn pad_haptics_push(pcm: Vec<u8>) -> bool {
+    let played = push(&pcm);
+    crate::commands::pad_dualsense::count_haptics(played);
+    played
+}
+
+fn push(pcm: &[u8]) -> bool {
     match STATE.load(Ordering::Relaxed) {
         PLAYING => {}
         OPENING => return true,
@@ -315,7 +328,7 @@ pub fn pad_haptics_push(pcm: Vec<u8>) -> bool {
         return true;
     }
     if let Some(q) = QUEUE.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
-        q.push(&pcm);
+        q.push(pcm);
     }
     true
 }

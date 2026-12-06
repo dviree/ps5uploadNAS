@@ -11,15 +11,16 @@ import { writeClipboard } from "../lib/clipboard";
 import { safeGetItem, safeSetItem } from "../lib/safeStorage";
 import { pushNotification } from "../state/notifications";
 import { trStatic } from "../lib/trStatic";
+import { readFriendsNow } from "../lib/friendsGuard";
+import { friendsList } from "./FriendsGuard";
+import { useLangStore } from "../state/lang";
+import type { EngineUpdateCheck } from "../api/generated/engine";
 
-/** What the engine says about a newer release (engine_update.rs). */
-export interface EngineUpdate {
-  current: string;
-  latest?: string;
-  available: boolean;
-  notes?: string;
-  docker: boolean;
-}
+/** What the engine says about a newer release (`GET /api/engine/update`, generated from the
+ *  engine's `EngineUpdateCheck`). An older engine leaves out `friends_playing` (who plays through a
+ *  Play Room now: updating ends their game). */
+export type EngineUpdate = Omit<EngineUpdateCheck, "friends_playing"> &
+  Partial<Pick<EngineUpdateCheck, "friends_playing">>;
 
 /** What a Docker user runs to update: in the folder of their compose file. Pulling leaves the
  * replaced image behind (~170 MB a release), so the last step removes this app's images that no
@@ -94,10 +95,22 @@ export function WebUpdateHowTo({
   onClose: () => void;
 }) {
   const tr = useTr();
+  const lang = useLangStore((s) => s.lang);
   const [copied, setCopied] = useState(false);
+  const playing = readFriendsNow(update);
+  const who = friendsList(playing.friends, lang, tr("room_friends_generic", undefined, "Friends"));
   return (
     <Modal open onClose={onClose} title={tr("whats_new_in", { version }, `What's new in v${version}`)} size="xl">
       <div className="max-h-[60vh] overflow-auto p-4 text-sm">
+        {playing.friends.length > 0 && (
+          <p className="mb-3 text-[var(--color-warn)]" data-testid="web-update-friends">
+            {tr(
+              "web_update_friends",
+              { who },
+              `${who} are playing on your PS5 now. Updating restarts PS5Upload and ends their game; they can join again after.`,
+            )}
+          </p>
+        )}
         <div className="mb-4 rounded-[var(--radius-card)] border border-[var(--color-border)] p-3">
           {update?.docker ? (
             <>

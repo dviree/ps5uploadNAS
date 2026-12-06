@@ -103,7 +103,10 @@ class FakeSocket {
   constructor(readonly url: string) {
     sockets.push(this);
   }
-  send() {}
+  sent: unknown[] = [];
+  send(m: unknown) {
+    this.sent.push(m);
+  }
   close() {
     this.readyState = 3;
     setTimeout(() => this.onclose?.(), 0);
@@ -324,6 +327,39 @@ describe("RemotePlayStream at its end", () => {
     await flush();
   });
 
+  it("says the stream's own PS5 user is in use on the console, when the engine says (#1041)", async () => {
+    const a = await opened();
+    a.ws.onmessage?.({ data: JSON.stringify({ stage: "ended", reason: "Server shutting down", same_user: "picked" }) });
+    expect(a.errors).toEqual([{ code: "console_ended", detail: "Server shutting down", sameUser: "picked" }]);
+    a.s.stop();
+    await flush();
+    // A word the page doesn't know (a newer engine): nothing claimed.
+    const b = await opened();
+    b.ws.onmessage?.({ data: JSON.stringify({ stage: "ended", reason: "Server shutting down", same_user: "maybe" }) });
+    expect(b.errors).toEqual([{ code: "console_ended", detail: "Server shutting down" }]);
+    b.s.stop();
+    await flush();
+    // A Play Together player explains it: that wins.
+    const c = await opened();
+    c.ws.onmessage?.({
+      data: JSON.stringify({ stage: "ended", reason: "Server shutting down", guest_picked: 2, same_user: "in_front" }),
+    });
+    expect(c.errors).toEqual([{ code: "console_ended", detail: "Server shutting down", guestPicked: 2 }]);
+    c.s.stop();
+    await flush();
+  });
+
+  it("sends the paired user's account with the start only when it is known (#1041)", async () => {
+    const a = await opened({ ...options(), accountId: "AAAAAAAAAAE=" });
+    expect(JSON.parse(a.ws.sent[0] as string).account_id).toBe("AAAAAAAAAAE=");
+    a.s.stop();
+    await flush();
+    const b = await opened();
+    expect("account_id" in JSON.parse(b.ws.sent[0] as string)).toBe(false);
+    b.s.stop();
+    await flush();
+  });
+
   it("names the Play Together player who took the stream's user, when the engine says", async () => {
     const a = await opened();
     a.ws.onmessage?.({ data: JSON.stringify({ stage: "ended", reason: "Server shutting down", guest_picked: 2 }) });
@@ -355,6 +391,188 @@ describe("RemotePlayStream at its end", () => {
     a.ws.onmessage?.({ data: JSON.stringify({ stage: "error", code: "other", error: "handshake failed" }) });
     expect(a.errors).toEqual([]);
     await flush();
+  });
+
+  // The console's controller effects, for a bug report (#1009, #1013).
+  it("records the controller effects that came, were passed on, and reached the pad", async () => {
+    const { rpClientSessions } = await import("./rpClientSessions");
+    const sink = { triggers: vi.fn(), intensity: vi.fn(), haptics: vi.fn(), rumble: vi.fn(async () => true) };
+    const a = await opened({
+      ...options(),
+      dualSense: sink,
+      gamepads: () => [],
+      padStats: async () => ({ pad_opens: 6, pad_lost: 5, triggers_written: 3, rumble_written: 1 }),
+    });
+    const effect = [0x21, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
+    a.ws.onmessage?.({ data: JSON.stringify({ triggers: { left: effect, right: effect } }) });
+    a.ws.onmessage?.({ data: JSON.stringify({ triggers: { left: effect, right: effect } }) });
+    a.ws.onmessage?.({ data: JSON.stringify({ ds_intensity: [1, 2] }) });
+    a.ws.onmessage?.({ data: JSON.stringify({ rumble: [10, 20] }) });
+    expect(sink.triggers).toHaveBeenCalledTimes(2);
+    expect(sink.intensity).toHaveBeenCalledWith(1, 2);
+    // #1009: in DualSense mode the rumble goes to the app's HID writer, not the browser.
+    expect(sink.rumble).toHaveBeenCalledWith(10, 20);
+    a.s.stop();
+    a.ws.onmessage?.({ data: JSON.stringify({ stage: "ended", reason: "Client stopped" }) });
+    await flush();
+    expect(a.o.phases[a.o.phases.length - 1]).toBe("ended");
+    // The end stops the motors.
+    expect(sink.rumble).toHaveBeenLastCalledWith(0, 0);
+    const all = rpClientSessions();
+    expect(all[all.length - 1].pad_feedback).toEqual({
+      dualsense: true,
+      rumble_received: 1,
+      rumble_played: 1,
+      rumble_hid: 1,
+      rumble_browser: 0,
+      rumble_none: 0,
+      rumble_pads: 0,
+      rumble_actuators: 0,
+      triggers_received: 2,
+      intensity_received: 1,
+      haptics_received: 0,
+      light_received: 0,
+      light_sent: 0,
+      native: { pad_opens: 6, pad_lost: 5, triggers_written: 3, rumble_written: 1 },
+    });
+  });
+
+  it("#1009: rumble the app could not write goes to the browser's vibration, and is counted only where it went", async () => {
+    const { rpClientSessions } = await import("./rpClientSessions");
+    const played: unknown[] = [];
+    const pad = { id: "Wireless Controller", vibrationActuator: { playEffect: (...x: unknown[]) => played.push(x), reset: vi.fn() } } as unknown as Gamepad;
+    let pads: (Gamepad | null)[] = [pad];
+    const sink = { triggers: vi.fn(), intensity: vi.fn(), haptics: vi.fn(), rumble: vi.fn(async () => false) };
+    const a = await opened({ ...options(), dualSense: sink, gamepads: () => pads, padStats: async () => ({}) });
+    a.ws.onmessage?.({ data: JSON.stringify({ rumble: [200, 0] }) });
+    await flush();
+    expect(played).toHaveLength(1);
+    // No pad that can vibrate: nowhere, and not counted as played.
+    pads = [{ id: "Other", vibrationActuator: null } as unknown as Gamepad];
+    a.ws.onmessage?.({ data: JSON.stringify({ rumble: [100, 0] }) });
+    await flush();
+    a.s.stop();
+    a.ws.onmessage?.({ data: JSON.stringify({ stage: "ended", reason: "Client stopped" }) });
+    await flush();
+    const all = rpClientSessions();
+    const fed = all[all.length - 1]?.pad_feedback;
+    expect(fed).toMatchObject({ rumble_received: 2, rumble_played: 1, rumble_hid: 0, rumble_browser: 1, rumble_none: 1, rumble_pads: 1, rumble_actuators: 1 });
+  });
+
+  it("#1009: the motors stop when the window is left and when the picture here is turned off", async () => {
+    const sink = { triggers: vi.fn(), intensity: vi.fn(), haptics: vi.fn(), rumble: vi.fn(async () => true) };
+    const a = await opened({ ...options(), dualSense: sink, gamepads: () => [] });
+    a.ws.onmessage?.({ data: JSON.stringify({ rumble: [255, 255] }) });
+    window.dispatchEvent(new Event("blur"));
+    expect(sink.rumble).toHaveBeenLastCalledWith(0, 0);
+    // Nothing runs: leaving again sends nothing more.
+    const n = sink.rumble.mock.calls.length;
+    window.dispatchEvent(new Event("blur"));
+    expect(sink.rumble.mock.calls.length).toBe(n);
+    a.ws.onmessage?.({ data: JSON.stringify({ rumble: [50, 60] }) });
+    a.s.setPictureHere(false);
+    expect(sink.rumble).toHaveBeenLastCalledWith(0, 0);
+    // Paused here: the console's rumble is not played.
+    a.ws.onmessage?.({ data: JSON.stringify({ rumble: [70, 80] }) });
+    expect(sink.rumble).not.toHaveBeenCalledWith(70, 80);
+    a.s.stop();
+    await flush();
+  });
+
+  // #1009 (Windows): the session began with no DualSense (so no DualSense mode), the pad showed
+  // up a minute later, the web view gave it no vibration, and 8405 rumble levels went nowhere.
+  it("#1009: without DualSense mode, rumble reaches a DualSense the app opened after the start", async () => {
+    const { rpClientSessions } = await import("./rpClientSessions");
+    const mute = { id: "DualSense Wireless Controller (STANDARD GAMEPAD Vendor: 054c)", vibrationActuator: null } as unknown as Gamepad;
+    let pads: (Gamepad | null)[] = [];
+    // The app's writer: no DualSense open yet, then one opened.
+    let open = false;
+    const padRumble = { rumble: vi.fn(async () => open) };
+    const a = await opened({ ...options(), padRumble, gamepads: () => pads, padStats: async () => ({}) });
+    // Not DualSense mode: the console is not told the pad is one.
+    expect("dualsense" in JSON.parse(a.ws.sent[0] as string)).toBe(false);
+    a.ws.onmessage?.({ data: JSON.stringify({ rumble: [200, 0] }) });
+    await flush();
+    // The pad shows up: the browser sees it with no motors, the app opens it.
+    pads = [mute];
+    open = true;
+    a.ws.onmessage?.({ data: JSON.stringify({ rumble: [150, 30] }) });
+    await flush();
+    expect(padRumble.rumble).toHaveBeenCalledWith(150, 30);
+    // The pad goes away again: back to "nowhere", not latched either way.
+    open = false;
+    a.ws.onmessage?.({ data: JSON.stringify({ rumble: [100, 0] }) });
+    await flush();
+    a.s.stop();
+    a.ws.onmessage?.({ data: JSON.stringify({ stage: "ended", reason: "Client stopped" }) });
+    await flush();
+    const all = rpClientSessions();
+    expect(all[all.length - 1]?.pad_feedback).toMatchObject({
+      dualsense: false,
+      rumble_received: 3,
+      rumble_played: 1,
+      rumble_hid: 1,
+      rumble_browser: 0,
+      rumble_none: 2,
+    });
+  });
+
+  it("records a session without DualSense mode, and rumble held back by vibration being off", async () => {
+    const { rpClientSessions } = await import("./rpClientSessions");
+    const a = await opened({ ...options(), gamepads: () => [], rumble: () => false });
+    a.ws.onmessage?.({ data: JSON.stringify({ rumble: [10, 20] }) });
+    a.s.stop();
+    a.ws.onmessage?.({ data: JSON.stringify({ stage: "ended", reason: "Client stopped" }) });
+    await flush();
+    const all = rpClientSessions();
+    expect(all[all.length - 1].pad_feedback).toEqual({
+      dualsense: false,
+      rumble_received: 1,
+      rumble_played: 0,
+      rumble_hid: 0,
+      rumble_browser: 0,
+      rumble_none: 0,
+      triggers_received: 0,
+      intensity_received: 0,
+      haptics_received: 0,
+      light_received: 0,
+      light_sent: 0,
+    });
+  });
+
+  // #1013: the console sent ~68k light-bar colours in one session and the pad never lit up.
+  it("#1013: the console's light-bar colour goes to the app's writer, changes only, and is recorded", async () => {
+    const { rpClientSessions } = await import("./rpClientSessions");
+    // The app's writer, which takes only a change (lib/dualSense.ts PadLight, tested there).
+    let last = "";
+    const handed: number[][] = [];
+    const padLight = {
+      light: vi.fn((c: readonly number[]) => {
+        if (c.join() === last) return false;
+        last = c.join();
+        handed.push([...c]);
+        return true;
+      }),
+    };
+    const shown: number[][] = [];
+    const a = await opened({ ...options(), padLight, gamepads: () => [], onLight: (c) => shown.push(c) });
+    for (let i = 0; i < 50; i++) a.ws.onmessage?.({ data: JSON.stringify({ light: [0, 0, 64] }) });
+    a.ws.onmessage?.({ data: JSON.stringify({ light: [255, 16, 0] }) });
+    // Paused here: the controller is not played here, so the pad is not lit either.
+    a.s.setPictureHere(false);
+    a.ws.onmessage?.({ data: JSON.stringify({ light: [1, 2, 3] }) });
+    expect(padLight.light).toHaveBeenCalledTimes(51);
+    expect(handed).toEqual([
+      [0, 0, 64],
+      [255, 16, 0],
+    ]);
+    // The screen still shows each one.
+    expect(shown.length).toBe(52);
+    a.s.stop();
+    a.ws.onmessage?.({ data: JSON.stringify({ stage: "ended", reason: "Client stopped" }) });
+    await flush();
+    const all = rpClientSessions();
+    expect(all[all.length - 1]?.pad_feedback).toMatchObject({ light_received: 52, light_sent: 2, light_last: "#010203" });
   });
 
   it("asks the engine for the chosen bitrate, and for nothing on Auto", async () => {
@@ -394,6 +612,38 @@ describe("RemotePlayStream at its end", () => {
     expect(sent.filter((m) => m.includes('"pad"'))).toHaveLength(2);
     s.stop();
     await flush();
+  });
+
+  it("a PS tap let go before it went out is still sent, then let go a moment later", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+    try {
+      const sent: string[] = [];
+      const o = options();
+      let buttons = 32768;
+      o.readPad = () => ({ buttons, l2: 0, r2: 0, lx: 0, ly: 0, rx: 0, ry: 0 });
+      const s = new RemotePlayStream(o);
+      await s.start();
+      const ws = sockets[0] as unknown as { readyState: number; send: (m: string) => void };
+      ws.readyState = 1;
+      ws.send = (m) => sent.push(m);
+      vi.stubGlobal("WebSocket", Object.assign(FakeSocket, { OPEN: 1 }));
+      const pads = () => sent.filter((m) => m.includes('"pad"')).map((m) => (JSON.parse(m) as { pad: { buttons: number } }).pad.buttons);
+      s.sendPad();
+      expect(pads()).toEqual([32768]);
+      // Up again 2 ms later: PS stays down a moment, nothing new goes out.
+      vi.advanceTimersByTime(2);
+      buttons = 0;
+      s.sendPad();
+      expect(pads()).toEqual([32768]);
+      // The latch lets go by itself (no frame needed).
+      vi.advanceTimersByTime(200);
+      expect(pads()).toEqual([32768, 0]);
+      vi.useRealTimers();
+      s.stop();
+      await flush();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("lets go when the page goes to the background, where no frame will read the pad", async () => {
@@ -502,6 +752,22 @@ describe("the picture on this device", () => {
     s.stop();
     ws.close();
     await flush();
+  });
+
+  it("on again after the stream ended opens nothing", async () => {
+    const heard: boolean[] = [];
+    const { s, ws } = await started({ ...options(), onPictureHere: (on) => heard.push(on) });
+    s.setPictureHere(false);
+    expect(ctxs).toHaveLength(1);
+    s.stop();
+    ws.close();
+    await flush();
+    heard.length = 0;
+    s.setPictureHere(true);
+    expect(ctxs).toHaveLength(1);
+    expect(internals(s).ticking).toBe(false);
+    expect(s.pictureHere).toBe(false);
+    expect(heard).toEqual([]);
   });
 
   it("starts off when asked, with no sound made, and says so in the start message", async () => {
@@ -792,5 +1058,116 @@ describe("RemotePlayStream with a decoder that never shows a picture (#683)", ()
     expect(onHevcFailed).toHaveBeenCalledTimes(1);
     expect(errors).toEqual([]);
     expect(o.phases[o.phases.length - 1]).toBe("ended");
+  });
+});
+
+// #996: the page skipped to the next keyframe (up to a second of frozen picture) the moment the
+// decoder had more than a couple of frames waiting. A page held up for a few frames hands them
+// over in one go, and a decoder that keeps up has worked through them a moment later.
+describe("RemotePlayStream with frames waiting in its decoder (#996)", () => {
+  const DELTA = new Uint8Array([0, 0, 0, 1, 0x41, 0x9a]);
+  const KEY = new Uint8Array([0, 0, 0, 1, 0x65, 0x88]);
+  const FRAME_MS = 1000 / 60;
+
+  /** A stream whose decoder is a fake with a queue the test sets, on a clock the test moves. */
+  const playing = async () => {
+    vi.stubGlobal(
+      "EncodedVideoChunk",
+      class {
+        constructor(readonly init: { type: string; timestamp: number }) {}
+      },
+    );
+    const clock = { now: 1000 };
+    const s = new RemotePlayStream({ ...options(), lowLatency: true });
+    await s.start();
+    const ws = sockets[sockets.length - 1] as unknown as { send: (m: string) => void; onopen?: () => void };
+    const sent: string[] = [];
+    ws.send = (m) => sent.push(m);
+    ws.onopen?.();
+    const spy = vi.spyOn(performance, "now").mockImplementation(() => clock.now);
+    const fed: string[] = [];
+    const decoder = { state: "configured", decodeQueueSize: 0, decode: (c: { init: { type: string } }) => fed.push(c.init.type), close() {} };
+    const inner = s as unknown as {
+      video: unknown;
+      sawKey: boolean;
+      behindSkips: number;
+      behindFrames: number;
+      backlog?: { avoided: number };
+      onVideo: (kind: number, payload: Uint8Array, recv: number, engineAt: number) => void;
+    };
+    inner.video = decoder;
+    inner.sawKey = true;
+    /** One frame arrives `afterMs` later, with `queue` frames waiting in the decoder. */
+    const frame = (queue: number, afterMs = FRAME_MS, payload = DELTA) => {
+      clock.now += afterMs;
+      decoder.decodeQueueSize = queue;
+      inner.onVideo(1, payload, clock.now, NaN);
+    };
+    const keyframesAsked = () => sent.filter((m) => m.includes('"keyframe"')).length;
+    const end = async () => {
+      spy.mockRestore();
+      s.stop();
+      await flush();
+    };
+    return { inner, fed, frame, keyframesAsked, end };
+  };
+
+  it("decodes a burst the decoder works through, with no skip", async () => {
+    const p = await playing();
+    p.frame(0);
+    // The page was held up for 100 ms: the six frames that waited arrive together.
+    p.frame(1, 100);
+    for (const q of [2, 3, 4, 5, 6]) p.frame(q, 0);
+    // The decoder has time to spare and empties its queue over the next frames.
+    for (const q of [5, 4, 3, 2, 1, 0]) p.frame(q);
+    expect(p.inner.behindSkips).toBe(0);
+    expect(p.inner.behindFrames).toBe(0);
+    expect(p.fed).toHaveLength(13);
+    expect(p.keyframesAsked()).toBe(0);
+    expect(p.inner.backlog?.avoided).toBe(1);
+    await p.end();
+  });
+
+  it("still skips to a keyframe when the decoder stays behind", async () => {
+    const p = await playing();
+    p.frame(0);
+    // Too slow: the queue never comes back under the limit. A quarter of a second is enough.
+    for (let i = 0; i < 15; i++) p.frame(5);
+    expect(p.inner.behindSkips).toBe(1);
+    expect(p.keyframesAsked()).toBeGreaterThanOrEqual(1);
+    expect(p.inner.sawKey).toBe(false);
+    const fedBefore = p.fed.length;
+    expect(fedBefore).toBeLessThan(16);
+    // Nothing more goes in until the keyframe; then the stream is back.
+    p.frame(1);
+    expect(p.fed).toHaveLength(fedBefore);
+    expect(p.inner.behindFrames).toBeGreaterThan(0);
+    p.frame(0, FRAME_MS, KEY);
+    expect(p.fed[p.fed.length - 1]).toBe("key");
+    expect(p.inner.behindSkips).toBe(1);
+    expect(p.inner.backlog?.avoided).toBe(0);
+    await p.end();
+  });
+
+  it("skips at once when half a second of frames is waiting", async () => {
+    const p = await playing();
+    p.frame(0);
+    p.frame(31);
+    expect(p.inner.behindSkips).toBe(1);
+    expect(p.keyframesAsked()).toBe(1);
+    await p.end();
+  });
+
+  it("does not count the page's own pauses against the decoder", async () => {
+    const p = await playing();
+    p.frame(0);
+    // Held up twice in a row, 150 ms each: over the limit both times the page looked, but it
+    // looked only twice, and the decoder emptied its queue right after.
+    p.frame(4, 150);
+    p.frame(4, 150);
+    p.frame(1);
+    expect(p.inner.behindSkips).toBe(0);
+    expect(p.fed).toHaveLength(4);
+    await p.end();
   });
 });

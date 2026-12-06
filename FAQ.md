@@ -49,8 +49,9 @@ the app over **AVA1**, one encrypted connection on port 9120.
   them. Browse and manage files.
 - **Remote Play**: stream the PS5 into the app and play it with a controller, the keyboard or
   touch, or give the PS5 your keyboard and mouse as its own. It asks for a user's PS5 passcode
-  when the console wants one. **Play Together** lets friends join your game as Player 2, 3 and 4
-  from a link, a QR code or a short code, in any browser or the app; **Go live** streams it to
+  when the console wants one. A **Play Room** lets friends join your game as Player 2, 3 and 4
+  from a link, a QR code, a room code or the Rooms list, in any browser, the app, or on their own
+  PS5 or PS4 with **PS5Upload Play**, with chat and voice; **Go live** streams it to
   YouTube, Twitch, Kick or Facebook. Local scripts can watch and play too ([AUTOMATION.md](https://github.com/phantomptr/ps5upload/blob/main/AUTOMATION.md)).
 - **Save Data**: automatic and on-demand backups, restore, copy a save to another user on the
   same PS5, or as a file for a friend or another PS5; PS1, PS2 and Switch emulator saves too.
@@ -157,7 +158,8 @@ Three ways, easiest first:
   the same Wi-Fi ("How do I use PS5Upload from my phone or another computer?" walks through it).
   The desktop app can't be used this way: its engine refuses other devices. Play in a browser
   needs a secure page (`https://`, or the computer running the engine): over plain
-  `http://<IP>:19113/` every browser on another device says it cannot play a stream, so play with
+  `http://<IP>:19113/` every browser on another device says it cannot play a stream. Open
+  `https://<its IP>:19114/` instead (see "Why does the web UI have an https address?"), play with
   the app, or put the engine behind an https proxy ([REVERSE_PROXY.md](REVERSE_PROXY.md)).
 - **The console's own page (PS5Upload Minion).** No computer needed: with the helper running,
   turn on **Settings → Allow other devices on the network** on the console's page, then open
@@ -195,8 +197,8 @@ the same.
 it was last seen) or **Connected** (direct with its delay, or relayed), and **Refresh** reads the
 list again.
 
-**Who can reach the PS5:** only Remote Play and PS5Upload are reachable on it through Tailscale,
-and only from the devices on its list: the ones signed in through PS5Upload (each adds itself the
+**Who can reach the PS5:** only Remote Play and PS5Upload are reachable on it through Tailscale
+(unless you add more ports, see the next question), and only from the devices on its list: the ones signed in through PS5Upload (each adds itself the
 next time it talks to the PS5 at home) and the ones you tick in the PS5's panel. **Every device on
 my Tailscale network** is a choice you can make there; don't, if you share your tailnet with other
 people.
@@ -220,9 +222,65 @@ own server instead of Tailscale's, see
   waiting. Uploads, files, games and Remote Play work.
 - A large upload (over 1 GB) on a relayed path or on phone data asks first. Play runs only as well
   as your home connection's upload speed allows; on a relayed path the app offers 720p.
-- **Friends without a Tailscale account** don't need one: send them an internet invite (see "Can a
-  friend who isn't at my place play together").
+- **Friends without a Tailscale account** don't need one: a Play Room's invite link works over the
+  internet too (see "Can a friend who isn't at my place play together").
 - **The web UI:** see the next question.
+
+**Q: Can I reach FTP, a payload manager or a payload's web page on the PS5 over Tailscale?**
+Yes, if you turn it on. The PS5's Tailscale panel (Connection, or Settings › This PS5) has **Also
+reach these ports on the PS5 over Tailscale**. It is off until you use it.
+
+- **A list of ports:** type them with commas, for example `2121, 8084`, and ranges like
+  `2122-2130` work too (up to 32 entries and 1024 ports). Typical uses: FTP (2121), a payload
+  manager (8084), a payload's own web page.
+- **All TCP ports:** every TCP port on the PS5 becomes reachable, including whatever other payloads
+  open. Use it only if you trust every device on the PS5's list.
+- PS5Upload's own console-only ports (9181 to 9187) are never shared. Remote Play and PS5Upload
+  keep working as before.
+- The ports in your list carry UDP too (for example a payload's game or media server); **All TCP
+  ports** is TCP only. Ping works too (the PS5's Tailscale address answers it).
+
+Each connection goes to the same port on the PS5 itself. The same rules as for Remote Play apply:
+your tailnet's access rules and the PS5's device list. Anything else is refused at once. The panel
+shows how many connections are open, how many there were since Tailscale started on the PS5 and
+how many were refused (a port that isn't on, nothing listening there, or too many at once: up to
+16 at a time). The PS5 answers a new connection only once the service on it has taken it, so an
+app sees "connection refused" at once when nothing is listening. A connection that sends nothing
+for 15 minutes is closed, and one whose device has gone away is closed after about 2 minutes. An
+FTP connection stays open while a long copy runs over it.
+
+**FTP:** use the PS5's Tailscale address (100.x.y.z) and port 2121. The PS5's FTP server only
+offers passive mode with the address it was reached on, which is not one your device can use, and
+a new port for each listing or copy. Turn on **Make FTP passive mode work on port 2121**: the PS5
+then gives your FTP app its Tailscale address and lets that one passive connection in. Without it,
+your FTP app needs both **All TCP ports** on the PS5 and its own setting to use the server's
+address instead of the one in the passive reply (many apps do this by themselves for a 127.0.0.1
+reply). Extended passive mode (EPSV) doesn't help: the PS5's FTP server doesn't support it.
+
+**Q: Away from home every device shows "relayed", and Remote Play is too slow. Can I fix that?**
+"Relayed" means Tailscale found no direct way between your device and the PS5, so everything goes
+through Tailscale's shared relay servers, which are too slow for a steady stream. At home the
+same device usually shows **direct**. The usual cause is a home router you can't open ports on (for
+example one your internet provider locks, or one behind the provider's own shared address).
+
+If you have a server with a public internet address (a rented cloud server, say), you can give
+Tailscale a direct way in through it:
+
+1. On that server and a computer at home, run **a UDP port forwarder or tunnel you control** that
+   forwards one UDP port of the server (for example `40000`) to the PS5's Tailscale port on your
+   home network: UDP, the PS5's home address and port `41641` (the panel shows the exact port).
+   The server's firewall must let that UDP port in.
+2. In the PS5's Tailscale panel, open **Extra public address (advanced)**, enter the server's
+   public address and that port, for example `203.0.113.5:40000`, and press **Save**. Up to 4,
+   IPv4 only, separated by commas.
+3. Connect from away again. The PS5 offers that address to your devices as one more way to reach
+   it; when it works, your device shows **direct** instead of relayed, and the panel counts the
+   devices that came in through a forwarded port.
+
+It only adds an address for Tailscale to try: if the forward is wrong or down, Tailscale doesn't
+use it and keeps relaying, as before. It doesn't open anything else on the PS5: the traffic is
+the same end-to-end encrypted Tailscale traffic, and only the devices on the PS5's list get in.
+Leave the field empty if your router already allows direct connections.
 
 **Q: How do I select several files on a phone?**
 Long-press a row in **Files** (or ⋮ → **Select**). The top bar then shows how many are selected
@@ -256,38 +314,67 @@ for it. The engine only answers devices it was told to trust: add `100.64.0.0/10
 addresses) to `PS5UPLOAD_ALLOW_IP` in the compose file, for example
 `PS5UPLOAD_ALLOW_IP=192.168.1.0/24,100.64.0.0/10`, and restart the container. The engine at home
 still reaches the PS5 on the home network, so uploads, installs and the console's page all work
-from there. Play in the browser still needs an `https://` page.
+from there. Play in the browser still needs an `https://` page: `https://<the NAS's Tailscale
+address>:19114/`.
+
+**Q: Why does the web UI have an https address, and why does my browser warn about it?**
+Browsers only let a page use controllers, the microphone and fast video decoding when it is a
+secure page: `https://`, or the computer the page comes from. Over plain `http://<IP>:19113/`
+from a phone or another computer, a controller does nothing and Play can't show video. So the
+Docker web UI also answers on `https://<same address>:19114/` (the engine's port plus one).
+Settings › Secure connection on the plain page has an **Open the secure version** link.
+
+The engine makes its own certificate the first time it starts, so the browser warns once that it
+isn't trusted. Check that the fingerprint the browser shows (the certificate's SHA-256) matches the
+one in Settings › Secure connection, or in the engine log's `listening on https://` line, then
+continue: in Chrome and Edge **Advanced › Proceed**, in Safari **Show Details › visit this
+website**, in Firefox **Advanced › Accept the Risk and Continue**. After that the page is a secure
+page in every browser. Chrome asks again after a week, and doesn't keep the page in its cache;
+Firefox and Safari remember your choice. The certificate is made again (with a new warning) when
+the engine gets an address or name it doesn't cover yet, and about every two years.
+
+Plain http keeps working: the PS5 downloads packages from it, and the desktop app uses it. To use
+another port set `PS5UPLOAD_HTTPS_PORT` (with Docker's bridge network, publish it too); to turn
+it off, `PS5UPLOAD_HTTPS=0`. A standalone engine has it off unless `PS5UPLOAD_HTTPS=1` is set.
 
 **Q: How do I play with a friend as Player 2?**
-With **Play Together** (11.0.0). Your friend uses their own phone, tablet or computer, on your
-network or anywhere else with an internet invite (11.6.0), and plays your PS5 as Player 2, 3 or 4
-while you play as Player 1.
+With a **Play Room** (13.0.0; before that it was called Play Together). Your friend uses their own
+phone, tablet, computer or TV, or their own PS5 or PS4 with **PS5Upload Play**, on your network or
+anywhere else, and plays your PS5 as Player 2, 3 or 4 while you play as Player 1.
 
-1. **Invite.** Start Play, then press the people button on the picture's bar (on a phone:
-   **⋯ › Play Together**). Your friend scans the QR code with their phone's camera, or you send
-   the link (Copy, or Share on a phone). With the PS5Upload app they can instead type the short
-   code (like `K7M-2QX`) in **Play › Join a friend**, or pick you from **Playing nearby**. No app?
-   The link opens a page in any browser. A browser first asks **Open in the PS5Upload app?**
-   (11.0.1): with the app on that device, it opens there with the invite filled in; otherwise
-   **Continue in browser**. Tick **Remember my choice** to skip the question next time.
-2. **Allow.** Their name pops up over your picture: press **Allow**.
-3. **On the TV**, your friend presses **PS** on their controller and picks **Quick Play** (or
-   their own user) under "Who's using this controller?".
+1. **Make your room.** Open **Play › Play Room › Your room**: pick a name, the size (2, 3 or 4
+   players), who can see it and an optional password, then press **Create a Play Room**. It starts
+   Remote Play and opens your room. While you play, **Play Room** on the picture's bar (on a phone:
+   **⋯ › Play Room**) opens it again.
+2. **Invite.** Your friend scans the QR code with their phone's camera, or you send the link
+   (**Copy link**, or **Share** on a phone). The same link works on your Wi-Fi and over the
+   internet. With the PS5Upload app they can instead type the room code (like `K7M-2QX`; it works
+   from anywhere) in **Play › Play Room › Join with a code/link**, pick you under **Playing
+   nearby**, or find your room under **Rooms** when it is Public. No app? The link opens a page in any browser.
+   A browser first asks **Open in the PS5Upload app?**: with the app on that device, it opens
+   there with the invite filled in; otherwise **Continue in browser**.
+3. **Let in.** Their name pops up over your picture: press **Let in** (or **Say no**). People you've
+   played with get in without asking, unless you turn that off (see "Who can find my Play Room, and
+   who gets in?").
+4. **On the TV**, your friend presses **PS** on their controller and picks **Quick Play** (or
+   their own user) under "Who's using this controller?", unless you chose a profile for them (see
+   "Which PS5 profile does a friend play as?").
 
 They play with a controller connected to their device, the keyboard, or the on-screen controls on
 a phone, and hear the game. **Block PS & Create for friends** is on by default, so a stray press
-can't pull everyone out of the game; you can turn it off in the panel (they can
-still press PS once in their first minute to pick a user on the TV). Up to three
-friends at once. Each friend has a card in the panel with what they're doing and their delay, and
-**Remove** takes them out. **New link** makes a fresh invite and the old one stops working. If a
-friend's delay shows red, a lower Play quality (720p or 30 fps) makes it smoother for everyone.
-**Playing from somewhere else?** See "Can a friend who isn't at my place play together".
+can't pull everyone out of the game; you can turn it off in the room (they can still press PS once
+when they join to pick a user on the TV). Each friend has a card in the room with what they're
+doing, how they connect and their delay; its menu moves, mutes or removes them (see "What can I do
+as the host of a Play Room?"). **New link** makes a fresh invite and the old one stops working. If
+a friend's connection can't keep up, the room offers to lower the stream for everyone (**Lower to …
+Mbps**), or take 720p or 30 fps in Play › Settings › Picture.
 
-**Q: What does my friend see and press in Play Together?**
-Your friend types a name and waits while you press **Allow**. A **You are Player 2** chip (in the
-controller's light-bar colour) shows which player they are, and a note reminds them to press
-**PS** and pick **Quick Play** on the TV. On the PS5's home screen only you, the host, control
-the menus; in games their controller plays.
+**Q: What does my friend see and press in a Play Room?**
+Your friend types a name (and the password, if the room has one and they didn't come from your
+invite) and waits while you press **Let in**. A **You are Player 2** chip (in the controller's
+light-bar colour) shows which player they are, and a note reminds them to press **PS** and pick
+**Quick Play** on the TV. On the PS5's home screen only you, the host, control the menus; in games
+their controller plays.
 
 - **Controls.** A controller connected to their device (USB or Bluetooth: press any button), or
   the keyboard (11.0.2): **WASD** moves, the **arrows** are the D-pad, **Enter** ✕,
@@ -300,76 +387,91 @@ the menus; in games their controller plays.
 - **Sound.** The first tap starts the sound (browsers need one; **Tap for sound** says so).
   **Mute** turns the game's sound off for them and is remembered on that device. If a browser
   can't play the sound at all, the page says **No sound in this browser**.
+- **Chat and voice** (13.0.0), when the room has them: see "Can we chat and talk in a Play Room?".
 - **Leave** is always one tap away, also while it waits or reconnects.
 
-In the PS5Upload app the same happens in **Play › Join a friend**: paste the link, type the short
-code, press **Scan QR** (Android and desktop; the app asks for the camera the first time), or pick a
-host under **Playing nearby**. On an iPhone, point the Camera app at the code: it opens the invite. An invite opened on a phone with the app closed lands straight on the join
-screen with your last name filled in: one tap on **Join** (11.0.3).
+In the PS5Upload app the same happens in **Play › Play Room › Join with a code/link**: paste the
+link, type the room code, press **Scan QR** (Android and desktop; the app asks for the camera the
+first time), or pick a host under **Playing nearby**. On an iPhone, point the Camera app at the
+code: it opens the invite. An invite opened on a phone with the app closed lands straight on the
+join screen with your last name filled in: one tap on **Join** (11.0.3).
 
-**Q: What happens in Play Together when the host stops, or a connection drops?**
-- **The host stops Play** (Stop, the banner or the mini player): Play Together ends with it, and
-  friends see "The host stopped playing" at once (11.0.4). If friends are playing, the host's app
-  asks before it stops. Joining a friend's game while your own Play runs, or starting Play while
-  you're in a friend's game, also asks first: one stream at a time.
+**Q: What happens in a Play Room when the host stops, or a connection drops?**
+- **The host stops Play** (Stop, the banner or the mini player): the app asks first while friends
+  are in ("… are playing on this PS5. Stop anyway?", with **Keep playing** and **Stop anyway**).
+  Stopped, friends see "The host stopped playing" at once and wait a while for the host to start
+  again. Joining a friend's game while your own Play runs, or starting Play while you're in a
+  friend's game, also asks first: one stream at a time.
+- **The host's phone sleeps or the host closes the app:** friends keep playing, for up to 4 hours
+  without the host's device (13.0.0; see "Do friends keep playing if I close the app, or my phone sleeps?").
 - **The host's stream drops by itself** (Wi-Fi, the console): friends wait for it to come back,
-  with a countdown and **Leave**.
+  with a countdown and **Leave**. When the stream restarts, friends keep their controllers and
+  nobody picks a user again (13.0.0).
 - **A friend's connection drops:** within half a second their controller lets go of every button
   and stick, and their place is kept for a minute. Coming back in time, they are the same player,
   still signed in on the TV, without asking again. After that, **Ask to join again**.
-- **The host closes Play Together or removes a friend:** the friend is told, and can ask again.
+- **The host closes the room or removes a friend:** the friend is told ("… closed the room", "…
+  removed you from the room"), and can ask again unless the host also blocked them.
 
 **Q: Can I play on my TV with the console's DualSense, and use the app only to invite friends?**
-Yes, with two PS5 users. In Play Together, switch off **Picture on this device** (11.1.0): the app
-keeps the invite, and shows no picture and plays no sound on this device. Then press PS on the
-console's DualSense and pick a **different user** from the one you paired with PS5Upload. That user
-is you on the TV. If there's only one user on the console, add one first.
+Yes, with two PS5 users. In your Play Room, switch off **Picture on this device** (11.1.0): the app
+keeps the room, and shows no picture, plays no sound and takes no controller on this device. Then
+press PS on the console's DualSense and pick a **different user** from the one you paired with
+PS5Upload. That user is you on the TV. If there's only one user on the console, add one first.
 - **Picking the stream's own user ends the stream for everyone**, friends included. The PS5 does
   this, and the app can't change it.
-- **Keep the app open.** Friends' picture comes through the stream. It keeps running when the window
-  is hidden, and with the picture off it stays up while friends are in or an invite is out, even if
-  the app is closed for a while.
-- **That leaves room for 2 friends.** A PS5 takes 4 controllers, and the stream's user holds one
-  even with nobody on it. A third friend sees "No more controllers can be connected" on the TV.
+- **Keep the app open, or running in the background.** Friends' picture comes through the stream.
+  It keeps running when the window is hidden, and with the picture off it stays up while friends
+  are in or an invite is out, even if the app is closed for a while.
+- **Room for 3 friends.** A PS5 takes 4 controllers, and the stream's user holds one. With
+  **Friends may get Player 1 (when this device shows no picture)** on, the first friend uses the
+  stream's own controller and plays as its user, with no user to pick, and 2 more get a controller
+  of their own. With it off, every friend gets their own controller, which leaves room for 2; a
+  third sees "No more controllers can be connected" on the TV. People from the public Rooms list
+  never get your PS5 user.
 - **Some games count the stream's user as a player too**, even though it presses nothing, so a
-  two-player game may have no place left for a friend. Friends' controllers are checked the same way
-  as always (they pick **Quick Play** on the TV), but this setup hasn't been tried with every game.
+  two-player game may have no place left for a friend. This setup hasn't been tried with every
+  game.
 
-**Q: Can a friend join Play Together from a TV?**
+**Q: Can a friend join a Play Room from a TV?**
 Yes (12.6.30). The invite's join page works in a TV's browser with nothing but the remote: the
 arrows move between buttons, OK presses one, and Back closes what is open, then shows the
 buttons, then leaves full screen. On Android TV or Google TV, the Android app's first screen has
-**Join Play Together**, and the game opens in full screen. During the game the remote's arrows
-and OK play the game.
+**Join a Play Room** ("Got a link or a code from a friend? Play their PS5 on this TV."), and the
+game opens in full screen. During the game the remote's arrows and OK play the game. A friend with
+their own PS5 or PS4 can join on its TV with PS5Upload Play (see "PS5Upload Play (on a friend's PS5)").
 
 **Q: Can a friend who isn't at my place play together, or use a phone controller?**
-Play Together, yes: with an **internet invite** (11.6.0). Your friend needs nothing installed;
-the link opens in any browser, a phone on mobile data included.
-
-1. In Play Together, choose **Internet** above the QR code (instead of **This network**).
-2. Send your friend that link, or let them scan the QR code.
-3. As at home: they type a name, you press **Allow**, and they pick **Quick Play** on the TV.
+A Play Room, yes: the invite link works anywhere (12.1.0). Your friend needs nothing installed; the
+link opens in any browser, a phone on mobile data included. Send it, or let them scan the QR code;
+then, as at home, they type a name, you press **Let in**, and they pick **Quick Play** on the TV.
+The link takes the shortest way by itself: your Wi-Fi when they're on it, Tailscale when you both
+use the Tailscale app, or the internet.
 
 A small server (hub.phantomptr.com) only introduces the two of you. The game's picture, sound and
-controls go straight between your computer and your friend's browser, never through it, and the
+controls go straight between your computer and your friend's device, never through it, and the
 link carries your app's fingerprint, so it can only ever reach you. Most home routers work as they
-are; where yours allows it, the app opens a port on it for the session (UPnP / NAT-PMP / PCP).
-Some strict networks (some offices, schools and mobile carriers) can't connect directly: the panel
-then says **Couldn't connect from their network**. How smooth it is depends on both connections'
-upload speed (take 720p if it stutters). **Settings › Play Together** has the server address and
-these options, and **Allow internet invites** turns them off.
+are; where yours allows it, the app opens a port on it while an invite is open (UPnP / NAT-PMP /
+PCP). Some strict
+networks (some offices, schools and mobile carriers) can't connect directly, and nothing relays the
+game: the room then says **Couldn't connect from their network** with the reason when it can tell
+(13.0.8), and Tailscale is the way that always gets through. "A friend can't connect to my room.
+What can I do?" has the steps. How smooth it is depends on both connections' upload speed (take 720p if it
+stutters). **Settings › App › Play Room** has the hub address, the router port and the other
+options; **Invites work: Only on my Wi-Fi** keeps links to your Wi-Fi (and your Tailscale network).
 
 A phone controller and a watch link work from somewhere else too (12.0.0): choose **Internet**
-for them the same way. Over the internet a watcher only watches and can't be handed the controller.
+for them. Over the internet a watcher only watches and can't be handed the controller.
 We don't support forwarding the engine's port on your router: its pages use plain `http`.
 
 **Q: Which PS5 profile does a friend play as?**
-The one you choose (12.0.0). In **Settings › Play Together › Guests play as**, pick a profile for
-Player 2, 3 and 4, or **Let the TV ask** (the TV then asks the friend who they are, as before).
-Make profiles such as Guest 1 on the PS5 and sign them in there first: only profiles signed in on
-the PS5 are listed. Your own profile asks you to confirm, since a friend playing as it uses your
-saves and trophies. When you allow a friend, the request says which profile they'll play as. If
-the profile can't be used when they join (signed out, or an older helper), the TV asks them instead.
+The one you choose (12.0.0). In **Settings › This PS5 › Play Room › Guests play as**, pick a
+profile for Player 2, 3 and 4, or **Let the TV ask** (the TV then asks the friend who they are, as
+before). Make profiles such as Guest 1 on the PS5 and sign them in there first: only profiles
+signed in on the PS5 are listed. Your own profile asks you to confirm, since a friend playing as it
+uses your saves and trophies. When a friend asks to join, the request says which profile they'll
+play as. If the profile can't be used when they join (signed out, or an older helper), the TV asks
+them instead.
 
 **Q: A friend's controller has its buttons mixed up.**
 On the invite page, **Check your controller** lights up what they press (12.0.0), and a
@@ -380,20 +482,22 @@ says how to switch.
 **Q: Can a friend join over WireGuard (or another VPN) instead?**
 Yes (11.0.1). Your friend only needs to reach the computer that plays, on TCP 19113. If their VPN
 puts them on your home network, the usual link works. If they reach the computer on its own VPN
-address (a WireGuard server on the computer, like `10.8.0.1`), Play Together and the phone
-controller panel list that address too: pick it under "This computer is on more than one
-network". Let incoming TCP 19113 through the computer's firewall on the VPN's network (Windows
-often counts a WireGuard tunnel as a Public network and blocks it).
+address (a WireGuard server on the computer, like `10.8.0.1`), the link for **Invites work:
+Anywhere** finds that way by itself; with **Only on my Wi-Fi** (Settings › App › Play Room), the
+room lists that address too, and so does the phone controller panel: pick it under "This computer
+is on more than one network". Let incoming TCP 19113 through the
+computer's firewall on the VPN's network (Windows often counts a WireGuard tunnel as a Public
+network and blocks it).
 
 **Q: A link asks "Open in the PS5Upload app?". What should I pick?**
-A Play Together invite, a phone controller link or a watch link opened in a browser asks first
-(11.0.1), the way Slack and Zoom links do. **Open in the app** opens the PS5Upload app on that
-device (Windows, macOS, Linux, Android or iPhone) through a `ps5upload://` link: an invite opens
-in **Play › Join a friend** ready to join, a controller link makes the device that computer's
-controller. **Continue in browser** plays in the page, no app needed. Tick **Remember my choice
-on this device** to skip the question next time. If **Open in the app** does nothing, the app
-isn't on that device: press **Continue in browser** (that also forgets a remembered "app").
-A remembered "browser" lasts until you clear that page's site data in the browser.
+A Play Room invite, a phone controller link or a watch link opened in a browser asks first
+(11.0.1). **Open in the app** opens the PS5Upload app on that device (Windows, macOS, Linux,
+Android or iPhone) through a `ps5upload://` link: an invite opens in **Play › Play Room › Join with
+a code/link** ready to join, a controller link makes the device that computer's controller.
+**Continue in browser** plays in the page, no app needed. Tick **Remember my choice on this
+device** to skip the question next time. If **Open in the app** does nothing, the app isn't on that
+device: press **Continue in browser** (that also forgets a remembered "app"). A remembered
+"browser" lasts until you clear that page's site data in the browser.
 
 **Q: What can I share with a friend, and what can't I?**
 Open a game's page (or **Share…** on a Collection item) and press **Share**. You can send:
@@ -483,12 +587,15 @@ Things to know:
 - **Each site's limits.** Twitch takes H.264 at up to about 6 Mbps, Kick H.264 up to 8 Mbps,
   Facebook H.264 up to about 9 Mbps; YouTube also takes HEVC. When a site needs something
   else, the panel says so and offers to restart Play in H.264 at the right bitrate (the game
-  keeps running; the picture comes back in about 15 s, friends in Play Together stay in, and Play
+  keeps running; the picture comes back in about 15 s, friends in your Play Room stay in, and Play
   keeps those settings until you change them in Settings › Picture). HDR can't be streamed.
 - **YouTube** turns live streaming on for a channel the first time you ask, which can take up to
   24 hours. To try it privately, set the stream to Unlisted or Private in YouTube Studio.
 - **Twitch**: **Test without going public** (on by default when you add Twitch) sends a
   bandwidth test that nobody sees. Turn it off to go live for real.
+- **Playing on the console while you stream**: a controller connected to the PS5 ends the Remote
+  Play stream, and the broadcast with it. Start Play as a second PS5 user and play on the console
+  as your main one: see "Can I play on the PS5 itself while Play (Remote Play) runs?".
 - **A refused key**: "refused the stream" almost always means the key is wrong or was reset
   on the site: copy it again.
 - **Docker image**: it can't run the ffmpeg download (the image has no system libraries), and the
@@ -730,6 +837,15 @@ else owns, the engine names the folder, its own UID:GID and the folder's owner. 
 in the compose file to the folder's owner (`ls -ln` shows the numbers), or run
 `chown -R 65532:65532 <host folder>`. `PS5UPLOAD_DATA_DIR` does not fix this.
 
+**Q: Docker says "Read-only file system" (os error 30) when I make a package or image.**
+The package is written into the Output folder, or next to the source when that is chosen, and
+that folder is mounted into the container read-only. Folder permissions on the host don't change
+this: a read-only mount (`:ro` in the compose file, or Access Mode **Read Only** on Unraid) can't
+be written by anyone in the container. The error names the exact file. Either mount that folder
+read-write (drop `:ro`, or set it to Read/Write), or leave the game folders read-only and choose
+an Output folder the container can write, such as `/data/Downloads/fpkgs` (the default) or another
+folder you mount read-write. Reading the source never needs write access.
+
 **Q: I added consoles in the web UI on one computer. Why doesn't another computer see them?**
 Since 7.4.2 it does: the web UI keeps your consoles (names, addresses, order, notes and Wake
 keys) in the container's `/data`, so every browser that opens it sees the same list, and a change
@@ -753,6 +869,18 @@ so you can go back. A backup holds every part of the game's save, and a restore 
 back. **Restore to another user…** puts a backup into another account's save of the game on the
 same PS5 instead (that account must have a save of the game; its current save is backed up
 first).
+
+**Q: Restoring saves after a factory reset**
+After a reset you sign in as a new user with a new account, so your old backups belong to a user
+the PS5 no longer has. Before restoring, sign in on the PS5, start any PS5 game once and save, then
+close it. Plug in the USB drive with your backups, open **Save Data** and press **Restore from a
+USB backup…**. Every backup on the drive is listed, by game and date; yours show as **From another
+account** with the name you had. Press **Restore to…** on the one you want and pick your user. The
+save is made yours (your user and account are written into it), even for a game you haven't
+played since the reset. If you already have a save of that game, you are asked first, and it is
+backed up before it is replaced. The backup on the drive is never changed or deleted. Close the
+game before you restore. Backups in a folder on your computer or on a server are listed under the
+game's save once you have one, and **Restore to another user…** works the same way there.
 
 The saves of ProsperoEden, the Switch emulator (PPSA99008, or PPSA99016 for "ProsperoEden
 (Mirror)" on ProsperoStore), are backed up too, locally and to a server, and "after a game
@@ -793,6 +921,29 @@ saved states (`data/states`) as user 1, under its own title ID. They are in the 
 are kept in: its own folder, wherever it is installed, or `/data/psswanstation` or
 `PSSwanStation` at the top of a USB drive when "Where my files are kept" says so. **Saves** lists
 them under **PS1 emulator (PSSwanStation)**, with the same **Back up now** and **Restore**.
+
+**Q: How does save sync between two PS5s work?**
+It keeps a user's saves the same on two PS5s (13.0.0). In **Saves › Save sync**, press **Keep in
+step with another PS5**, pick the user on this PS5, the other PS5 and the user there, then turn on
+**Keep this game's save in step** for a game. After you close the game on one PS5, its save is
+copied to the other, as long as the game isn't running there and that save hasn't changed since
+the last sync.
+
+- **Both changed?** Both are backed up and you pick which to keep (**Conflict: choose**); nothing is
+  overwritten without asking. The save that gets replaced is always backed up first.
+- **Off or resting:** that PS5 gets the save when it's back. It's woken only if you turn on **Wake a
+  resting PS5 to take a waiting save** (needs the PS5 paired for Remote Play).
+- Each game shows **In step**, **Waiting**, **Conflict** or **Can't sync** (with the reason), and has
+  **Sync now**.
+- **The other user has no save of the game yet:** **Copy to … (… has no save yet)** copies it there
+  once and makes it theirs; nothing there is replaced. After that it's kept in step like the others.
+  It keeps a copy in your save backups, so choose a backup folder or server in Automatic backups
+  first. When it can't (the helper there is too old, or that user has never saved a PS5 game on
+  that console), it says what to do.
+- **PS4 saves** can't be kept in step: they only go back to the same user on the same PS5.
+
+The PS5's own page (Minion › Saves) lists the games kept in step for that user and where each one
+stands; changes are made in the app.
 
 **Q: How do I make room for a big game?**
 Open Clean up and press Make room, or follow "Plan space" when an install says there isn't enough
@@ -979,8 +1130,8 @@ reorder. Up to 12. Nothing changes until you pin something.
   **Android** section below for setup, permissions, and uploading from
   your phone.
 - **iPhone** — `-ios-unsigned.ipa` (sideload with AltStore or
-  Sideloadly, iOS 15 or later, arm64). Same interface as Android. See
-  the **iPhone** section below for how to install it.
+  Sideloadly, iOS 15 or later, arm64; Play needs iOS 16 or later). Same interface as Android.
+  See the **iPhone** section below for how to install it.
 
 There is no 32-bit x86 (i386 / i686) build for any desktop OS.
 
@@ -1351,8 +1502,9 @@ screen or in the banner. The
 Yes. Each release has `PS5Upload-<version>-ios-unsigned.ipa`: the same app as on Android, with the
 engine built in, so the phone talks to the PS5 directly. It is not on the App Store, so you
 install ("sideload") it yourself; no jailbreak is needed. You need a computer (Mac or Windows) for
-the install, an Apple ID (a free one works), and iOS 15 or later. The iPhone app is new and has had
-little testing on real phones, so please report what you find.
+the install, an Apple ID (a free one works), and iOS 15 or later; Play needs iOS 16 or later (see
+"Does Play work on iOS 15?"). The iPhone app is new and has had little testing on real phones, so
+please report what you find.
 
 A spare Apple ID made just for sideloading is a good idea: the tool needs your Apple ID password to
 sign the app, and a spare one keeps your main account (iCloud, purchases, payment) out of it. Your
@@ -1439,6 +1591,11 @@ narrow icon rail so screens keep their width (the arrow at the bottom of the rai
 sidebar, and the app remembers your choice). Buttons that appear on mouse hover on a computer are
 shown on a touch screen.
 
+**Q: Does Play work on iOS 15?**
+No. Play needs iOS 16 or later. On iOS 15 (for example an iPad Air 2, which can't update further)
+the app installs and the rest of it works, but Play has no sound and a controller may not be
+recognised. Play on a device with iOS 16 or later, or on a computer or Android device.
+
 **Q: Updating the iPhone app.**
 When a new version is out, the app's update check offers the new `.ipa`. Install it the same way
 over the old one (AltStore: My Apps → +; Sideloadly: Start again); your settings and pairings
@@ -1473,6 +1630,27 @@ cable replaces the LAN port's usual internet config, so if you want
 the console to reach PSN you'll switch its network back to WiFi /
 router when you're done uploading — or just leave PSN off while you
 transfer (PSN isn't required for any of ps5upload's features).
+
+**Q: Can I install packages from a laptop plugged straight into the PS5?**
+Yes. Everything works over the cable: uploads, Files, and installing packages. Two ways to set
+it up:
+
+- **Same subnet by hand** (Steps 1 to 4 below): fixed addresses on both sides, no internet on
+  the PS5 while it is on the cable.
+- **Let the laptop share its connection**: turn on the computer's own connection sharing for
+  the Ethernet port (Windows: **Control Panel → Network Connections**, the Wi-Fi adapter's
+  **Properties → Sharing → Allow other network users to connect**, choosing the Ethernet
+  adapter; macOS: **System Settings → General →
+  Sharing → Internet Sharing**, sharing Wi-Fi to the Ethernet port; Linux NetworkManager: the
+  wired connection's IPv4 method **Shared to other computers**). Then set the PS5 to **Use a LAN
+  Cable → Easy**. The laptop hands the PS5 an address and the PS5 can reach the internet
+  through it. Read the PS5's address in **Settings → Network → Connection Status** and type it
+  on **Connection**.
+
+Either way the app finds the PS5 by its IP, as on Wi-Fi. **Stream & install** works the other
+way round: the PS5 connects back to the laptop (port 19113) to read the package, so the
+laptop's firewall has to let the PS5 in on the cable's network (on Windows, set that network to
+**Private**; see the firewall notes in Step 2).
 
 ### Step 1 — Cable + addresses
 
@@ -1637,6 +1815,70 @@ and every transfer afterwards goes over the direct cable.
   `192.168.0/1.x` home subnets.
 - **Resuming still works.** If you start an upload over the cable and switch to Wi-Fi (a new
   PS5 IP), start the same upload again to the new IP and it continues from what is on the console.
+
+### Faster than gigabit: a USB network adapter on the PS5 (experimental)
+
+**Q: Can I use a USB 2.5G, 5G or 10G network adapter on the PS5 for faster transfers?**
+
+Yes, as an experiment (13.0.0). Plug it into the PS5, connect it to the same network as your
+computer, and leave the PS5's own network as it is.
+
+Supported adapters, by the chip inside (the box or the shop page usually names it):
+
+| Chip | Speed | USB ID |
+| --- | --- | --- |
+| Realtek RTL8156B, RTL8156BG, RTL8156BL | 2.5G | `0bda:8156` |
+| Realtek RTL8157 | 5G | `0bda:8157` |
+| Realtek RTL8159 | 10G | `0bda:815a` |
+
+Not supported: the first RTL8156 (without the B), gigabit and 100M chips (RTL8153, RTL8152), and
+adapters of other chip makers. An adapter with a supported chip but its maker's own USB ID (not
+`0bda:…`) is not driven yet either. When the PS5 finds an adapter it can't use, **Settings › This
+PS5 › USB Ethernet adapter** says so and names the chip (or the USB ID) under **Details**; with no
+adapter found, it lists the other USB devices' IDs. Send us that line if your adapter is not
+listed here.
+
+- The helper starts the adapter by itself and gets it an address from your router (or a fixed one
+  you set in **Settings › This PS5 › USB Ethernet adapter**, for a switch with no router).
+- Transfers from your computer use the adapter while your computer can reach it, and the PS5's own
+  network otherwise. A transfer shows which: "Via USB 2.5G adapter" or "Via console network".
+- The same Settings card shows the chip, the link speed, the address, the data it carried and
+  errors; Minion's Settings shows it too, with an on/off switch.
+- The PS5 can't use the adapter for anything else (internet, PSN, installs it downloads itself):
+  only PS5Upload's transfers and Minion go through it.
+- Expect less than the link speed: the adapter is driven by a program on the PS5, not by the
+  system, so 10G gives about 3 Gbit/s at best.
+- If it says the adapter didn't start, unplug it and plug it back in. It pauses while the PS5 rests
+  and starts again after.
+- **To turn it off**, switch off **Use a USB Ethernet adapter** in Settings › This PS5 › USB
+  Ethernet adapter (or in Minion's Settings), and unplug the adapter. Transfers then use the
+  console network as before. It is experimental: it hasn't been tried with every adapter or PS5,
+  so use it at your own risk.
+
+**Q: Uploads through the adapter are slower than I hoped. What can I try?**
+
+1. **Large packets.** Turn on **Large packets** in Settings › This PS5 › USB Ethernet adapter, and
+   set the computer's network adapter to large packets too. On Windows: Device Manager › Network
+   adapters › your adapter › Properties › Advanced › **Jumbo Packet** › **9014 Bytes** (some
+   adapters call it "Jumbo Frame" or "9KB MTU"). A switch between them must allow jumbo frames
+   too. If the Settings card says *Your computer is sending small packets*, the computer's side is
+   not set yet; if it already is, set **Large Send Offload v2 (IPv4)** to **Disabled** on the same
+   Advanced tab and try again.
+2. **Speed tuning (experimental).** Under the Large packets switch:
+   - **USB transfer size**: 96 KiB or 128 KiB moves more data per USB transfer. Try 128 KiB
+     first.
+   - **Large packet size**: 16K, for 5G and 10G adapters, when your computer's adapter and switch
+     allow 16K frames (Jumbo Packet "16K" or "16348 Bytes"). A computer left at 9014 still
+     works, at 9014.
+   - **Previous receive method**: turns off the new way of receiving and goes back to how it
+     worked up to 13.0.19. Use it if the adapter becomes unstable after updating.
+   Each change restarts the adapter's connection, so change them between uploads.
+3. **Send a bug report** after one large upload (10 GB or more) through the adapter: it records
+   where the time went (USB, the PS5's network stack, the hand-off to the helper), the packet
+   size your computer used and which settings were in use.
+
+The PS5's internal storage writes more slowly than a fast M.2 drive, so at the highest speeds an
+upload to an M.2 drive can be faster than one to the internal storage.
 
 ---
 
@@ -1846,10 +2088,43 @@ game or packages is unpacked; anything else (payloads, a jailbreak update such a
 is sent as the file. When it can't tell, nothing is picked and it asks before uploading. Copying
 a file into a folder in **Files** never unpacks it.
 
+**Q: An archive holds several games, updates or DLC. Can I pick only some of them?**
+Yes, like in an archive app. Everything is ticked to start with; untick what you don't want:
+
+- **Upload** (an archive that is unpacked): **Choose files…** under the archive, or on its row in
+  the queue while it waits. Each package is its own row, a folder goes whole, and a package
+  inside a `.zip` also says which game, version and kind (game, update or DLC) it is. Only the
+  ticked items are read out of the archive and sent; the rest is skipped, not unpacked anywhere.
+- **Install packages from an archive**: tick the packages to install. Only those are unpacked to
+  the PS5 and installed, base game first. The other parts of a split package (`Game_0.pkg`,
+  `Game_1.pkg`, …) come along with the first part.
+- **Extract on the PS5** (File system › Extract in the app, or Files › Extract on the console's
+  page): **Choose items…** lists the archive's top-level files and folders; untick any to leave
+  them out.
+
+Works for `.zip`, `.7z`, `.rar` (multi-part too) and tar archives. A password-protected RAR needs
+its password before its files can be listed.
+
 **Q: Does an archive upload need free space on my PC?**
 No. The archive is decompressed and sent at the same time, so you only need room for the archive
 you already have. The `PS5UPLOAD_ARCHIVE_STAGE_MB` and `PS5UPLOAD_ZIP_RAM_THRESHOLD_MB` variables
 are accepted for old setups but do nothing.
+
+**Q: Can extracting an archive on the PS5 free its space as it goes?**
+Yes (13.0.0). When you extract an archive that is on the PS5 (**Extract** in Files, in the app or
+in Minion), tick **Delete the archive as it's unpacked**: the game then needs about its own size of
+free space instead of the archive's and its own.
+
+- A split archive (`.part1.rar`, `.7z.001`, `.zip.001`…) loses each part as soon as everything in
+  it is unpacked; the dialog says how much less space that needs.
+- A single-file or solid archive can't be freed part by part: it is deleted once everything is out,
+  so until then it needs room for both.
+- The whole archive is read once first, so a damaged one is found before anything is deleted.
+- It is off unless you turn it on, since the archive can't be used again. If it stops part way,
+  everything unpacked so far is kept.
+
+Workshop's **Free the archive's space while it unpacks** does the same for a conversion, shows how
+much less space it needs, and keeps a solid multi-part RAR whole until it's all unpacked.
 
 **Q: Why does a game's page list it more than once under On the PS5's drives?**
 The Games grid shows each game once, by title ID. Its page lists every folder and image on the
@@ -1896,6 +2171,17 @@ payload playlists, cheat downloads and the app's own update. Click it for a pane
 screen** to go to the screen it belongs to, or **See all activity** for **Activity & Logs →
 Tasks**, whose **History** and **Stats** views cover the last 100 operations. **Cancel copy**
 stops a console copy and leaves your original alone.
+
+**Q: How fast is a copy going, and what does "Stalled" mean?**
+Since 13.0.0, transfers show the current speed (MiB/s), the time elapsed and about how long is
+left, next to the percentage. In the app that covers uploads and installs as before, and also a
+download through Files or Games, a library move, a link download, a decompress or extract, an
+archive unpack, the console backup, a restore to the home screen, the app update and the speed
+test. Minion on the PS5 shows the same for a copy from a network share, a copy or move on the
+console, an extract, an install, an upload from your phone, a check and a conversion. A task
+started on the console counts its time from when it started there. **Stalled** (in the Activity
+panel and in Minion) means nothing has moved for 15 seconds: the task is still there, just not
+moving. If it stays that way, check the network or the drive it reads from.
 
 **Q: What does a stopped copy or Replace leave on the console?**
 A folder named after the destination with `.ava-part` on the end, and possibly an empty folder under
@@ -2180,6 +2466,13 @@ refuses to start the title. Check these in order.
    game's own, and if that file is ampr_emu, zstd games won't start. Convert
    warns about this for a game on the PS5; turn emulator updates off in
    ShadowMount+'s settings, or remove that file.
+7. **A package you made with Convert waits at the title screen for ever,
+   shows missing or wrong text, or says its data is damaged.** Many games,
+   Unreal Engine games especially, ask the PS5 whether each part of the game
+   is installed before they load it. Packages made before 13.1.0 declared only
+   one part, so the PS5 answered "no such part" for the rest. Convert the
+   game again with 13.1.0 or later and install the new package: it declares
+   every part the game uses, and each part shows as installed.
 
 ## Games and the Collection
 
@@ -2267,7 +2560,7 @@ drives. Add the folder (or folders) that holds your games under **Games → Fold
 inside, up to six folders deep, is found by what it is (packages, game folders, `.exfat` /
 `.ffpkg` / `.ffpfs` / `.ffpfsc` images, `.zip` / `.7z` / `.rar` archives), however the folders
 are named. Each item is read from the file itself, so nothing needs renaming first. A drive, an
-external disk or a mounted network share all work. It is PS Game Library, built into ps5upload.
+external disk or a mounted network share all work.
 
 **Q: Can the Collection read my NAS without mounting it?**
 Yes. Save the server under **Shared Folders** (SMB, FTP, FTPS, SFTP or WebDAV), then in **Games →
@@ -2428,6 +2721,23 @@ cannot reach this computer (Stream fails with a network error: see "Stream & ins
 install from a phone, or when you want to keep packages on the PS5 to reinstall later without the
 computer. Upload needs free space on the PS5 for the copy as well as for the installed game.
 
+**Q: Can I install to the M.2 drive or extended storage instead of internal storage?**
+Yes, but you choose it on the PS5, not in PS5Upload. The PS5 installs every package (Stream &
+install, Upload & install, a link, a package already on the PS5) to the drive set in its own
+settings, and its installer takes no drive from the app, so PS5Upload can't pick one per install.
+On the PS5:
+
+1. Open **Settings › Storage › Installation location**.
+2. Under **PS5 games and apps**, choose console storage or your M.2 SSD.
+3. Under **PS4 games and apps**, choose console storage, your M.2 SSD, or USB extended storage.
+   PS4 and PS5 games are set separately, so check both.
+4. Start the install in PS5Upload.
+
+The install queue says this too: click **Installs to your PS5's Installation location** for the
+steps. It lists the free space on every drive a game can install to, because it can't read
+which one is chosen. Game folders aren't installs: they go to the drive you pick under
+**Destination** in **Upload & Install**.
+
 **Q: Can I Stream & install several packages at once?**
 Yes. Pick or drop them together in **Upload & Install**: the list's main button is **Stream &
 install** with how many packages there are. They install one after another, a game before its
@@ -2465,7 +2775,8 @@ remove it.
 Yes: **Upload & Install → From a Link or an Archive → Install packages from an archive**. Only the `.pkg` files in the
 archive are unpacked, straight to the PS5 (nothing is extracted on your computer), and installed
 one by one: the base game first, then its update, then DLC. If an install fails, the unpacked
-files stay on the PS5 so you can retry.
+files stay on the PS5 so you can retry. To install only some of them, untick the others in the
+list before you start.
 
 - A **multi-part RAR** (`.part1.rar`, `.part2.rar`, …) works: choose the first part and keep the
   others in the same folder.
@@ -2916,7 +3227,18 @@ Firmware notes:
   it means, and how far the console got: refused before downloading anything (the package
   itself), stopped part-way (the connection), or refused after downloading it all (free space,
   or the content failed the PS5's checks). No code at all? Check the PS5's Notifications.
-- **`0x80B21104`.** The PS5's installer would not accept this particular
+- **`0x80B21104`.** Check free space first. The PS5 installs games to the
+  drive set in its own **Settings › Storage › Installation location**, not to
+  the drive with the most room, and it answers `0x80B21104` when that drive is
+  too full: a large game failed this way with an M.2 drive short of space and
+  509 GB free on internal storage. Free space on that drive, or set the
+  installation location to a drive with room, then install again. A big game
+  needs about 1.2 times its package size free there (players report 260 GB+ for
+  a 216 GB package). The app checks every drive a game can install to before an
+  install and after this error, and names a drive that looks too small; it
+  cannot read the PS5's setting, so check which drive it is.
+
+  With enough space, the PS5's installer would not accept this particular
   package; other packages install on the same console. Reported with recent
   PS5 games on older firmware (a 2026 game on FW 9.60). It is not the
   package's "required firmware" field: in our test a package demanding FW 14.00
@@ -2974,8 +3296,15 @@ Two things to know before you trust the numbers:
 
 The **Recently Played** list is separate — it reads the console's own app
 database, so it shows titles regardless of whether the tracker was
-running. It is not Sony's play-time record; the console does not expose
-that to us.
+running.
+
+A game's page in **Games** also uses the **console's own** play time: when the app tracked
+nothing it shows that number, and when the two differ by a minute or more it adds "… by the
+console's own count". That number is the total the PS5 keeps for the game, added up for every
+user on the console. For a game the PS5 keeps no total for,
+it adds up every session the PS5's log still has. Before 13.1.0 only the newest session was
+read, so a game played for days could show a few hours (#1072); send the helper again after
+updating.
 
 **Q: What is the Cheats screen?**
 It applies memory patches to a **running** game. A watcher polls every few seconds for a game
@@ -3028,10 +3357,12 @@ a game's cheats are applied, and one for each cheat that couldn't be applied or 
 changed.
 
 **Q: What is Play? Where did Remote Play go?**
-From 10.0.0, Remote Play is called **Play** and sits right under Home in the sidebar (and in the phone tab bar). It is the same thing: your PS5's screen streamed into the app, played with a controller, the keyboard or touch, and it wakes the console from rest mode on its own. Home shows a **Play** card (Play, or Continue the last game); a game's page has **Play** (start the game and stream it here) next to **Launch on PS5** (start it on the TV only); search has "Play {game}". Everything else in the app works without it, and the Home card can be hidden (Play › Set up brings it back). "Remote Play" is still the name of Sony's feature underneath, so the console's own setting and Sony's PS Remote Play app keep that name.
+From 10.0.0, Remote Play is called **Play** and sits right under Home in the sidebar (and in the phone tab bar). It is the same thing: your PS5's screen streamed into the app, played with a controller, the keyboard or touch, and it wakes the console from rest mode on its own. Home shows a **Play** card (Play, or Continue the last game); a game's page has **Play** (start the game and stream it here) next to **Launch on PS5** (start it on the TV only); search has "Play {game}". Everything else in the app works without it, and the Home card can be hidden (Play › Set up brings it back). "Remote Play" is still the name of the console's own feature underneath, so the PS5's setting keeps that name.
 
 **Q: How do I set Play up? (np-fake-signin, pairing, and the rest)**
-Open **Play › Set up** (or Set up Play on Home). It is a checklist that reads the console every few seconds and ticks each step by itself: connect to the PS5 (the helper running), sign in to a user, give that user an account ID (Accounts), sign the account in offline with np-fake-signin (run from the checklist; restart the PS5 afterwards and the step ticks once it is back), turn Remote Play on (one button, and allow it for the user on newer firmware), let the PS5 be woken from rest mode (only the console shows these settings, so you tick that one yourself), pair this app (one button), and play. The open step is always the next one to do.
+Open **Play › Set up** (or Set up Play on Home). It is a checklist that reads the console every few seconds and ticks each step by itself: connect to the PS5 (the helper running), sign in to a user, give that user an account ID (Accounts), sign the account in offline with np-fake-signin (**Sign in** in the checklist gets it from its project page and sends it; restart the PS5 afterwards, run your jailbreak and send the helper again, and the step checks the sign-in by itself once the console is back), turn Remote Play on (one button, and allow it for the user on newer firmware), let the PS5 be woken from rest mode (only the console shows these settings, so you tick that one yourself), pair this app (one button), and play. The open step is always the next one to do.
+
+Need help setting up Remote Play on a jailbroken PS5? This video by Modded Warfare walks through it step by step: [Play Online with your friends via Remote Play on a Jailbroken PS5!](https://youtu.be/Q5JqpK48Bjc). The console side (the jailbreak, the kernel patcher and the sign-in payload) isn't part of PS5Upload, so the video is the best place to start for it. Play uses the PS5's own Remote Play, so that has to work on the console first; once it does, the checklist above takes care of the rest.
 
 **Q: How does Remote Play work on a phone?**
 Held upright, the picture is at the top and its controls are under it: **Full screen**, **Stop**
@@ -3042,6 +3373,87 @@ goes full screen by itself (turn it back to return to the page); the only contro
 full screen or stop the stream. Back leaves full screen and keeps playing; **Stop** is in the ⋯
 menu. The screen stays awake while you play, and Settings has the controller's size and opacity.
 In the Android app, full screen hides the status and navigation bars (swipe from an edge to see them) and holds the phone in landscape.
+
+**Q: How do I press the PS button?**
+On the PS5, a short press of PS opens the control center (the cards along the bottom), and holding
+it for about a second goes to the home screen. On a controller the PS5 hasn't seen before, PS
+brings up "Who's using this controller?". Every way below sends both: a tap is a short press, and
+holding is a long press for as long as you hold.
+
+When you play on your own PS5 (Play), with the stream playing and the app in front:
+
+- **Your controller's PS button** (DualSense or DualShock 4, by USB or Bluetooth), or the home
+  button of another controller (Xbox, Switch Pro, 8BitDo, Stadia), where the system lets it
+  through (see below).
+- **The PS button on the stream's bar** (computer): click it for a short press, keep the mouse
+  button down for a long one. Its tooltip names the key.
+- **The H key.** Tap it or hold it. Change it under Play › Settings › Controls › Keyboard controls.
+- **Phone or tablet:** **PS** at the bottom middle of the on-screen controller (hold it for the
+  home screen: it says so while you hold), or in full screen the **⋯** menu's **PS** (tap it, or hold it
+  for the home screen; the menu closes when you let go).
+- **Create + Options together**, once you turn on Play › Settings › Controls › Controller buttons ›
+  **Create + Options together send PS** (on an Xbox controller: View + Menu). It is off by default
+  because some games use the two together. Hold both for a long press.
+
+When the controller's own home button does nothing:
+
+- **Windows with an Xbox controller:** Windows' Game Bar takes the Xbox button. Turn that off in
+  Windows Settings › Gaming › Game Bar ("Open Game Bar using this button on a controller"). Even
+  then the app may never be given the Xbox button, so the app shows a tip once and the bar's PS
+  button, H, or Create + Options are the sure ways.
+- **Steam running:** with Steam Input on for your controller, Steam takes the home button. Turn
+  Steam Input off for that controller in Steam's controller settings, or close Steam while you play.
+- **Mac, iPhone and iPad:** while a stream plays, the app asks the system to leave the PS button to
+  the game instead of its Games overlay. On an iPhone or iPad the system only agrees when the
+  controller's Home button setting (Settings › General › Game Controller) lets apps use it; if not,
+  use the on-screen PS or the **⋯** menu.
+- **Android:** the app takes the PS button from Android's Home while a stream plays. In a browser on
+  Android, PS is Android's Home: use the page's PS button.
+- **A TV remote** has no PS button: connect a controller, or a keyboard and press H.
+
+The app never uses the PS button for itself (no menu, no leaving full screen), so a press only ever
+goes to the PS5. While Play's Settings or a box (passcode, typing) is open over the stream, the
+controller is the app's and the PS5 gets nothing.
+
+**A friend joining your Play Room** (in a browser, in the app, or on a phone) sees "Who's using this
+controller?" on your TV after their first press. To answer it:
+
+1. Press **PS**: their controller's PS button, the **Press PS** button in the page's "One more step
+   on the TV" card, the **PS** button on the page's bar, **H** on a keyboard, or **PS** on the
+   on-screen controller.
+2. Move to **Quick Play** (or their own user) with the D-pad, the left stick or the arrow keys.
+   Never the host's user: that ends the host's game.
+3. Press **✕** (Enter on a keyboard). A first ✕ counts only after a move, so the host's user can't
+   be picked by accident.
+
+If the host has **Block PS & Create for friends** on (the default), friends have PS only while they pick a user;
+after that their PS does nothing and the page says so. Someone watching (a viewer) has no
+controller: nothing they press reaches the PS5. On PS5Upload Play (a friend's PS5), hold **OPTIONS +
+TOUCHPAD** for the PS button. With a phone as the controller for Play on your computer, use **PS** on
+the phone's on-screen controller.
+
+**Q: On a phone or tablet, how do I press L3, R3 and PS, and type?**
+The on-screen controller (in the app on a phone or tablet, and on the page a friend opens from a
+Play Room link) has both sticks, the D-pad, the face buttons, L1, R1, L2, R2, Create, Options, PS
+and a touchpad strip.
+
+- **PS:** the **PS** button at the bottom middle. Tap it for the control center, hold it for the
+  home screen. In full screen the **⋯** menu has **PS** too.
+- **L3 and R3** (pressing a stick in): the on-screen sticks can't be pressed in. Connect a
+  controller by USB or Bluetooth, or a keyboard: **F** is L3 and **G** is R3. In Play on your own
+  PS5 you can change the keys in **Play › Settings › Controls › Keyboard controls**, and make
+  another button of a controller send L3 or R3 in **Controller buttons**.
+- **Touchpad:** slide on the strip to swipe, tap it to press it.
+- **Typing:** when a game or the PS5 opens its keyboard, a text box shows over the stream and your
+  phone's keyboard opens. What you type goes to the PS5 as you go, in any language. **Done** keeps
+  it, **Cancel** drops it.
+- **Touchpad mode:** the **Controller / Touchpad** switch over the picture turns the screen into
+  the PS5's mouse: drag to move, tap to click, two fingers to right-click or scroll. **⌨** opens
+  your phone's keyboard and types as a real keyboard on the PS5, with a US layout: only English
+  letters, numbers and symbols. For other letters, use a text box on the PS5. Touchpad mode needs
+  the PS5's keyboard and mouse to be available (the helper running); otherwise the switch says why.
+- **Size and opacity:** **Controller size** and **Controller opacity** in Play's settings. **On-screen
+  controller** chooses when it shows: on touch screens, always or never.
 
 **Q: What is Hush, and why does Play ask to pause it?**
 Hush is a third-party payload that stops the console recording gameplay. It also turns off the
@@ -3073,6 +3485,57 @@ no keys or controller presses while you type. It is experimental.
 **Q: A game says Remote Play isn't available, or the picture goes black.**
 Some games and apps forbid Remote Play: the stream is refused when they start, a "can't be streamed" notice appears during the stream, or the picture turns black. That is the game's own setting, not a fault in the app. **Remote Play Unlock** (by earthonion) patches the PS5's Remote Play service so those games stream: open **Payloads**, find Remote Play Unlock and load it; the PS5 shows "Remote Play prohibition patch applied". It works on firmware 3.20, 10.01, 12.00, 12.70 and 13.60 and refuses others by itself. The patch lives in memory only, so load it again after every reboot (it is not needed per game); to have it loaded each boot, add it to your autoloader (in Payload Manager, **Load at boot**). It runs once and exits, so it never shows as running. A black picture with every game is something else: see "What is Hush, and why does Play ask to pause it?"
 
+**Q: Can I play on the PS5 itself while Play (Remote Play) runs, for example to Go live or host a Play Room?**
+Yes, with a second PS5 user. A pairing in PS5Upload belongs to **one PS5 user**, and Play always
+streams as the user it was paired as: Play shows it under Start as **Streams as**. When a
+controller at the PS5 picks that same user, the PS5 ends the stream (its own rule; the app can't
+turn it off). So the stream runs as a second user, and you play on the couch as your main user
+with your saves.
+
+Set it up once:
+
+1. In **Play**, press **Stream as another user…** (or **Play › Set up › Add another PS5 user**).
+2. On the PS5, switch to the second user (an extra account, signed in, with Remote Play allowed
+   like the first). The guide sees the switch by itself when the helper runs.
+3. Press **Pair**. Your main user's pairing is kept, and Play now streams as the second user.
+   With more than one paired user, **Play as** next to Start picks which one.
+
+Then each time:
+
+1. On **Play**, check that **Play as** (or **Streams as**) shows the second user, press
+   **Start**, and open your Play Room or **Stream** › **Go live**. Turn **Picture on this device**
+   off if you watch on the TV.
+2. Turn on the controller at the PS5. When it asks who is using it, pick **your main user**.
+
+If the PS5's user at the start is the same one the stream uses, the room and Go live panels say so
+before you pick at the couch. If the stream still ends, Play says whether the stream's own user was
+picked on the PS5. Don't use a controller at this computer or phone at the same time, and mute the
+TV or the stream if you hear the sound twice.
+
+**Q: A friend joins, my controller at the PS5 turns off, and when I turn it on and pick my profile, the whole session ends.**
+That is the PS5's rule above: Play streams as the PS5 user it was paired as, and the PS5 gives
+that user to the stream, so a controller at the PS5 that was using it can go off. When a
+controller at the PS5 picks that same user again, the PS5 ends Remote Play for everyone. The app
+can't turn that rule off. What works:
+
+1. Stream as a **second PS5 user** (**Play › Stream as another user…**, see the answer above), and
+   when your controller at the PS5 asks who is using it, pick **your main user**, not the one
+   Play streams as.
+2. In a Play Room, choose who friends play as in **Settings › This PS5 › Play Room › Guests play
+   as** (a profile such as Guest 1, signed in on the PS5), so a friend's controller never asks
+   for the stream's user.
+
+If the stream still ends, Play says whether the stream's own user was picked on the PS5.
+
+**Q: I share the PS5Upload window on Discord, but my friends don't hear the game.**
+On Windows, the app's sound comes from a helper process that draws the app, not from the PS5Upload
+window itself, so a window share on Discord may send only the picture. Three ways that work:
+
+- Share your **whole screen** on Discord instead of the window: that sends the computer's sound.
+- Let friends watch through PS5Upload: open a **Play Room** and let them join as **viewers**. They
+  get the picture and the game's sound straight from you, in their browser, phone or PS5.
+- Use **Stream** › **Go live** to send the stream, sound included, to a streaming site.
+
 **Q: Part of the Play picture is cut off, or it looks stretched.**
 **Picture size** decides how the picture fits the screen: **Fit** shows the whole picture with black bars where the shapes differ (the default), **Fill** fills the screen and crops the edges, **Stretch** stretches the picture to the whole screen. It shows in full screen: on the page the picture's box is the picture's own shape, so all three look the same there. **Fit** never cuts anything off: like a video player, the whole picture always shows, with black bars at the sides or top and bottom when the shapes differ. On a 16:9 screen (the picture's own shape) all three look the same. Change it in full screen without leaving it: the **Picture size** menu on the bar (desktop), or the Fit / Fill / Stretch row in the **⋯** menu (phones). It's also in Play › Settings, and it applies at once. Before 9.2.0, the Windows app could show the picture enlarged with its right and bottom cut off (#538); update to fix it.
 
@@ -3085,7 +3548,14 @@ still looks wrong, set Play › Settings › **Video decoding** to **Software** 
 **H.264** (they apply the next time you start), and send a bug report.
 
 **Q: Does my phone controller (Backbone, Razer Kishi, GameSir, Scuf Nomad...) work with Play?**
-Yes. Phone controllers, USB-C or Bluetooth, are game controllers to the phone, so Play reads them like any other: connect it, press a button, and it plays (the on-screen controller hides). If the browser doesn't recognise one, it still plays in the usual layout; if a button is wrong, open Play › Settings › Controls › Controllers › **Map buttons** and press each button as asked (any step can be skipped). **Set an extra button** gives a back button or paddle any PS5 button. Mappings are saved per controller. In the Android app the app also hands controllers to the page itself, for phones whose system browser misses them; on iPhone the app makes sure the page has the focus controllers need.
+Yes. Phone controllers, USB-C or Bluetooth, are game controllers to the phone, so Play reads them like any other: connect it, press a button, and it plays (the on-screen controller hides). If the browser doesn't recognise one, it still plays in the usual layout; if a button is wrong, open Play › Settings › Controls › Controllers › **Map buttons** and press each button as asked (any step can be skipped). **Set an extra button** gives a back button or paddle any PS5 button. Mappings are saved per controller. A stick that moves by itself (drift) gets its own **Stick dead zones** there: let go of it, see how far out it rests, and set its zone a little past that. In the Android app the app also hands controllers to the page itself, for phones whose system browser misses them; on iPhone the app makes sure the page has the focus controllers need.
+
+**Q: A stick moves by itself (drift). Can I give it a dead zone?**
+Yes, per controller (13.0.0): **Play › Settings › Controls › Controllers › Stick dead zones**. Let
+go of the stick, see how far out it rests (the readout shows it live), and set its zone a little
+past that; pushed all the way it still reaches the end. Under 8% is the usual small zone, and
+**Reset** puts it back. It is saved for that controller and applies in Remote Play, Play Rooms and
+the phone pad.
 
 **Q: Linux: my DualSense has no touchpad, motion or adaptive triggers.**
 The app needs to open the controller, and on Linux `/dev/hidraw*` is root's unless a udev rule says
@@ -3151,7 +3621,7 @@ never reach the agent. MCP.md lists those tools.
 
 **Q: What can't the API or an agent do?**
 Schedules, play time and the notification inbox live in the app on each device, and a phone as a
-controller and a friend joining Play Together are for the person holding that device. API.md lists what
+controller and a friend joining a Play Room are for the person holding that device. API.md lists what
 to use instead.
 
 **Q: Can I install a package while I play?**
@@ -3212,6 +3682,26 @@ says it isn't available and keeps Controller; turn the mode on again to retry, a
 firmware. On a phone or tablet, the **Controller / Touchpad** switch over the picture makes it the
 PS5's touchpad, and ⌨ types on the PS5.
 
+**Q: Keyboard & mouse is on and the app says "PS5 sees: mouse ✓", but the mouse does nothing. Why?**
+The PS5's own menus (the home screen, Settings, the game library) don't use a mouse at all: there
+is no pointer, so moving or clicking the mouse there does nothing. Use the keyboard for the menus: the arrow keys move, **Enter** picks and
+**Esc** goes back. The mouse works in games that support a mouse and keyboard on PS5; many games
+don't, and then only the controller works there. "mouse ✓" means the PS5 has the mouse: turning
+Keyboard & mouse off makes the PS5 show "Mouse disconnected". It is the console's own mouse, not a
+USB device, so there is no device ID to change. The mouse reaches the PS5 only after you click the
+picture (or, where the browser won't capture the pointer, while it is over the picture). If a game
+that supports a mouse still ignores it, try **Mixed**, and send us a log with the game's name.
+
+**Q: A stream kept my keyboard and mouse. How do I get them back?**
+Press and let go of Ctrl+Alt (Ctrl+Option on a Mac), or hold Esc for about 1.5 seconds (unless
+**Hold Esc to release too** is off in Play › Settings › Controls). In the desktop app on Windows,
+Ctrl+Alt is also read from the system, so it works even when the picture isn't getting your keys
+and even if you changed the release shortcut. Switching to another window (Alt+Tab), or the stream
+ending, gives them back too. If nothing else works on Windows, press Ctrl+Alt+Del and pick Cancel:
+Windows frees the mouse, and you can click outside the app. If keys still act strangely after
+that, press and let go of Ctrl, Alt, Shift and the Windows key once each. Then send a bug report
+from the app: it records when the keyboard and mouse were taken and given back, and why.
+
 **Q: Can I sharpen the Play picture or crop an ultrawide game?**
 Play › Settings › **Picture**: Sharpen, Brightness, Contrast, Colour, Crop to 21:9 and
 Sharp pixels, applied at once. If the device cannot keep up (or has no WebGL 2) they turn off by
@@ -3235,21 +3725,43 @@ Experimental, from 9.5.0. First turn on **Microphone (experimental)** in Play �
 Then press the **Microphone** button on the picture's bar (desktop and full screen), or **Mic** in
 the **⋯** menu (phones). It's off until you press it; the first press asks
 for permission to use the mic. While it's on, the icon has a red dot and your voice is sent to the
-PS5 the way chiaki-ng sends it, meant for party and game chat. Press it again to turn it
+PS5 for party and game chat. Press it again to turn it
 off: the mic is released and the console's mic is muted. It also turns off when the stream stops
 or moves to another window. Echo cancellation and noise suppression are on, so headphones aren't
 required, but they help. The button is missing where the browser can't encode the sound the way
 the PS5 expects (it needs WebCodecs audio encoding with Opus: current Chrome and Edge have it;
 other browsers and the Linux desktop app may not). Nothing about the mic is saved.
 
-It's experimental: it follows chiaki-ng's microphone code byte for byte (the same 48 kHz Opus
-frames, packets and encryption). If your friends can't hear you, or the stream misbehaves while the
+It's experimental: the sound goes to the PS5 as 48 kHz Opus over the stream's own encrypted
+connection. If your friends can't hear you, or the stream misbehaves while the
 mic is on, turn it off and tell us in a GitHub issue. The desktop apps ask the system for the mic (on
 macOS: System Settings › Privacy & Security › Microphone; on Android and iPhone, the usual
 permission prompt). If you said no once, allow it there and press the button again.
 
 **Q: Which browser should I use for Play in the web UI?**
 Chrome or Edge (on Android, Chrome). Play is made and tested for them. In Firefox and Safari, Esc always leaves full screen, so it can't be the controller's ○ there; Firefox has no picture in picture, and Safari's shows the picture only. The web UI says so on the Play page in those browsers. On iPhone and iPad every browser is Safari underneath, and Play works there on a secure page (`https://`, or the computer itself): browsers keep the video decoder Play uses for secure pages, so over a plain `http://<IP>:19113/` address a phone's browser says it cannot play a stream; use the Android or iPhone app to play on a phone. The desktop and Android apps don't depend on your browser.
+
+**Q: In the web UI over `http://`, my controller does nothing and the picture is plainer. Why?**
+Browsers keep the controller (the Gamepad API) and their best video decoder for secure pages. A
+page opened as `http://<name or IP>:<port>` from another device is not one, so the browser hides
+every controller from it and the stream plays the simpler way; keyboard and mouse still work.
+The Play page says so when it happens. Any one of these fixes it:
+
+- Open the web UI as `https://`, for example with `tailscale serve` on the engine's computer.
+- On the engine's computer itself, open it as `http://localhost:<port>`.
+- In Chrome or Edge, add the page's address (for example `http://my-mac.tailnet.ts.net:19113`)
+  under `chrome://flags/#unsafely-treat-insecure-origin-as-secure` and restart the browser.
+
+The desktop, Android and iPhone apps are secure pages of their own and need none of this.
+
+**Q: Play Together in the Docker web UI says the engine refused this page's name.**
+The engine is in Docker Desktop (Mac or Windows) or behind a reverse proxy, which makes every
+device look like the engine's own computer, so the routes for Play Together and Go live check the
+name the page was opened by. Tailscale names (`….ts.net`), `.local` names and one-word names work
+from engine 13.0.12. For any other name, add it on the engine, for example
+`PS5UPLOAD_ALLOW_HOST=ps5.example.com`, and restart it. In Docker Desktop also set
+`PS5UPLOAD_PKG_HOST_IP` to the computer's LAN address: inside Docker Desktop the engine only sees
+its virtual machine's address (192.168.65.x), which the PS5 and your friends cannot reach.
 
 **Q: Does Play turn on Game Mode?**
 Where the system lets an app ask for it, yes, and only while the picture plays:
@@ -3272,6 +3784,86 @@ On Linux the app's window plays video through the system's GStreamer, and some d
 Chrome and Chromium carry their own decoder, so Play also works from them through the web UI.
 The app now checks for a decoder before it wakes the console and, without one, says what to install.
 
+**Q: Play on Linux decodes without the graphics card (#996).**
+On Linux the app's window decodes the picture with GStreamer. GStreamer uses the graphics card
+only when it has a VA decoder (`vah264dec`, `vah265dec`) and the card's VA driver loads; otherwise
+it decodes on the processor, which at 1080p60, in HEVC most of all, can skip frames on a small
+PC. The app asks for the graphics card either way, and the system accepts the request even when it
+then decodes in software, so the request alone says nothing.
+
+When the app sees this during a stream (at 1080p or higher, or when decoding a frame takes longer
+than the frame lasts), it shows a short note over the picture that links here. Until the steps below
+are done, 720p in Play › Settings › Picture plays smoothly on most PCs.
+
+**How to see which one is used.** When the picture starts, the app's log has a line like
+`video frames come out of the decoder as NV12 (webcodecs-hw, GStreamer's vah265dec)`. `webcodecs-sw`
+with `avdec_h265` or `avdec_h264` means software. A bug report says the same under
+`media.linux` (the decoders GStreamer has, their ranks, and which libva was loaded) and
+`remote_play_client` (`video_path`, `frame_format`). Frames in I420 usually mean software, NV12 the
+graphics card.
+
+**What to install.** The computer needs the VA driver for its graphics card, and for the `.deb` or
+`.rpm` also GStreamer's VA decoders (the `.zip` carries its own):
+- Arch, CachyOS, Manjaro, SteamOS-like systems: `sudo pacman -S libva gst-plugins-bad`, and the
+  driver: AMD `mesa` (older systems: `libva-mesa-driver`), Intel `intel-media-driver`
+- Debian, Ubuntu, Mint: `sudo apt install gstreamer1.0-plugins-bad`, and the driver: AMD
+  `mesa-va-drivers`, Intel `intel-media-va-driver`
+- Fedora: `sudo dnf install gstreamer1-plugins-bad-free`, and the driver: AMD
+  `mesa-va-drivers-freeworld` from RPM Fusion (Fedora's own `mesa-va-drivers` leaves H.264 and
+  HEVC out), Intel `intel-media-driver`
+
+To check the driver itself, `vainfo` (package `libva-utils`; on Debian, Ubuntu and Mint the
+package is called `vainfo`) should list `VAProfileH264…` and `VAProfileHEVCMain` with
+`VAEntrypointVLD`. Restart the app after installing.
+
+**Step by step on Ubuntu 24.04 / Linux Mint 22 with an AMD card** (an Intel card: replace
+`mesa-va-drivers` with `intel-media-va-driver`):
+1. `sudo apt install mesa-va-drivers gstreamer1.0-plugins-bad gstreamer1.0-tools vainfo`
+2. `vainfo` names the driver (`Mesa Gallium driver … radeonsi` for AMD) and lists
+   `VAProfileH264High : VAEntrypointVLD` and `VAProfileHEVCMain : VAEntrypointVLD`.
+3. `gst-inspect-1.0 vah264dec` and `gst-inspect-1.0 vah265dec` each print a page about the decoder
+   (from `gstreamer1.0-plugins-bad`). "No such element or plugin" means GStreamer's VA decoders
+   are missing or can't open the card. `gstreamer1.0-vaapi` (`vaapih264dec`) is not needed.
+4. In PS5Upload, Settings › Window › Graphics › **Hardware video decoding** must be on, then
+   restart the app.
+
+Both checks passing while Play still says the processor decodes means the app's own switch is off:
+the note over the picture then says so and opens Settings.
+
+**The `.zip` (AppImage).** Up to 13.0.7 its own copy of the graphics card's video library (libva)
+looked for drivers only where Ubuntu keeps them and could not load a driver made for a newer libva,
+so it decoded in software on most other systems even with everything installed. From 13.0.8 the
+app uses the computer's own libva when it is at least as new as the one it carries; the startup log
+says `video decoders: H.264 …, HEVC …` with the libva in use. To keep the AppImage's own libva,
+start it with `PS5UPLOAD_SYSTEM_LIBVA=0`.
+
+**Software on purpose.** Settings › Window › Graphics › Hardware video decoding off, Safe graphics
+mode, or a crash while the picture started (see "Pressing Play crashes the whole app on Linux")
+rank the graphics card's decoders out; the log line then shows `avdec_…`. Since the release after 13.0.19, a crash
+while the picture starts on a computer whose graphics card has already shown pictures costs only
+that one launch: the next start uses the card again, and only a second crash in a row keeps it off
+(up to 13.0.19, one crash turned it off until you switched it back on). A bug report says
+`ranked_out_by_app: true` under `media.linux` when the app's own switch is why the card isn't used.
+
+**The window goes white during Play.** The window's page runs in a separate process
+(WebKitWebProcess); when it crashes or runs out of memory, the window used to stay white until the
+app was restarted. Since the release after 13.0.19 the app reloads the page by itself and writes why to its log
+("the window's web process ended: it crashed" or "it ran out of memory"). If it keeps happening,
+`journalctl --since "15 min ago" | grep -iE "webkit|ps5upload|oom|segfault"` right after shows
+the system's side; attach it with a bug report.
+
+**1080p stutters while 720p is smooth, with the graphics card decoding.** The app turns WebKit's
+DMA-BUF renderer off on most Linux computers to avoid a white window, so each decoded frame is
+copied through the processor, and at 1080p a WebKitGTK bug (up to at least 2.52.6) cuts that copy
+short, so drawing falls back to a slow path. Since the release after 13.0.20, **Settings › Window ›
+Graphics › Faster video (experimental)** keeps WebKit's own renderer instead (off by default;
+applies after a restart; Safe graphics mode wins over it). If the window goes white or the app
+crashes twice in a row with it on, the app turns it off by itself and says so once. The startup
+log says `[linux] renderer: DMA-BUF on/off …`, and a bug report has `gpu_renderer_saved` and
+`launch.gpuRenderer` / `launch.dmabufOff` under `media.linux`. The setting is the file
+`~/.config/com.phantomptr.ps5upload/gpu-renderer`; if the window is too white to reach Settings,
+delete that file or start the app with `--safe-graphics`.
+
 **Q: What does Play (Remote Play) do, step by step?**
 Play streams a PS5 into the app (desktop, web UI, Android and iPhone) and lets you play it with a
 controller connected to the computer, the keyboard, or touch. It wakes a console in rest mode and
@@ -3282,7 +3874,11 @@ can (see "How do I set Play up?"):
 1. **Sign in to a user on the PS5.** If the user has a login passcode, the app asks for it when
    the PS5 does (see "My PS5 profile has a passcode").
 2. **Give that user an account ID.** A PSN-linked user has one; an offline user gets one in
-   Accounts › Users (write it down: saves made afterwards are tied to it).
+   Accounts › Users (write it down: saves made afterwards are tied to it). **On a region-locked
+   or language-locked console (for example a Japan model), first switch the PS5 back to the
+   language it was sold with**, and keep it there for this step and the next: changing a user's
+   account information in another language can make the PS5 remove that user (see "Pairing
+   refused (80108b03) on a console whose language was changed").
 3. **Sign the account in to PlayStation Network (offline)** if the console's own Remote Play
    setting is greyed out (see "The PS5 won't let me turn on its own Remote Play setting"), then restart the PS5.
 4. **Turn Remote Play on**: Settings › System › Remote Play. The app can switch it on, and on
@@ -3292,8 +3888,8 @@ can (see "How do I set Play up?"):
 6. **Pair the app**: the Pair button in Play › Set up (or Connection › Wake & sign in › Set up).
    One click; the keys stay on this computer. Do it again after resetting the console or
    changing the user. If it fails, the message gives the console's reason, and **Pair with the
-   PIN shown on the PS5** pairs the way PS Remote Play does: on the PS5 open Settings › System ›
-   Remote Play › Link Device and type the 8-digit number it shows. That needs no helper, so it
+   PIN shown on the PS5** pairs with the PS5's own link code instead: on the PS5 open Settings ›
+   System › Remote Play › Link Device and type the 8-digit number it shows. That needs no helper, so it
    works on any firmware. If it says 80108b03, the step is on the console: open Settings › System ›
    Remote Play and turn on Enable Remote Play (greyed out: this PS5 user's account usually isn't
    activated, so activate it in Accounts › Users; still off, or won't stay on: run the offline sign-in
@@ -3306,8 +3902,8 @@ can (see "How do I set Play up?"):
 
 If the picture stays black or stutters, use a wired connection or 5 GHz Wi-Fi, try 720p or 30 fps,
 and let the app through this computer's firewall on the local network (TCP and UDP 9295–9304). A
-browser needs WebCodecs (a current Chrome, Edge or Safari). To use Sony's PS Remote Play app or
-chiaki-ng instead, **Generate PIN** under **Accounts** registers a device without the PS5's menus.
+browser needs WebCodecs (a current Chrome, Edge or Safari). To link another Remote Play app to the
+PS5, **Generate PIN** under **Accounts** registers it without the PS5's menus.
 Play › Set up lists what to check if it still does not work.
 
 Play shows the console selected in the app. If another console is streaming, it keeps
@@ -3360,12 +3956,66 @@ User.
 The PS5 offers Settings › System › Remote Play only to an account signed in to PlayStation
 Network. Open **Accounts** › **Sign in to PlayStation Network (offline)**: it checks that the
 signed-in user has an activated account, then sends earthonion's np-fake-signin and runs it on
-the PS5. ps5upload doesn't download it: get the PS5 build from its project page, and **Sign in**
-asks for the file. Nothing is sent to Sony. Restart the PS5 afterwards. Before it runs, the
-helper keeps a copy on the PS5 of every setting and file np-fake-signin changes; **Undo sign-in**
-on the same card puts them back (restart again afterwards). In the web UI, send np-fake-signin
-from **Payloads** instead (Undo works there too, but nothing is kept unless the desktop app ran
-the sign-in).
+the PS5. **Sign in** gets the newest PS5 build from np-fake-signin's project page when you press
+it, shows its version and checksum before sending, and keeps the copy under **Payloads › Your
+payload sources**; **Use a file instead…** (desktop app) sends a PS5 build you downloaded
+yourself. Nothing is sent to Sony. Restart the PS5 afterwards. Before it runs, the helper keeps a
+copy on the PS5 of every setting and file np-fake-signin changes; **Undo sign-in** on the same
+card puts them back (restart again afterwards). The same steps are in **Play › Set up**, and this
+video walks through the whole console setup: [Play Online with your friends via Remote Play on a
+Jailbroken PS5!](https://youtu.be/Q5JqpK48Bjc)
+
+**Q: I signed in offline and restarted, but the PS5 still isn't signed in (or Enable Remote Play is still greyed out).**
+The PS5 uses np-fake-signin's sign-in only after a restart, and **Play › Set up** checks it for
+you when the console is back: it shows what it can read and the most likely reason first. In
+order, what to check:
+
+1. **Do a full restart**, not rest mode. The jailbreak and the helper don't survive it: run your
+   jailbreak again, then send the helper again (Connection). Until the helper answers, the app
+   can't check anything.
+2. **Sign in to the same user** on the PS5 that the sign-in was run for. np-fake-signin works on
+   the user in front, and finds that user's account by name: the account and the user must have
+   the same name, and the account needs an account ID (step 3 of Play › Set up). A restart can
+   drop an account ID; step 3 offers to put the same one back.
+3. **Use the newest PS5 build.** **Sign in** gets it from the project page by itself; a file you
+   picked yourself may be an old copy or the PS4 build.
+4. Still not signed in after all that? Run **Sign in** once more with that user signed in on the
+   PS5, restart, and if it is the same again, save a report on the **Bug Report** page.
+
+Then turn on **Settings › System › Remote Play** on the PS5 (or with the button in step 5).
+np-fake-signin itself isn't part of PS5Upload; its project page lists its own requirements.
+
+**Q: Pairing refused (80108b03) on a console whose language was changed.**
+**Change a user's account information only while the PS5 is in the language it was sold with.**
+On a console locked to a region or a language (reported on a Japan model whose system language
+had been changed with a plugin), changing account information in another language makes the PS5
+remove that user: setting the account ID, and the offline sign-in, both count. With the user gone
+there is nobody to pair with, so Play › Set up says "The PS5 refused the pairing (80108b03)", or
+the user you set up keeps vanishing, or its account ID is gone again.
+
+What to do:
+1. Switch the PS5 back to its original language (Settings › Language, or the plugin you used).
+2. Create or pick the user again on the PS5.
+3. Set the account ID again (Accounts › Users, or step 3 of Play › Set up), run the offline
+   sign-in if you need it, and restart the PS5.
+4. Pair.
+
+The reporter could change the language back afterwards and keep playing; do any later change to
+the account (a new ID, another sign-in) in the original language again. The app only writes the
+account ID and the account's active state; removing the user is the console's own doing. The app
+tells you when it sees this: Accounts and Play › Set up show a note when a user it set an ID for
+is no longer on the PS5, and say so when the PS5 did not keep the ID.
+
+**Q: Play says "This PS5 doesn't recognise this pairing any more" (HTTP 403 / 80108b26).**
+The PS5 forgot this app's pairing, but the app still has it saved. This happens after resetting
+the console (or restoring it), and after removing paired devices on the PS5 (Settings › System ›
+Remote Play). Devices paired after that can still work, so nothing is wrong with the PS5 itself.
+
+Press **Pair again** under the message: it opens **Play › Set up** for that console with the old
+pairing marked as no longer working, and the pair step opens. Turn Remote Play on again if the
+reset switched it off (the earlier steps say so), press **Pair** (or pair with the PIN shown on
+the PS5), then press Start. The app never deletes the saved keys by itself: a new pairing for the
+same PS5 user replaces them, and **Forget** under the pair step removes an old one.
 
 **Q: After signing in from Accounts, the PS5 asks to "Temporarily Disable PS5 Console
 Restrictions" before games open.**
@@ -3423,41 +4073,425 @@ on the PS5, and **More → Snapshots** lists them to restore later. It is meant 
 state and configuration — before a bulk operation, not as a game backup.
 For save data specifically, use the Save data screen.
 
+**Q: Why does a folder in Files show "—" for its size? Can it show how big a game folder is?**
+A folder's size means counting everything inside it, so Files never does that on its own. It
+shows a size only when it already knows one, with its age (for example "48.2 GiB · 2 days ago");
+otherwise "—". To get one, use **Measure size** on a folder (its ⋮ menu or right-click, also for
+several selected folders) or **Measure everything here** in the ⋯ menu for every folder in the
+one you're in. Folders are measured in the background, one at a time; **Stop measuring** stops
+them, and measuring waits while a transfer or install runs on that PS5. The size is what the
+folder takes on the drive, so a game converted to zstd packs shows its packed size. Sizes the
+app already worked out are reused for free: a **What takes space?** look at a folder, and the
+clean-up scan. A size is dropped when PS5Upload writes, deletes or moves something in that folder;
+a change made another way (on the PS5 itself, another tool) is not seen, which is why each size
+shows how old it is. Sorting by size puts folders with no known size last. This works for the
+PS5's drives (internal, M.2, USB, and shares mounted on the PS5), not for your computer's side.
+**Settings › Files & saves › Keep folder sizes fresh** (off by default) re-measures sizes the app
+already knows, at most once a day, only in folders you open, and only while nothing else runs on
+that PS5.
+
+---
+
+## Play Rooms: play with friends
+
+**Q: Internet rooms stopped working: "Can't reach the rooms list", or invites over the internet fail. Why?**
+Since 2026-12-04 the rooms server only serves PS5Upload 13.0.17 or newer (older versions don't say
+which app they are, so the server can't tell them apart from other programs and turns them away).
+**Update PS5Upload** on every device that hosts or joins: the desktop app, the phone app and the
+Docker image. Rooms on your home network (Playing nearby) don't use the server and keep working on
+any version. From 13.1.1 the Rooms list and Play Room show the server's status ("Rooms server:
+online", "unreachable", or "Update PS5Upload to use internet rooms").
+
+**Q: What is a Play Room?**
+Your PS5 game, opened to friends (13.0.0; it used to be called Play Together). You stream your PS5
+with Play, and friends join as Player 2, 3 and 4 from a phone, a computer, a TV or their own PS5,
+each with their own controller. Open it in **Play › Play Room**, which has three tabs: **Your
+room** (make and run yours), **Rooms** (find one to join) and **Join with a code/link**. "How do I
+play with a friend as Player 2?" walks through a first game.
+
+Making a room asks for a **name** (3 to 32 characters), the **size** (2, 3 or 4 players, you
+included), **who can see it**, an optional **password**, and under **More**: approvals, chat,
+voice, language, region, watching, and **Show on this network** (PS5s and phones on your Wi-Fi can
+ask without a code). The game is picked up from what your PS5 is playing. You can change all of it
+later in **Room settings** while the room is open. Your invite link and code keep working whatever
+you change.
+
+**Q: Do I need a PS5 to join a friend's room or watch?**
+No. Only the person hosting the room needs a PS5. To join as a player or ask to watch, you need:
+
+- **In a browser** (a computer, phone or tablet): nothing to install. Open your friend's invite
+  link, or find a room on the website's **Rooms** page, and ask to join or to watch.
+- **In the app** (Windows, macOS, Linux, Android, iOS, or the Docker web UI): no PS5 added. On the
+  first start, **I only want to join friends** skips adding one; **Play** then opens on **Rooms**,
+  and **Join with a code/link** takes your friend's link or code. A PS5 you added that is off or
+  away does not get in the way either.
+- **On a friend's PS5 or PS4**: PS5Upload Play (see "PS5Upload Play (on a friend's PS5)").
+
+To play, a controller (or the on-screen one on a phone or tablet) helps; to talk, a microphone.
+Someone watching needs neither. Hosting a room, and Play my PS5, need a PS5 added in the app.
+
+**Q: Who can find my Play Room, and who gets in?**
+**Who can see it** (13.0.0):
+
+- **Private**: not in the Rooms list. People join with your link, QR code or room code, and
+  people you've played with see that it's open (in their Rooms list and in PS5Upload Play). Since
+  13.1.10 the old **Friends** setting is Private.
+- **Public**: anyone using PS5Upload can find it in **Rooms** and ask to join. It asks you to
+  confirm first, and needs **Invites work: Anywhere** (Settings › App › Play Room). People from the
+  public list never get your PS5 user, and PS & Create stay off for them.
+
+Changing who can see it never removes anyone. Whoever finds it, **you still decide who plays**:
+each ask shows over your picture and in the room with **Let in** and **Say no** (and **Let all from
+that PS5 in** for several people on one PS5). Under **Ask me before anyone joins, except:**, people
+you've played with get in without asking (on unless you turn it off), and the password can let
+people in too if you tick it.
+
+**The password** (optional, 4 or more characters) is for people who find your room or come with
+its room code; people you send the room link never need it. After five wrong tries a person waits 10 minutes, and the room tells you
+when many wrong passwords come in, so you can change it. **What people see before joining** is
+yours to choose too: player names, their connection quality, the stream quality and how long you've
+been playing. Never anyone's address.
+
+**Q: What can I do as the host of a Play Room?**
+Each player's menu in your room (13.0.0):
+
+- **Move to Player 2, 3 or 4**, and **Give Player 1** / **Take Player 1 back**.
+- **Mute voice** and **Mute chat** for that person.
+- **Remove…**: **Remove (they can ask again)**, **Remove, and don't let them back in this room**,
+  or **Remove, and block on this computer**. **Room settings › Blocked** lists who is blocked, with
+  **Unblock**, and **Recent players** has **Forget**.
+
+For the whole room: **Lock room** (no one new can ask; **Unlock** opens it again), **Mute all**,
+**Ready check** (everyone answers Ready?), **New link** (the old invite stops working) and **Close
+room**, which asks first while friends are in ("Close your room? Sam leaves the game."). Lowering
+the size below the people already in asks you to remove someone first.
+
+**Q: Two friends have the same name. What happens?**
+Names are unique in a room (13.0.0). The second "Sam" is offered "Sam (2)" (**Join as Sam (2)**),
+or can pick another name. A name is 1 to 24 characters, and room and player names can't hold links
+or long numbers.
+
+**Q: How do I find a room to join?**
+In **Rooms** (13.0.0), in three places with the same rooms:
+
+- **The app:** **Play › Play Room › Rooms**: **Your friends' rooms** (people you've played with),
+  **Nearby** (games on your network) and **Public rooms**.
+- **The website's Rooms page** (`https://ps5upload.phantomptr.com/rooms/`): pick a room, then
+  **Join in this browser**, **Open in PS5Upload**, or **Play on my PS5** (see "What's the easiest
+  way for a friend to join?").
+- **PS5Upload Play** on a PS5: **Join a friend's game** (see "How do I join a game on my TV with
+  PS5Upload Play?").
+
+Each card shows the game, the players and the room's size, a lock when it needs a password, and your
+ping to it (**about … ms** from where you both are, **last time … ms**, or **… ms measured**).
+**Details** shows who's playing, the game, the stream's quality, how long it's been going, and
+whether your connection can carry the stream; the host decides what it shows. Sort by **Best for
+you**, **Lowest latency**, **Game**, **Most players**, **Has space** or **Newest**, search a game, and
+filter by **No password**, **Works with my version**, **Near me** and language (and, in the app
+when your own router is strict, **Works with my connection**: see "A friend can't connect to my
+room"). **Ask to join**
+sends your name (and the password, if needed); the host lets you in. **Hide this host** takes a
+host's rooms out of your list. A room needs PS5Upload 13.0.0 or newer on both sides, and the card
+says when one side has to update. Got an invite instead? **Join with a code/link**.
+
+**Q: Can we chat and talk in a Play Room?**
+Yes (13.0.0), when the host allows it. **Chat**: ready-made quick messages (Ready?, GG, One more?,
+Brb…) and short text, 140 characters at most. **Voice**: push-to-talk, or an open mic where the
+host allows it. Your mic is off until you turn it on.
+
+- **Push-to-talk:** in the app and the join page, hold **Hold to talk** or the **`** key. In
+  PS5Upload Play, hold **Create** (the DualSense's mic works). **Use open mic** appears when the
+  room allows it; use headphones so others don't hear the game twice.
+- **The host** sets **Chat** (Off, Quick messages only, On) and **Voice** (Off, Push-to-talk only,
+  Open mic allowed), can start new players muted, and mutes anyone's voice or chat, or all at once.
+- **For you only:** each person's volume and **Mute**, and **Hide** for their messages. **Tell the
+  host** flags someone to the host.
+- **Accept the rules first.** Before your first chat, voice or public room, each app shows **Play
+  Rooms: you're responsible for what you say and do**; press **I understand** (or **Not now**).
+  **Rules & responsibility** shows it again.
+- In a browser, voice needs the secure (`https://`) invite link; on a plain home-network link the
+  page says "To talk too, open the secure invite link." If the connection gets tight, voice pauses
+  so the game keeps going.
+
+Chat and voice go only between the people in the room: nothing goes through our server, and nothing
+is kept.
+
+**Q: What do Excellent, Good, Playable and Poor mean? And Home network, Tailscale, Internet?**
+Each player's connection has a word (13.0.0), the same in the app, the join page and PS5Upload Play:
+
+| Word | Round trip up to |
+|---|---|
+| **Excellent** | 20 ms |
+| **Good** | 40 ms |
+| **Playable** | 80 ms |
+| **Poor** | more than that |
+
+How steady the connection is, how much it loses and whether it carries the stream count too, and a
+player who keeps falling behind is marked lower. The way they play is **Home network** (your
+Wi-Fi), **Tailscale** (when you both use the Tailscale app) or **Internet**. The shortest way wins
+unless another is a tier better: a Poor home network (a far Wi-Fi extender) loses to an Excellent
+Tailscale. PS5Upload Play keeps the other ways as backups and changes way during the game when the
+one in use stops answering or another stays clearly better ("Now playing over Tailscale"), keeping
+your place. The host sees each player's way, word and delay, for example "Home network · Good ·
+12 ms". Over the internet nothing relays the game: when two networks can't reach each other, it
+says **Couldn't connect from their network**.
+
+**Q: A friend can't connect to my room. What can I do?**
+Over the internet the game goes straight between your computer and your friend's device. Nothing
+relays it, so the two networks have to let that connection through. When they don't, the room and
+your friend's page say why when they can tell (13.0.8): this network blocks the kind of connection
+games need, both routers are strict, a firewall on the computer, and so on. What to check, in
+order:
+
+1. **Run the connection check.** **Settings › App › Play Room › Connection check › Check my
+   connection** (it also runs by itself when a room opens). It says one word:
+   - **Open**: a port is open to the internet; anyone can connect.
+   - **Moderate**: most friends can connect; a friend behind a strict router can't.
+   - **Strict**: your router gives each connection a different address or port; only friends with
+     an open port can connect.
+   - **Not known**: the test servers didn't answer (or only one did, which isn't enough to tell
+     Moderate from Strict).
+
+   Under it: whether your router opens ports by itself, whether IPv6 works, what this computer's
+   firewall does with PS5Upload, and the port in use. The check only looks; it changes nothing on
+   your router or computer.
+2. **Turn on UPnP on your router** (some routers call it NAT-PMP or PCP), and leave **Open a port
+   on my router automatically (UPnP)** on in Settings › App › Play Room. PS5Upload asks for one
+   UDP port only while a room or an invite is open, and gives it back when the room closes or the
+   app quits.
+3. **Or forward the port by hand.** Settings › App › Play Room shows **Port for friends on other
+   networks (UDP)**; it stays the same every time. In your router's settings, forward that **UDP**
+   port to this computer, with the same number outside and inside. Run the check again: it says
+   Open when it can see the forward work (some routers can't be tested from inside your own
+   network; the forward still works for friends). Only this UDP port: never forward the app's own
+   page (port 19113), which has no password.
+4. **IPv6.** When you and your friend both have it, the connection uses it and the address your
+   provider shares between customers no longer matters. There is nothing to set up in the app; the
+   check says whether IPv6 works here. Where your router supports PCP, PS5Upload asks it to let the
+   game's port in over IPv6 while a room is open.
+5. **This computer's firewall.** The check says when it blocks PS5Upload or has no rule for it,
+   and names the program to allow (`ps5upload-engine`) and the UDP port. On Windows this is usually
+   the "allow this app?" question answered with Cancel: open **Windows Security › Firewall & network
+   protection › Allow an app through firewall** and tick PS5Upload's engine for the kind of network
+   you're on (Private or Public). On a Mac: **System Settings › Network › Firewall › Options**.
+   PS5Upload doesn't change these rules by itself.
+6. **Your provider shares your address** (the check says "Your router has no public address of
+   its own"). Opening or forwarding a port can't help then. IPv6 or Tailscale can.
+7. **Mobile data, office, school and hotel networks** are often strict, and some block the kind of
+   connection games need altogether ("This network blocks…"). A friend there can try another Wi-Fi;
+   on mobile data, IPv6 often works when you have it too.
+
+**One open side is enough.** A friend who joins with the PS5Upload app (or PS5Upload Play through
+the PS5Upload on their own network) has their router asked for a port too (13.0.8), so they can
+reach you even when your router is strict, as long as theirs has UPnP on. A friend in a browser,
+or PS5Upload Play on its own, can't do that part: only PS5Upload asks the router.
+
+**When both sides are strict**, nothing above gets through. Tailscale does: you run the Tailscale
+app on the computer that hosts, your friend runs it on the device that joins, both in one
+Tailscale network. Send the same invite link again; it takes Tailscale by itself, and the player
+shows as **Tailscale**.
+
+**Looking for a room to join?** In the app, when your own check says Strict, the Rooms list shows
+**Works with my connection**: it keeps only rooms whose host is Open. A room's Details say
+**Host's connection** (Open, Moderate, Strict, or Not known for a host on an older version).
+
+**Q: How does a room code work?**
+Every open room has a room code: 6 letters and numbers, like `K7M-2QX` (13.1.10). It finds the room
+from anywhere, also when your friend isn't on your network, whether the room is Public or Private.
+Your room panel shows it with **Copy code**. Your friend types it in the app (**Play › Play Room ›
+Join with a code/link**), under **Have a room code?** on the website's Rooms page or join page, or
+in PS5Upload Play (**Enter a room code**). If the room has a password they are asked for it, and you
+still let them in (unless they've played with you and you let those people in without asking). A
+room keeps its code while it is open; **New code** gives it another one, and closing the room ends
+it. If someone keeps typing wrong codes, your room panel says so and offers **New code**. The host's
+PS5Upload needs 13.1.10 or later for its room to be found by code from another network.
+
+**Q: What's the easiest way for a friend to join?**
+Most ways need no typing (13.0.0):
+
+- **Nearby:** on your Wi-Fi, your room shows on its own: in the app under **Playing nearby** and
+  **Rooms › Nearby**, and on PS5Upload Play's home screen as **Join …'s game** (one press). Room
+  settings › **Show on this network** turns it off.
+- **Play again:** someone who joined you from PS5Upload Play before sees **Play again with …**;
+  you're still asked.
+- **Your friends' rooms:** people you've played with see "…'s room is open", whether the room is
+  Private or Public.
+- **The phone and the TV ("Play on my PS5"):** PS5Upload Play's home screen shows a QR code. Your
+  friend scans it with their phone, opens your invite link on that phone, and taps **Play on my
+  PS5**: the PS5 starts joining by itself. The order doesn't matter.
+- **Send it to their PS5:** after a game, your room lists **Friends' PS5s**; **Send invite** puts
+  "… invites you to play" on their TV while PS5Upload Play is open there.
+- **The room code** (6 characters, like `K7M-2QX`) and the link work everywhere (see "How does a
+  room code work?").
+
+**Q: Do friends keep playing if I close the app, or my phone sleeps?**
+Yes (13.0.0). The game goes on for up to 4 hours without your device, then ends. While friends are
+in, anything that would end their game asks first, with their names: stopping Remote Play, putting
+the PS5 in rest mode, restarting or turning it off, closing or switching the game, and replacing or
+stopping the helper ("… are playing on this PS5. Stop anyway?", **Keep playing** or **Stop
+anyway**). Closing the app's window offers **Keep running (recommended)** or **Quit and end their
+game**. Minion on the PS5 warns too ("Friends are playing here now…") and shows the room the
+computer hosts.
+
+---
+
+## PS5Upload Play (on a friend's PS5)
+
+**Q: What is PS5Upload Play?**
+A PS5 app (13.0.0) for playing together from the couch:
+
+- **Join a friend's game on your own PS5.** It plays a friend's Play Room full screen on your TV
+  with your own controller: picture, sound, rumble, and chat and voice with the DualSense mic.
+  Several controllers on one PS5 can each be a player.
+- **Host from your own PS5.** See who's asking (and let them in or not), who's playing, your room
+  code and QR code, and your room's settings, without going to the computer.
+
+Your friend still streams from PS5Upload on their computer or phone; PS5Upload Play is the TV side.
+It doesn't need the PS5Upload helper on the PS5 that joins, but uses it when it runs (for Tailscale,
+and to pair by itself). Its Settings has the music, button sounds, language, **Forget remembered
+computers**, **Thanks & Support** (the same supporter list as the app), **How it works**,
+**Controls** and **Rules & responsibility** (△ there opens Terms & privacy). It is free and
+unofficial.
+
+**Q: Is there PS5Upload Play for the PS4?**
+Yes (13.1.10): **PS5Upload Play PS4**, for a PS4 set up to install packages. Each release on GitHub
+has it as `PS5Upload-Play-PS4-FAKE99262-<version>.pkg`; install it like any other package on the
+PS4. It joins rooms from the Rooms list or with a room code, on the same network or over the
+internet, with room voice, and plays as Player 2, 3 or 4 or watches. It can't host a room. The
+DualShock 4's SHARE button belongs to the PS4, so there is no hold-to-talk: you talk while your mic
+is on in the Room menu. It refuses to run on a PS5, and don't install it on a PS5: on some PS5s,
+opening a PS4 test package switches the console off before any app starts. PS5Upload itself, and
+everything else it does, is for the PS5 only. Not tested on a PS4 yet.
+
+**Q: How do I install PS5Upload Play?**
+Two ways (13.0.0):
+
+- **ProsperoStore** on the PS5.
+- **PS5Upload**, from any of: **Settings › This PS5 › PS5Upload Play**, the **Play Room** screen
+  (Play › Play Room › Your room, before you create a room), or **Minion**'s Home on the PS5.
+  **Install**, **Update**, **Open on the PS5** and **Remove** are there (Remove can keep its
+  settings, or delete them and the paired computers too).
+
+Either way can update the other's copy. If another app is changing apps on the PS5 at the same
+time, PS5Upload asks you to let it finish first.
+
+**Q: Is there a .pkg of PS5Upload Play?**
+Yes: each release on GitHub has `PS5Upload-Play-FAKE99261-<version>.pkg`, the same app as
+a PS5 package, for consoles set up to install fake packages. (`PS5Upload-Play-PS4-...pkg` is the
+PS4 app: see "Is there PS5Upload Play for the PS4?") Install it like any other package
+(**Install a package**). ProsperoStore and PS5Upload's own install (above) stay the main way: they
+need no package support, and PS5Upload can update and remove that copy for you.
+
+**Q: How does PS5Upload Play pair with PS5Upload?**
+Pairing is needed only to host from the PS5; joining a game needs none. Once per PS5 (13.0.0):
+
+- **With the helper running** on that PS5, it pairs by itself: no code to type.
+- **Without the helper**, choose **Pair with PS5Upload on …** in PS5Upload Play (or **Show a pairing
+  code**), then type the code from the TV in PS5Upload: **Play › Play Room**, on the
+  **PS5Upload Play** card (**Code on the TV**, **Pair**).
+  The TV counts down how long the code works, and too many wrong codes lock it for a while.
+
+A PS5 that gets a new address stays paired when PS5Upload can tell it's the same PS5 (its helper
+proves it). The same card lists the paired PS5s with **Unpair**. PS5Upload Play
+finds the computer that runs your PS5 by itself (**PS5Upload Play can find this computer** in
+Settings › App › Play Room; off, type the computer's address in PS5Upload Play instead).
+
+**Q: How do I join a game on my TV with PS5Upload Play?**
+Open it: the home screen puts the best next step first, one press each: **Back to …'s game**, **…'s
+room is open**, **… invites you to play**, **Join …'s game** (on this network) or **Play again
+with …**. Otherwise **Join a friend's game** lists **Your friends' rooms**, **Shared with you**,
+**Nearby** and **Public rooms**, then **Enter a room code** and **Type an address**. L1 / R1 change the
+sort, △ opens the filters, □ opens a room's details. Then type a name (and a password, on the
+keyboard, if the room has one), wait while the host lets you in, and play.
+
+What it needs: your friend has PS5Upload open with a Play Room. You can be on the same network, on
+Tailscale (with the helper running on your PS5), or anywhere on the internet: PS5Upload Play joins
+a friend's room over the internet by itself (13.0.15; see "Do I need PS5Upload to join a room from
+my PS5?").
+
+**Q: Do I need PS5Upload to join a room from my PS5?**
+No (13.0.15). PS5Upload Play joins Public rooms, your friends' rooms, internet invites and Play
+again over the internet by itself: the rooms show **Works from here**. Only the person hosting
+needs PS5Upload.
+
+The one exception is a network that won't let a direct connection through on either side (both
+routers strict, or a network that blocks the kind of connection games use). Then the PS5 says it
+couldn't connect, and two things get through: PS5Upload open on a computer or phone on your home
+network (with **PS5Upload Play can find this computer** on in Settings › App › Play Room), which
+plays it for your PS5 and can open a port on your router, or Tailscale. PS5Upload Play tries that
+PS5Upload by itself when one is there. Nothing is ever relayed through a server: the game goes
+straight between your PS5 and your friend's computer.
+
+**Q: Can I host my Play Room from my PS5 with PS5Upload Play?**
+Yes, once it's paired (see "How does PS5Upload Play pair with PS5Upload?"). Start Remote Play in
+PS5Upload › Play first, then choose **Host from this PS5** (or **PS5Upload on …: host from here**).
+**My room** shows who's asking (with how they came and their connection), who's playing, your
+room code and QR code, and the room settings (who can see it, password, size, approvals, chat,
+voice, mute all, lock, blocked, name), plus **New room code** and **Close the Play Room**. L1 / R1
+switch to **Remote Play** and **This PS5**. Changes that open the room wider or end it ask first.
+
+**Q: Can several people on one PS5 join together?**
+Yes (13.0.0). While PS5Upload Play joins, the other controllers on that PS5 show under **Players
+on this PS5**: hold ✕ on one to come along. Each is its own player. The host sees "…'s PS5: 2
+players" and can **Let all from that PS5 in**. A room holds 4 players, the host included, so 3
+friends at most.
+
+**Q: Which buttons does PS5Upload Play use?**
+- D-pad or left stick: move. ✕ choose, ○ back, △ help, OPTIONS settings.
+- L1 / R1: tabs and sorts.
+- In a game, hold **OPTIONS + TOUCHPAD** for your friend's PS button (about a second; it sends one short press. "How do I press the PS button?" under Play has every other device).
+- Hold **OPTIONS + TOUCHPAD** and press △ for the **Room menu**: chat, mic, volume.
+- With your mic on, hold **Create** to talk.
+- Hold **L1 + R1 + OPTIONS + TOUCHPAD** to leave the game.
+
+△ shows the same list, and Settings › **Show the controls while playing** keeps a reminder on
+screen.
+
 ---
 
 ## PS5Upload Minion (on the console)
 
 **Q: What is PS5Upload Minion?**
 A page that runs on the PS5 itself, in the PS5's web browser, for when your PC isn't nearby.
-The PS5Upload helper serves it on port 9180. It has seven sections, on the left:
+The PS5Upload helper serves it on port 9180. It has eight sections, on the left:
 
-- **Home**: the running game (with Close game), the tasks that are running (with Cancel) and
-  your drives.
-- **Games**, with two views. **Installed**: start, close, hide or uninstall your games, with
-  each game's version, size and where it is stored. **On Drives & Shares**: press **Scan** and it
-  looks through your network shares and this PS5's drives for
-  games (`.pkg` files, game folders and disk images) and shows them as a cover grid with title,
-  version, type and the system software they need. Install a package from the TV (one on a
-  share is copied to the PS5 first and the copy removed afterwards), or copy a game folder or
-  image to a drive's `homebrew` folder and add it to the home screen. Results are kept on the
-  PS5, and a scan stops at a size limit so a huge share cannot hang it.
-- **Saves**: back up a game's save and put it back later, to the internal drive or a USB drive.
+- **Home**: the running game (with Close game), the queue (13.0.0), the tasks that are running
+  (with Cancel) and your drives; the Play Room your computer hosts, a **PS5Upload Play** card
+  (install, update, open), and **Thanks & Support**.
+- **Games**, with two views. **Library** (it opens here): every game in one cover grid, the
+  installed ones and the games on your network shares and this PS5's drives (`.pkg` files, game
+  folders and disk images), one card per game with its version and a badge: **Installed**,
+  **Update available**, **Not installed** or **Installing**. Filter by installed, not installed or
+  updates, by PS4 or PS5 and by place, and search by name, title ID, content ID or path.
+  **Install** a package from the TV, or **Copy to the PS5** a game folder or image into a drive's
+  `homebrew` folder and add it to the home screen; both go into the queue. The library is scanned
+  again by itself when it is a day old, and **Scan** looks right away; a scan stops at a size limit
+  so a huge share cannot hang it. **Installed**: start, close, hide or uninstall your games, with
+  each game's version, size and where it is stored.
+- **Saves**: back up a game's save and put it back later, to the internal drive or a USB drive;
+  it also shows where the games you keep in step with another PS5 stand (see "How does save sync
+  between two PS5s work?").
 - **Files**: browse, copy, move, rename, delete, view, verify and search; set permissions, make
-  and edit text files. **Network shares** adds an SMB share (a PC or NAS) you can browse like a
-  drive and copy to and from. **Extract** unpacks a `.zip`, `.7z`, `.rar` (multi-part too) or
+  and edit text files. **Network servers** (before 13.1.0: Network shares) adds an SMB share, or
+  an FTP, FTPS, WebDAV or SFTP server (a PC or NAS), you can browse like a drive and copy to and
+  from. **Extract** unpacks a `.zip`, `.7z`, `.rar` (multi-part too) or
   `.tar` on the console into a folder there. Password-protected `.zip`, `.7z` and `.rar` work: it
   asks for the password, also when a `.rar` hides its file list behind it. For a multi-part
   `.rar`, pick the first part (`.part1.rar`, or the `.rar` of an old `.r00` set) with the others in
   the same folder. Pick a `.pkg` on internal storage or USB to see its icon,
   title, version and type and **Install** it (a USB package is copied to internal storage first,
-  then the copy removed). **Load payload** sends an `.elf` or `.bin` on the console to the
+  then the copy removed). **Add to queue** queues a package, or anything on a network share.
+  **Load payload** sends an `.elf` or `.bin` on the console to the
   payload loader, after a confirm.
+- **Convert**: make a game image or a plain folder on the PS5 itself (see "Can I convert a game
+  on the PS5 itself, without a computer?").
 - **Cheats** for the running game, including **Find cheats** to download them to the console.
 - **System**, with three views. **Fan**: temperatures, fan speed and the fan target.
   **Processes**: what runs now; stop a game or a payload (system processes cannot be stopped).
   **Clean up**: get space back from updates of removed games, leftover packages, temp files and
   leftovers of removed games (the same as the desktop's Clean Up screen).
-- **Settings**: theme, language, full screen, the tips, and the switches below.
+- **Settings**: theme, language, full screen, the tips, the USB Ethernet adapter, Thanks &
+  Support, and the switches below.
 
 **Q: How do I open it?**
 Pick the **PS5Upload Minion** tile on the PS5 home screen. You can also open
@@ -3502,22 +4536,86 @@ page on port 9180, and it stays off after a restart (the helper keeps the choice
 In the app on your PC, **Settings → PS5Upload Minion → Remove Minion from this PS5**. It turns
 Minion off (no tile, no page on port 9180) and deletes what Minion keeps on the PS5: its Files
 favourites and recent folders, its cache of games on drives and shares, and its controller log.
-It keeps saved network shares, cheats and backups, which the PC app uses too. Minion is part of
+It keeps saved network servers, cheats and backups, which the PC app uses too. Minion is part of
 the helper, so nothing is installed again when the helper starts: the helper reads its `webui.json`, which says
 off. If that file is lost (the `/data/ps5upload` folder was wiped), the next connection from a
 computer that turned Minion off turns it off again. You can turn Minion back on from the same
 place at any time. The same Settings section can also let other devices on your network open
 Minion, and shows the address to open.
 
-**Q: Which network shares does Minion's Games see, and where do I set them up?**
-The SMB shares kept on the PS5: add them in Minion's **Files → Network shares**, or from the
-PC in **Shared Folders → Shares on the PS5**, which adds, edits and removes them and can copy a server
-you already saved (type the password again: the PS5 keeps its own encrypted copy). Minion
-browses them in Files, and **Games → On Drives & Shares** shows the games on them. A game image
+**Q: Which network servers does Minion's Games see, and where do I set them up?**
+The SMB shares and FTP, FTPS, WebDAV and SFTP servers kept on the PS5: add them in Minion's
+**Files → Network servers**, or from the PC in **Shared Folders → Servers on the PS5**, which adds,
+edits and removes them and can copy a server you already saved (type the password again: the PS5
+keeps its own encrypted copy). Minion
+browses them in Files, and **Games → Library** shows the games on them. A game image
 (`.exfat`, `.ffpkg`, `.ffpfs`) shows the title and cover stored inside it, and copies of one game
 on different shares or under different names are one card. A compressed `.ffpfsc` can't be read
 on the console: it shows the title id from its file name, tagged **Title not read**. A rescan reads
 only the images that are new or changed since the last one.
+
+**Q: How do I add an FTP, FTPS or WebDAV server in Minion?**
+In Minion, open **Files → Network servers → Add network server** and pick the kind: SMB, FTP,
+FTPS, WebDAV or WebDAV (HTTPS). You can also paste the server's address into **Server**, such as
+`ftp://nas:2121/games`, `ftps://nas/games` or `https://nas:5006/remote.php/dav/files/me`: the kind
+follows what you paste, and for WebDAV the folder in the address is where the server's files start.
+Then type the user name and password, and optionally a port, a folder to open and a name. For FTP,
+**Paths from the server's top folder** makes folders start at the server's `/` instead of the
+folder it signs you in to. **Connect and save** signs in first and saves only when that works.
+FTP and WebDAV without HTTPS send the password unencrypted, and the form says so: use FTPS or
+WebDAV (HTTPS) when your server offers them. The helper needs to be up to date: an older one offers
+SMB only and says to update it. From the PC, **Shared Folders → Servers on the PS5** does the same and
+can copy a server you saved on the computer.
+
+**Q: Minion asks me to trust a certificate, or says the certificate changed. What does that mean?**
+FTPS and WebDAV (HTTPS) servers prove who they are with a certificate. The first time the PS5
+connects to one, Minion shows the certificate's fingerprint, who it was issued to and by, and the
+date it is valid until. Check that the fingerprint is the one your server shows (in its settings or
+admin page), then press **Trust and save**. From then on the PS5 connects only while the server
+shows that same certificate. A server copied from the PC brings the certificate you already trusted
+there, so it doesn't ask again.
+
+If the server later shows a different certificate, Minion says **The server's certificate changed**
+and stops using it until you decide. That is normal after the server renewed its certificate (many
+do every few months), but it can also mean another device is answering in its place. Open the
+server's **⋯ → Edit** and press **Connect and save**: Minion shows the old and the new fingerprint.
+Press **Trust the new certificate** only if you expected the change.
+
+**Q: What happens when a copy from an FTP or WebDAV server is cut off?**
+An FTP or FTPS copy picks up where it stopped when the connection comes back, as an SMB copy does.
+A WebDAV copy starts the file that was cut off again from the beginning; the files that were already
+copied stay done. A server that can't send part of a file at all says **The server does not support
+that**, which also means a cut-off copy can't continue.
+
+**Q: How do I add an SFTP server in Minion, and can it sign in with a key?**
+Open **Files → Network servers → Add network server** and pick **SFTP**, or paste an address such
+as `sftp://nas:2222/games`. Type the user name, then a password, a private key, or both. Paste the
+key into **Private key**, or choose its file: an ed25519 or RSA key (2048 to 4096 bits) without a
+passphrase. A key with a passphrase is refused with a note: make a copy of the key without the
+passphrase, or sign in with a password. The key is sent to the PS5 once and kept there encrypted,
+like the passwords; it never comes back to the page, which only says that a key is saved. When you
+edit the server, leave the box empty to keep the saved key, or turn on **Forget the saved key**.
+**Paths from the server's top folder** works as for FTP.
+
+The first time the PS5 connects, Minion shows the server's key fingerprint (`SHA256:…`, the same
+form your server's own tools print for its host key). Check it, then press **Trust and save**. From
+then on the PS5 connects only while the server shows that same key; before any user name, password
+or key is sent, it checks the key. If the key changes (the server was set up again, or another
+device answers in its place), Minion says **The server's key changed**, shows the old and the new
+fingerprint, and connects again only after **Trust the new key**. A server copied from the PC
+brings the key fingerprint you already accepted there.
+
+The PS5 speaks only current SSH: curve25519 key exchange, ed25519, ECDSA P-256 or RSA with SHA-2
+host keys, and chacha20-poly1305 or AES-256-GCM encryption. A server that also offers strict key
+exchange (most servers updated since early 2024 do) can use either cipher; one that does not is
+used with AES-256-GCM only, and one with neither is refused with a note to update it. A copy that
+is cut off picks up where it stopped when the server is back, as an SMB copy does.
+
+**Q: Can Minion reach a server I only reach over my tailnet?**
+No. Minion's network servers are reached by the PS5 itself, over your home network. A server that
+is reachable only over a tailnet (for example a NAS at home that you open from elsewhere through
+your tailnet) can't be added there. Add a server the PS5 can reach on its own network, or copy
+through the app on your computer instead.
 
 **Q: Can I convert a game on the PS5 itself, without a computer?**
 Yes: Minion's **Convert** section makes an `.exfat`, `.ffpkg`, `.ffpfs` or a plain folder from a
@@ -3535,6 +4633,106 @@ option is greyed out with that note.
 Converting on the console doesn't make packages (`.pkg`), read archives or write `.ffpfsc` yet:
 use Convert on the computer for those. A 30 GB game takes about 6½ minutes with every byte
 checked on a PS5 Pro.
+
+**Q: Can Minion queue several copies and installs?**
+Yes (13.0.0). In Minion, **Install** and **Copy to the PS5** in Games › Library, and
+**Add to queue** in Files (a package, or anything on a network share), add to one queue that runs
+one item after another, also with Minion closed. **Home** shows it: what runs now with its speed
+and time left, then what waits in order (**#2 in line**…), with **Remove from queue**, **Move to
+top**, **Pause** / **Resume** and **Clear finished**.
+
+- A failure doesn't stop the rest: it stays listed with the reason.
+- An install waits while the PS5 installs something else ("Waiting for the PS5 to finish another
+  install"), and a game's page shows only its own copy or install, so other games can be copied or
+  installed while one runs.
+- The queue is kept on the PS5. If the helper restarts during an install, the queue pauses and
+  says so: check that game on the PS5, then press **Resume**.
+- The app on your computer lists what waits in the PS5's queue too.
+
+**Q: Can I browse and install games on the PS5 itself?**
+Yes. Add the computer or NAS that holds your games in Minion's **Files → Network servers** (or
+plug in a USB drive), then open **Games**: it shows every game in one grid, the installed ones
+and the ones on your shares and drives, each with its version and **Installed**, **Update
+available** or **Not installed**. Home's **Your library** shows a few of them and takes you there.
+Open a game and press **Install** (or **Install game + update** when the share also holds a newer
+update): it asks first, showing the name, version and size, and then installs into the queue. A
+package on a network share is installed straight from the share, so it needs about its own size
+free on the PS5, not twice that; if streaming from the share can't start, it is copied to the PS5
+first and installed from there. The library is scanned again by itself when it is a day old, and
+**Scan** looks right away.
+
+**Q: Can Minion install a newer full copy of a game I already have installed?**
+Yes. When a network server or drive has a full game package with a higher version than the one
+installed, the game shows **Update available** and its page offers **Reinstall with version …**.
+It asks first and says plainly what happens: the installed game is removed before the new one
+installs, your saves are kept, and if the install fails the game is gone until you install it
+again. A copy with the same or a lower version is never installed over it; the page says which
+version is installed. Send the helper again after updating to 13.1.0.
+
+**Q: Minion says "In use by …", or an install waits for another device. Why?**
+The PS5 keeps one list of what each device is doing: installs, uploads, copies to and from
+network servers, deletes and moves. The app on your computer, Minion and your other devices all
+read it, so they don't get in each other's way:
+
+- Only one install runs on the PS5 at a time. An install started in Minion waits while the app
+  installs, and the other way round, and says which device it waits for ("This PS5" is Minion on
+  the console itself). The same game twice is refused.
+- A folder that is still being copied to the PS5, or a package that is being installed, can't be
+  deleted or moved until that is done. The message says who is using it, for example "X is still
+  being copied to the PS5 from Desktop. Stop that copy first, or try again when it finishes."
+- Clean-up skips what is in use and says so.
+
+Minion's Home also shows an install the app started and which computer each upload comes from,
+and the app's list of installed games updates by itself when you install or uninstall in Minion.
+This needs the 13.1.0 helper; older helpers and apps keep working as before.
+
+**Q: Can Minion remove duplicate copies of a game, and can I get them back?**
+Yes. When a game page in Minion's Library lists more than one full copy, it offers **Keep the
+largest copy, free …**. It uses the same rule as the app: the largest copy of each release stays,
+and updates and DLC are never removed.
+
+- The confirmation lists every file it would remove, with its size and where it is. **Keep all**
+  is selected first, and you have to hold ✕ for about a second to remove.
+- A copy on the PS5's own drives goes to the **PS5Upload trash** on the same drive. Open **Trash**
+  in the Library to put it back. After 7 days it is removed by itself, or you can empty the trash
+  sooner.
+- A network share has no trash. A copy there is deleted for good, and the confirmation says so.
+- A copy that a game on the home screen plays from, or a mounted image, is kept and can't be
+  selected.
+- Nothing is removed while another device is still copying into it or reading it. Minion tells
+  you who is using it.
+
+**Q: Can Minion tidy up a folder of games?**
+Yes. **Organize…** in the Library uses the same layout as the app's Collection:
+`PS5/PPSA01234 - Title/Title - PPSA01234 - v01.000.000 - US - BASE.pkg` (`PS4` for PS4 games).
+Choose a folder, and Minion first shows every move it would make. Nothing moves until you press
+**Move**. Just before each move, Minion checks that the file hasn't changed since you saw the
+list; one that changed, or that something now uses, is left where it is. Files are only renamed
+on their own drive or share: nothing is copied, deleted or overwritten. **Undo last organize**
+puts everything back.
+
+**Q: Can Minion check a copy, mount an image or unpack an archive?**
+Yes, from a game's page in the Library:
+
+- **Check this copy** reads a copy on the PS5 from start to end. For a package it also checks
+  that the file is as long as its header says. A game folder is read file by file, and Minion
+  checks that it has `eboot.bin` and `sce_sys/param.json`. The answers are worded as in the app.
+  The app on your computer can also check a package's data against its own digests.
+- **Mount** a disk image with the same drive and folder choices as the app, and **Unmount** it
+  again.
+- The Library also lists `.zip`, `.7z` and `.rar` files. On the PS5's drives, **Extract…** opens
+  the extract dialog from Files. On a network share, **Copy and extract here** copies the archive
+  to the drive you pick and unpacks it there (the copy is removed as it unpacks). An archive split
+  into parts is unpacked on the PS5's drives only.
+- **Make a compressed image** opens Convert with the compressed image format selected.
+
+From another device (not the PS5's own browser), these changes only work when access from other
+devices is turned on in Minion's Settings.
+
+**Q: Where is Thanks & Support on the PS5?**
+In Minion (on **Home** and in **Settings**) and in PS5Upload Play (on its home screen and in its
+Settings), since 13.0.0: the same page as the app's, with the same supporter list, Ko-fi and the
+other ways to support as QR codes to scan with your phone. See "How can I support PS5Upload?".
 
 ---
 
@@ -3557,8 +4755,9 @@ Renaming *within* one drive works normally.
 It keeps your **NAS and servers** (SMB, FTP, FTPS, SFTP, WebDAV) in one place. Anywhere you
 browse for a game or file, pick from them with the ▾ next to **Browse**: upload a file or folder
 from a share straight to the PS5, or install a package from it, without copying it to this
-computer first. The Collection can also scan a saved server in place. Its **Shares on the PS5**
-card manages the SMB shares PS5Upload Minion uses on the console (see "PS5Upload Minion").
+computer first. The Collection can also scan a saved server in place. Its **Servers on the PS5**
+card manages the SMB shares and FTP, FTPS and WebDAV servers PS5Upload Minion uses on the console
+(see "PS5Upload Minion").
 
 **Q: My SFTP or FTP start folder says "No such file", or I can't leave my home folder.**
 Before 9.11, SFTP and FTP servers were browsed from the folder the server signs you in to: `/`
@@ -3752,7 +4951,7 @@ starts the container with a new identity. The Devices screen warns when this is 
 **Q: Can I run the engine standalone (without the desktop app)?**
 Yes — `ps5upload-engine` is a self-contained HTTP server on port 19113. It binds every
 interface (`0.0.0.0:19113`, so the PS5 can fetch packages from `/pkg-host/` during a Stream
-install). Apart from that, a phone controller's and a Play Together friend's pages (`/pad`, `/join`
+install). Apart from that, a phone controller's and a Play Room friend's pages (`/pad`, `/join`
 and their sockets, which check their own code or invite), it answers only loopback callers and the
 addresses in `PS5UPLOAD_ALLOW_IP`; any other source gets a `403`. The desktop app uses it under the
 hood; CLI users can hit the `/api/*` endpoints directly.
@@ -3883,6 +5082,30 @@ happening, allow `ps5upload-engine` in your firewall or antivirus. "Payload didn
 `error sending request for url (http://127.0.0.1:…)` was this problem, not the PS5: the app now
 says so.
 
+**Q: Why is my upload slow?**
+Check these, in order:
+
+1. **MB/s or Mbps?** The app shows megabytes per second (MB/s). Network gear and internet plans
+   count megabits (Mbps): 8 of them make one megabyte. A gigabit link (1000 Mbps) tops out near
+   110 MB/s, and a 100 Mbps link near 11 MB/s. Your internet speed doesn't matter here: an upload
+   goes over your home network.
+2. **A 100 Mbit port or cable.** About 11 MB/s means one link in the path runs at 100 Mbit: an old
+   switch or router port, a powerline adapter, or a worn or thin cable. Use Cat5e or better and
+   gigabit ports all the way. **Health Check › Diagnose slow transfers** shows the link speed.
+3. **Wi-Fi.** The PS5 on Wi-Fi gets about 30 MB/s, and a computer on Wi-Fi is held back the same
+   way. A network cable to the PS5, and to the computer, helps most.
+4. **The source.** A USB hard drive, an SD card or a network share can be slower than your network.
+   An archive is unpacked on the way, so your computer's processor counts too. Thousands of small
+   files go slower than one big file.
+5. **Where it goes on the PS5.** The internal storage writes more slowly than a fast M.2 drive, so
+   at full speed an upload to an M.2 drive can be faster than one to the internal storage.
+6. **Faster than gigabit.** The PS5's own port is gigabit. A USB 2.5G, 5G or 10G network adapter
+   on the PS5 (experimental) can carry uploads faster: see "Can I use a USB 2.5G, 5G or 10G network
+   adapter on the PS5 for faster transfers?"
+
+Then run the **Speed test** below. Still slow? Send a bug report after a slow upload: it shows
+where the time went.
+
 **Q: My transfers are slow. How fast should they be?**
 Run the **Speed test** in **Health Check**. It sends a test file to the PS5 and reads it back
 the same way a real copy goes, then removes it from both machines. It measures your own network
@@ -3945,7 +5168,9 @@ Say what went wrong and what you were doing, fill in your setup (firmware, other
 **Read them from the console** fills them in), pick **when it happened**, attach screenshots if
 you have them, then press **Create report**. The `.zip` is saved, and **Post to GitHub** or **Post
 to Discord** (the **#bugs-report** channel) opens the place to send it, with the text ready to
-paste; drag the zip in. Both are read. A report with logs is worth ten "it doesn't work"
+paste. On GitHub, the "Remote Play, Play Room or PS5Upload Play problem" form asks the useful
+questions for those; for a Play Room, make the report on the computer or phone that hosts the room. The app can't attach the zip for you: drag it in yourself before you submit (on GitHub, into
+the issue's **Bug report zip** box; **Show in folder** finds it). Both are read. A report with logs is worth ten "it doesn't work"
 messages: it usually has the exact error in it.
 
 **Q: What's in the report?**
@@ -3953,8 +5178,10 @@ A single `.zip` with diagnostics only (never your games or app data):
 
 - `report.md` and `report.json`: your description, the app version and platform, the connected
   PS5 (model, firmware, storage, running processes), and what each feature was doing: Remote
-  Play, Play Together, phone controllers and watch parties, Go live, Hush, the cheats engine,
-  `ps5upload://` links (counts and states only), and how the last Remote Play start ended.
+  Play, the Play Room (listed or not, locked, how many are blocked), PS5Upload Play (paired,
+  connected, its version), phone controllers and watch parties, Go live, Hush, the cheats engine,
+  the USB Ethernet adapter, `ps5upload://` links (counts and states only, never chat, names or
+  addresses), and how the last Remote Play start ended.
 - `timeline.txt`: what the app and the engine recorded in the time you picked, in order.
 - `logs/`: the app's and the engine's logs; the PS5 helper's log and the console's kernel log
   when a console was connected; crash reports (desktop app).
@@ -3968,11 +5195,11 @@ choose**). For more detail, raise the **Recording level** on the **Logs** tab (D
 reproduce the problem, then make the report.
 
 **Q: What are Detailed logs?**
-A switch on the **Logs** tab (11.0.1) for the hard Remote Play and Play Together cases, like a
+A switch on the **Logs** tab (11.0.1) for the hard Remote Play and Play Room cases, like a
 console that keeps refusing to start. While it is on, the app records much more: the console's
 replies, each start-up step's timing and retries, and each friend's join, reconnect and picture
 requests. It turns itself off after 24 hours and never records keys, codes, tokens or passwords.
-For a Remote Play or Play Together problem: turn it on, try again, then make the bug report; the
+For a Remote Play or Play Room problem: turn it on, try again, then make the bug report; the
 Bug Report page says whether the extra detail is in it.
 
 **Q: Is it safe to post publicly?**
@@ -3991,11 +5218,17 @@ Logs page to find them.
 ## Supporting PS5Upload
 
 **Q: How can I support PS5Upload?**
-Open **Thanks & Support** (in the sidebar, under Bug Report), or the same section on the
-website. It has Ko-fi (card or PayPal, once or monthly) and Bitcoin, Ethereum, Solana and XRP
+Open **Thanks & Support** (in the sidebar, under Bug Report), the same section on the website, or
+the same page in Minion and PS5Upload Play on the PS5 (13.0.0). It has Ko-fi (card or PayPal, once or monthly) and Bitcoin, Ethereum, Solana and XRP
 addresses straight to my wallet, each with a QR code and the one network to send it on. Everyone
 who supports it is thanked there by the name they gave on Ko-fi, most support first; amounts are
 never shown. Want your name changed or taken off? Say so on Discord.
+
+**Q: What does a donation get me?**
+Nothing but thanks. Support is voluntary: a donation is a gift that buys nothing, unlocks no
+feature, creates no obligation for either of us and isn't refundable. Every feature is free for
+everyone. Ko-fi and the crypto networks handle the payment under their own terms, and crypto sent
+on the wrong network can't be recovered.
 
 ## Disclaimer
 
@@ -4017,5 +5250,61 @@ without warranty of any kind.
 - No support guaranteed — free volunteer-built tool.
 
 If those terms aren't acceptable, do not use this software.
+
+The full terms are in [DISCLAIMER.md](DISCLAIMER.md). They are a plain-language summary, not
+legal advice.
+
+**Q: Is PS5Upload made or approved by Sony?**
+No. PS5Upload is an unofficial, independent project. It is not affiliated with, endorsed by or
+sponsored by Sony Interactive Entertainment. PlayStation and PS5 are Sony's trademarks, named only
+to say what PS5Upload works with.
+
+**Q: Can I lose data, damage my console or get banned?**
+Yes, it can happen, and it's your risk. PS5Upload comes with no warranty, and the people who make
+it aren't liable for lost data, damage to a console or any other device, a banned or restricted
+account or console, or anything else a platform does. Back up what you can't afford to lose.
+
+**Q: Can I use it to download or share games?**
+No. PS5Upload manages your own games, saves and backups. It doesn't provide games, link to them or
+help anyone get games they don't own, and Share with a friend never sends retail games. Use only
+content you own or have the right to use, and follow the laws where you live.
+
+**Q: What does PS5Upload know about me? (Privacy)**
+Nothing it sends anywhere. There are no accounts and no usage data (no telemetry, analytics or
+tracking). Your games, files, settings and logs stay on your own devices and PS5s, and a bug
+report goes only where you post it. To connect people over the internet (internet invites,
+PS5Upload Play's waiting room, the Rooms list), the Play Rooms hub sees each device's network
+address and what a listed room shows (its name, the host's name, the game, the player count and
+its settings). It keeps them in memory only while they're needed (a room's card until it closes,
+12 hours at most), writes nothing to disk, logs no addresses or names, and never carries chat,
+voice or video. Services you choose to use (GitHub for updates and payloads, Tailscale, artwork
+and cheat sources, streaming sites, Ko-fi) follow their own privacy terms. Details:
+[DISCLAIMER.md](DISCLAIMER.md) § 9.
+
+**Q: Who is responsible for what happens in a Play Room?**
+The people in it. PS5Upload only provides the tool: nobody behind it runs, monitors, records or
+moderates rooms, chat, voice, player names or room names. Each person is responsible for what they
+say and do, and parents and guardians for supervising children. To protect yourself: don't share
+personal details with people you don't know, keep your room Private or give it a password, mute,
+hide or block anyone who bothers you, and leave any room you don't like. A host can remove and
+block people and turn chat and voice off. Report threats or illegal content to the police where
+you live.
+
+**Q: What does "Experimental" mean?**
+A feature marked Experimental (such as the PS5's USB Ethernet adapter) is new and has been tried
+on little or no hardware. It may not work. Use it at your own risk, and turn it off if it
+misbehaves.
+
+**Q: Where are the licenses and the source code?**
+PS5Upload is free software under the GPL v3. The README's Credits section, the `LICENSES/` folder
+and the notice files list the open-source work it builds on, each under its own license. Every
+release's full source is the repository at that release's tag (clone with `--recursive` to get the
+submodules too).
+
+**Q: How do I send a legal question or a takedown request?**
+Write to phantomptr@gmail.com or open an issue on
+[GitHub](https://github.com/phantomptr/ps5upload/issues) (keep private details out of public
+issues). Say what the material is, where it is and why. Security problems go through
+[SECURITY.md](SECURITY.md).
 
 ---

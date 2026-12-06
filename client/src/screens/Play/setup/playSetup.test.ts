@@ -2,6 +2,8 @@ import { describe, expect, it } from "vitest";
 
 import type { NpState, RemotePlayReadiness } from "../../../api/ps5";
 import {
+  blockersDue,
+  enableKept,
   nextStep,
   playReady,
   setupProgress,
@@ -106,6 +108,23 @@ describe("Play setup", () => {
     expect(setupProgress(s)).toEqual({ done: 9, total: 9 });
   });
 
+  it("keeps the sign-in step open until the PS5 has restarted (#971)", () => {
+    // What the report showed: np-fake-signin ran, its files and settings read back at once, the
+    // service and the user's permission read as on, and every pairing was refused (80108b03)
+    // because the console had not restarted. The step is the one to do; nothing after it opens.
+    let s = setupStates({ ...base, signInWaitsRestart: true });
+    expect([s.account, s.signin, s.service, s.pair]).toEqual(["ok", "todo", "wait", "wait"]);
+    expect(nextStep(s)).toBe("signin");
+    // The same when the account's sign-in state can't be read and the service reads as on.
+    s = setupStates({ ...base, np: null, signInWaitsRestart: true });
+    expect([s.signin, s.pair]).toEqual(["todo", "wait"]);
+    // Restarted: judged on what the console holds, as before.
+    s = setupStates({ ...base, signInWaitsRestart: false });
+    expect([s.signin, s.service, s.pair]).toEqual(["ok", "ok", "todo"]);
+    // Keys kept from before still count while the restart is pending.
+    expect(playReady(setupStates({ ...base, paired: true, signInWaitsRestart: true }))).toBe(true);
+  });
+
   it("counts a signed-in user without an account ID as signed in (#864)", () => {
     // In front, no account ID: signed in, and the account ID is the step to do.
     let s = setupStates({ ...base, readiness: NO_ID, np: null });
@@ -151,6 +170,26 @@ describe("Play setup", () => {
     expect(setupStates({ ...base, np: null, readiness: R({ service_enabled: 0 }) }).signin).toBe("todo");
   });
 
+  it("does not skip the sign-in because the service switch is on (#971)", () => {
+    // An account with an ID, never signed in, and the registry's Remote Play switch already on
+    // (written by this app or anything else): the console greys its own switch out and refuses
+    // pairing, so the sign-in is still the step to do.
+    const s = setupStates({ ...base, np: NP({ online_id: "", auth_dat: false }) });
+    expect([s.account, s.signin, s.service, s.pair]).toEqual(["ok", "todo", "wait", "wait"]);
+    expect(nextStep(s)).toBe("signin");
+    // An online id without its auth file is not signed in either.
+    expect(setupStates({ ...base, np: NP({ auth_dat: false }) }).signin).toBe("todo");
+  });
+
+  it("says whether Turn on and Allow took (#971)", () => {
+    expect(enableKept("service", R())).toBe(true);
+    expect(enableKept("service", R({ service_enabled: 0 }))).toBe(false);
+    expect(enableKept("user", R({ user_enabled: 0 }))).toBe(false);
+    expect(enableKept("user", R())).toBe(true);
+    // Firmware without the per-user setting: nothing to keep.
+    expect(enableKept("user", R({ has_per_user: 0, user_enabled: 0 }))).toBe(true);
+  });
+
   it("ticks No payload blocks Remote Play when Hush is off or not loaded", () => {
     const done = { ...base, restOk: true, paired: true };
     expect(setupStates(done).blockers).toBe("ok");
@@ -170,5 +209,15 @@ describe("Play setup", () => {
     expect(s.pair).toBe("ok");
     expect(playReady(s)).toBe(true);
     expect(s.play).toBe("todo");
+  });
+});
+
+describe("blockersDue", () => {
+  it("looks for blockers on the first poll, then every 10 s, and always when asked", () => {
+    expect(blockersDue(1_000, 0, false)).toBe(true);
+    expect(blockersDue(6_000, 1_000, false)).toBe(false);
+    expect(blockersDue(10_999, 1_000, false)).toBe(false);
+    expect(blockersDue(11_000, 1_000, false)).toBe(true);
+    expect(blockersDue(6_000, 1_000, true)).toBe(true);
   });
 });

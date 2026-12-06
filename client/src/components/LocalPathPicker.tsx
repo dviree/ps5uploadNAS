@@ -28,6 +28,7 @@ import { activateFocusTrap } from "../lib/focusTrap";
 import { useTr } from "../state/lang";
 import { humanizeCaught } from "../lib/humanizeError";
 import { childToReveal, REVEAL_MS } from "../lib/revealChild";
+import { pickerStartFolder } from "../lib/pickerLastFolder";
 
 /**
  * Global in-app file/folder browser. Mounted once at the app root; driven
@@ -253,7 +254,7 @@ export function PickerView(p: PickerViewProps) {
                     return (
                       <li
                         key={e.path}
-                        className={"flex items-center" + (e.is_dir && p.revealed === e.name ? " fs-reveal" : "")}
+                        className={"flex flex-wrap items-center" + (e.is_dir && p.revealed === e.name ? " fs-reveal" : "")}
                       >
                         {tickable && (
                           <input
@@ -267,7 +268,12 @@ export function PickerView(p: PickerViewProps) {
                         <button
                           type="button"
                           disabled={!selectable && !p.actions}
-                          className="flex min-w-0 flex-1 items-center gap-3 px-4 py-3 text-start hover:bg-[var(--color-surface)] disabled:opacity-40"
+                          // With actions beside it, the row (icon, name, size) asks for 20rem, so
+                          // the name keeps about 12rem; with less room the buttons go under it.
+                          className={
+                            "flex min-w-0 flex-1 items-center gap-3 px-4 py-3 text-start hover:bg-[var(--color-surface)] disabled:opacity-40" +
+                            (p.actions ? " basis-[20rem]" : " basis-[12rem]")
+                          }
                           data-picker-name={e.name}
                           onClick={() => {
                             if (e.is_dir) p.onOpenDir(e.path);
@@ -289,8 +295,10 @@ export function PickerView(p: PickerViewProps) {
                             </span>
                           )}
                         </button>
+                        {/* On a phone the actions go under the name: beside it they left the
+                            name no room at all (#1068). */}
                         {p.actions && !e.is_dir && (
-                          <span className="flex shrink-0 gap-1 pe-3">
+                          <span className="ms-auto flex shrink-0 flex-wrap justify-end gap-1 pe-3" data-picker-actions>
                             {p.onView && /\.(f?pkg|exfat|ffpkg|ffpfsc)$/i.test(e.name) && (
                               <Button variant="ghost" size="sm" onClick={() => p.onView!(e.path)}>
                                 <ScanSearch size={14} />
@@ -413,6 +421,7 @@ export function LocalPathPicker() {
   const connections = useConnectionsStore((s) => s.connections);
 
   const source = pending?.source;
+  const purpose = pending?.purpose;
   const connectionId = source && source !== "local" && "connectionId" in source ? source.connectionId : null;
   const consoleHost = source && source !== "local" && "console" in source ? source.console : null;
   const connection = connectionId ? connections.find((c) => c.id === connectionId) : undefined;
@@ -437,7 +446,7 @@ export function LocalPathPicker() {
   }, [revealed]);
 
   const loadDir = useCallback(
-    async (path: string, more?: string) => {
+    async (path: string, more?: string): Promise<boolean> => {
       const from = cwdRef.current;
       setLoading(true);
       setError(null);
@@ -455,12 +464,14 @@ export function LocalPathPicker() {
         setCwd(path);
         if (!more) setRevealed(childToReveal(from, path));
         cwdRef.current = path;
+        return true;
       } catch (e) {
         setError(humanizeCaught(e));
         setHint(e instanceof RemoteApiError ? (e.hint ?? null) : null);
         setCwd(path);
         setRevealed(null);
         cwdRef.current = path;
+        return false;
       } finally {
         setLoading(false);
       }
@@ -494,6 +505,9 @@ export function LocalPathPicker() {
       }
       const rs = await localFs.storageRoots();
       setRoots(rs);
+      // The folder this kind of pick last used (#1040); one that is gone falls back to the root.
+      const last = pickerStartFolder(purpose);
+      if (last && (await loadDir(last))) return;
       if (rs.length) await loadDir(rs[0]);
       else setLoading(false);
     } catch (e) {
@@ -501,7 +515,7 @@ export function LocalPathPicker() {
       setGranted(true); // don't trap the user on a probe failure
       setLoading(false);
     }
-  }, [connectionId, consoleHost, connection?.start_path, loadDir]);
+  }, [connectionId, consoleHost, connection?.start_path, loadDir, purpose]);
 
   // Each time a new request opens, (re)start the browser.
   useEffect(() => {

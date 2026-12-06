@@ -165,7 +165,7 @@ describe("loader-port commands the DPI fallback depends on", () => {
       op: "start",
       req: { addr: "192.168.1.50", title_ids: ["PPSA01234", "CUSA00900"] },
     });
-    await browserInvoke("ps5_app_restore", { op: "finish", req: { ...req, rollback: true } });
+    await browserInvoke("ps5_app_restore", { op: "finish", req: { ...req, rollback: true, clear: true } });
     expect(calls.map((c) => c.url)).toEqual([
       "http://engine.test:19113/api/ps5/app/restore/check?addr=192.168.1.50&title_id=PPSA01234",
       "http://engine.test:19113/api/ps5/app/restore/status?addr=192.168.1.50&title_id=PPSA01234",
@@ -183,6 +183,7 @@ describe("loader-port commands the DPI fallback depends on", () => {
       title_id: "PPSA01234",
       rollback: true,
       install_ended: false,
+      clear: true,
     });
     await expect(browserInvoke("ps5_app_restore", { op: "nope", req })).rejects.toThrow("unknown restore step");
   });
@@ -369,6 +370,17 @@ describe("engine-backed commands the web UI depends on (#300)", () => {
     await browserInvoke("fpkg_estimate", { source: "/g", outputDir: "/out" });
     expect(calls[0].url).toBe(`${B}/api/fpkg/estimate`);
     expect(JSON.parse(String(calls[0].init.body))).toEqual({ source: "/g", output_dir: "/out" });
+  });
+
+  it("lists and finishes a package that was written but never checked (#1002)", async () => {
+    const calls = captureFetch({ packages: [] });
+    await browserInvoke("fpkg_unchecked", { outputDir: "D:\\out dir" });
+    expect(calls[0].url).toBe(`${B}/api/fpkg/unchecked?dir=${encodeURIComponent("D:\\out dir")}`);
+    await browserInvoke("fpkg_unchecked", {});
+    expect(calls[1].url).toBe(`${B}/api/fpkg/unchecked`);
+    await browserInvoke("fpkg_finish", { path: "/out/a.pkg.partial", fullVerify: true });
+    expect(calls[2].url).toBe(`${B}/api/fpkg/finish`);
+    expect(JSON.parse(String(calls[2].init.body))).toEqual({ path: "/out/a.pkg.partial", full_verify: true });
   });
 
   it("sends a Convert build's language to the engine", async () => {

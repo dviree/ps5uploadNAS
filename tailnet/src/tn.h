@@ -201,6 +201,10 @@ void tn_h2_release(tn_h2 *h, int slot);
 typedef struct {
 	tn_netmap nm;
 	uint32_t max_peers, max_regions, max_rules;
+	/* DERP map entries the last map had that parse_derpmap left out (logged by the data plane):
+	 * regions past max_regions or with no RegionID; nodes with no HostName, a HostName longer
+	 * than TN_HOST_MAX - 1, or past TN_DERP_NODES_MAX. */
+	uint32_t derp_regions_dropped, derp_nodes_dropped;
 	char sets[8][16];      /* PacketFilters set names; rule.set indexes this */
 	uint32_t n_sets;
 } tn_nmstate;
@@ -415,12 +419,25 @@ typedef struct {
 typedef struct tn_dp tn_dp;
 /* Send an IPv4 packet to the peer owning its destination; dp_mu held (data-plane thread). */
 int tn_dp_output(tn_ctx *c, const uint8_t *pkt, size_t n);
+/* The inbound filter (decrypted packet addressed to us, before it is handed on): 1 = let in. A
+ * client node (no serve rules) lets everything in; a serving node only its served ports' new flows
+ * the tailnet allows, their replies, and the replies on its own maps (tests call it directly). */
+int tn_dp_inbound_ok(tn_ctx *c, const tn_ip_info *ip);
+/* Turned away by tn_dp_inbound_ok AND answered with a RST (extra ports on; see dp.c refuses). */
+int tn_dp_refuses(tn_ctx *c, const tn_ip_info *ip);
+/* Tests: the tailnet filter (as from control) and our address, without a running node. */
+void tn_test_set_filter(tn_ctx *c, const tn_filter_rule *rules, uint32_t n, uint32_t self_addr4);
 int tn_dp_create(tn_ctx *c);
 void tn_dp_destroy(tn_ctx *c);
 int tn_dp_start(tn_ctx *c);
 void tn_dp_stop(tn_ctx *c);
 void tn_dp_wake(tn_ctx *c);
 void tn_dp_rewake(tn_ctx *c, tn_dp *d);
+/* The endpoints to announce, in order: the STUN results (repeats dropped), the extra public
+ * addresses, our port at the first STUN address when the mapping is destination-dependent (a
+ * type-4 guess), then the local addresses with our port; at most cap, no repeats. Pure. */
+uint32_t tn_eps_build(const tn_ep4 *mapped, uint32_t nm, const tn_ep4 *extra, uint32_t nx, const tn_ep4 *local,
+		      uint32_t nl, uint16_t port, tn_ep4 *out, uint32_t cap);
 
 /* ---------- fwd.c: the forwarder (serve rules), on the data-plane thread ---------- */
 typedef struct tn_fwd tn_fwd;
@@ -457,7 +474,27 @@ int tn_fwd_sleep_ms(tn_ctx *c);
 int tn_fwd_map(tn_ctx *c, uint8_t proto, uint32_t rip, uint16_t rport, uint16_t want, uint16_t *lport);
 void tn_fwd_unmap(tn_ctx *c, uint8_t proto, uint16_t lport);
 int tn_fwd_expects(tn_ctx *c, const tn_ip_info *ip);
+/* A serving node: a TCP segment for a connection lwIP already has (a reply on a tn_map dial). */
+int tn_fwd_tcp_known(tn_ctx *c, const tn_ip_info *ip);
+/* A UDP datagram replying on one of our UDP maps (its peer address and port, to its tailnet port). */
+int tn_fwd_udp_mapped(tn_ctx *c, const tn_ip_info *ip);
 void tn_fwd_stats(tn_ctx *c, uint32_t *udp_flows, uint32_t *tcp_conns);
+/* Extra ports (tn_set_extra_ports), dp_mu held. Is a new TCP connection from `src` to `port` one
+ * the setting takes (an extra port, or an FTP passive port offered to that peer)? Never a served
+ * port's, never a reserved one. */
+int tn_fwd_extra_wants(tn_ctx *c, uint32_t src, uint16_t port, int64_t now);
+/* Is a UDP datagram to `port` one for an extra port (a listed one; never "all")? dp_mu held. */
+int tn_fwd_extra_udp_wants(tn_ctx *c, uint16_t port);
+/* The setting changed: reset the connections (and close the UDP flows) to ports no longer on. */
+void tn_fwd_extra_changed(tn_ctx *c);
+/* Answer the peer's SYN in `ip` with a RST (connection refused), counted in extra_refused. */
+void tn_fwd_refuse_syn(tn_ctx *c, const uint8_t *pkt, const tn_ip_info *ip);
+uint32_t tn_fwd_extra_active(tn_ctx *c);
+/* An FTP server's reply line (with its line end) for a peer, rewritten: a "227 ...(a,b,c,d,p1,p2)"
+ * gets `addr` (host order) in place of a.b.c.d. *port: the passive port a 227 or "229 ...(|||p|)"
+ * line offers, else 0. Returns the length written to out (the line as it was when it is no
+ * passive reply, or when out is too small). */
+size_t tn_ftp_pasv_line(const char *line, size_t n, uint32_t addr, char *out, size_t cap, uint16_t *port);
 
 /* Which peers may open flows to served ports (tn_set_peer_allow). */
 typedef struct {
@@ -482,6 +519,18 @@ void tn_denied_note(tn_denied_log *log, uint32_t ip, uint8_t proto, uint16_t por
 void tn_denied_prune(tn_denied_log *log, const tn_peer_allow *a);
 /* ip.c: up to max entries into out, most recent first; how many. */
 int tn_denied_copy(const tn_denied_log *log, tn_denied *out, int max);
+
+/* dp.c: a DERP node's address (tn_set_derp_addrs). Where it came from, for the log: */
+enum { TN_DIP_NONE = 0, TN_DIP_MAP, TN_DIP_LITERAL, TN_DIP_APP, TN_DIP_LOOKUP };
+/* The IPv4 to dial for node n, host order: the map's IPv4, else the HostName when it is an IPv4
+ * literal, else the app's list t, else (lookup != 0) one blocking system lookup. 0 when none;
+ * *src (may be NULL) says which. Only the address: TLS always checks the HostName. */
+uint32_t tn_derp_node_ip(const tn_derp_node *n, const tn_host_addr *t, uint32_t nt, int lookup, int *src);
+/* The app's address for host (ASCII case ignored), 0 when not listed. */
+uint32_t tn_derp_addr_find(const tn_host_addr *t, uint32_t nt, const char *host);
+/* The host names in regions r[0..nr) with no IPv4 in the map and not an IPv4 literal, each once,
+ * up to max into out. Returns how many. */
+int tn_derp_unresolved(const tn_derp_region *r, uint32_t nr, char (*out)[TN_HOST_MAX], int max);
 
 /* ---------- network-down self-suspend (tailnet.c) ----------
  *
@@ -637,7 +686,16 @@ struct tn_ctx {
 	tn_serve serve[TN_SERVE_MAX]; /* copied from the config */
 	uint32_t n_serve;
 	tn_peer_allow allow;     /* tn_set_peer_allow; under dp_mu */
+	tn_host_addr derp_addrs[TN_DERP_ADDRS_MAX]; /* tn_set_derp_addrs; under dp_mu */
+	uint32_t n_derp_addrs;
 	tn_denied_log denied;    /* what `allow` turned away; under dp_mu */
+	tn_extra_ports extra;    /* tn_set_extra_ports; under dp_mu */
+	int extra_on;            /* anything in `extra` is on */
+	uint64_t extra_total, extra_refused; /* tn_extra_stats; under dp_mu */
+	tn_ep4 extra_eps[TN_EXTRA_EPS_MAX]; /* tn_set_extra_endpoints; under dp_mu */
+	uint32_t n_extra_eps;
+	int extra_eps_dirty;     /* changed since the data plane last rebuilt its endpoints */
+	uint64_t extra_ep_hits;  /* tn_extra_endpoint_hits; under dp_mu */
 	tn_fwd *fwd;
 
 	/* network-down self-suspend */
@@ -645,7 +703,7 @@ struct tn_ctx {
 	tn_atomic down_kind, down_errno, down_seq; /* the signal that did it (TN_NK_*, platform errno) */
 	tn_atomic pol_self_resume, pol_streak;     /* tn_set_net_policy */
 	tn_atomic route_ip;      /* the control address last dialed: the health probe's route check */
-	tn_atomic resume_base_ms;/* tests: TN_RESUME_BASE_MS */
+	tn_atomic resume_base_ms;/* tn_set_resume_ms; 0 = TN_RESUME_BASE_MS */
 	int64_t probe_ms;        /* last confirming probe (under mu): at most one a second */
 	int probe_res, probe_valid;
 	tn_susp susp;            /* control thread */

@@ -109,6 +109,7 @@ struct tn_dp {
 	char self_name[TN_NAME_MAX];
 	tn_derpc conns[DERP_CONNS];
 	int32_t home, home_lat_us;
+	uint8_t no_home_logged;    /* "no home DERP region" said once, until the map changes or a home is found */
 	/* netcheck */
 	dp_probe probes[PROBES_MAX];
 	uint32_t n_probes;
@@ -117,6 +118,8 @@ struct tn_dp {
 	tn_ep4 eps[TN_REPORT_EPS];
 	uint32_t n_eps;
 	int64_t eps_at;
+	tn_ep4 mapped[PROBES_MAX]; /* the last netcheck's STUN results, for a rebuild without one */
+	uint32_t n_mapped;
 	/* packets waiting for a handshake */
 	struct { int peer; uint16_t len; uint8_t data[TN_MTU]; } stage[STAGE_MAX];
 	uint8_t buf[PKT_BUF], buf2[PKT_BUF], sbuf[PKT_BUF]; /* receive, seal, staged send */
@@ -346,6 +349,8 @@ static void stage_drop(tn_dp *d, int peer)
 			d->stage[i].len = 0;
 }
 
+static void derp_map_log(tn_ctx *c, tn_dp *d, uint32_t regions_dropped, uint32_t nodes_dropped);
+
 /* Copy the netmap in (control publishes nm_gen after each change). */
 static void sync_netmap(tn_ctx *c, tn_dp *d)
 {
@@ -355,6 +360,9 @@ static void sync_netmap(tn_ctx *c, tn_dp *d)
 	d->self_addr4 = nm->self_addr4;
 	tn_strlcpy(d->self_name, nm->self_name, sizeof d->self_name);
 	uint32_t nr = nm->n_regions < d->cap_regions ? nm->n_regions : d->cap_regions;
+	/* Both copies come from parse_derpmap (zeroed, then filled): equal bytes = the same map. */
+	int derp_changed = nr != d->n_regions || memcmp(d->regions, nm->regions, nr * sizeof *d->regions) != 0;
+	uint32_t rdrop = c->nms.derp_regions_dropped, ndrop = c->nms.derp_nodes_dropped;
 	memcpy(d->regions, nm->regions, nr * sizeof *d->regions);
 	d->n_regions = nr;
 	nr = nm->n_rules < d->cap_rules ? nm->n_rules : d->cap_rules;
@@ -416,6 +424,10 @@ static void sync_netmap(tn_ctx *c, tn_dp *d)
 		d->n_peers--;
 	d->last_peer = -1;
 	tn_mutex_unlock(&c->mu);
+	if (derp_changed) {
+		d->no_home_logged = 0;
+		derp_map_log(c, d, rdrop, ndrop);
+	}
 }
 
 /* ---------------- DERP ---------------- */
@@ -436,20 +448,151 @@ static const tn_derp_node *region_node(const tn_derp_region *r)
 	return NULL;
 }
 
-static uint32_t node_ip(const tn_derp_node *n)
+static int host_eq(const char *a, const char *b)
 {
-	if (n->ipv4)
+	for (;; a++, b++) {
+		char x = *a >= 'A' && *a <= 'Z' ? (char)(*a + 32) : *a;
+		char y = *b >= 'A' && *b <= 'Z' ? (char)(*b + 32) : *b;
+		if (x != y)
+			return 0;
+		if (!x)
+			return 1;
+	}
+}
+
+uint32_t tn_derp_addr_find(const tn_host_addr *t, uint32_t nt, const char *host)
+{
+	for (uint32_t i = 0; t && host && host[0] && i < nt; i++)
+		if (t[i].ip && host_eq(t[i].host, host))
+			return t[i].ip;
+	return 0;
+}
+
+static uint32_t host_literal(const char *host)
+{
+	uint32_t ip = 0;
+	size_t n = strlen(host);
+	return n && tn_parse_ip4(host, n, &ip) == 0 ? ip : 0;
+}
+
+uint32_t tn_derp_node_ip(const tn_derp_node *n, const tn_host_addr *t, uint32_t nt, int lookup, int *src)
+{
+	int dummy;
+	uint32_t ip;
+	if (!src)
+		src = &dummy;
+	*src = TN_DIP_NONE;
+	if (n->ipv4) {
+		*src = TN_DIP_MAP;
 		return n->ipv4;
-	/* No IPv4 in the map (some Headscale setups): one blocking lookup. */
+	}
+	if ((ip = host_literal(n->host))) {
+		*src = TN_DIP_LITERAL;
+		return ip;
+	}
+	/* Only a HostName in the map (a self-hosted relay, some Headscale setups): the address the
+	 * app resolved for it (the PS5 has no DNS), then one blocking lookup of our own. */
+	if ((ip = tn_derp_addr_find(t, nt, n->host))) {
+		*src = TN_DIP_APP;
+		return ip;
+	}
+	if (!lookup || !n->host[0])
+		return 0;
 	struct addrinfo hints, *res = NULL;
 	memset(&hints, 0, sizeof hints);
 	hints.ai_family = AF_INET;
-	uint32_t ip = 0;
 	if (getaddrinfo(n->host, NULL, &hints, &res) == 0 && res) {
 		ip = ntohl(((struct sockaddr_in *)res->ai_addr)->sin_addr.s_addr);
 		freeaddrinfo(res);
 	}
+	if (ip)
+		*src = TN_DIP_LOOKUP;
 	return ip;
+}
+
+int tn_derp_unresolved(const tn_derp_region *r, uint32_t nr, char (*out)[TN_HOST_MAX], int max)
+{
+	int n = 0;
+	for (uint32_t i = 0; r && out && i < nr; i++)
+		for (uint8_t k = 0; k < r[i].n_nodes && k < TN_DERP_NODES_MAX; k++) {
+			const tn_derp_node *nd = &r[i].nodes[k];
+			if (nd->ipv4 || !nd->host[0] || host_literal(nd->host))
+				continue;
+			int dup = 0;
+			for (int j = 0; j < n && !dup; j++)
+				dup = host_eq(out[j], nd->host);
+			if (dup)
+				continue;
+			if (n >= max)
+				return n;
+			tn_strlcpy(out[n++], nd->host, TN_HOST_MAX);
+		}
+	return n;
+}
+
+/* Caller holds dp_mu (the data-plane thread does). */
+static uint32_t node_ip(tn_ctx *c, const tn_derp_node *n, int *src)
+{
+	return tn_derp_node_ip(n, c->derp_addrs, c->n_derp_addrs, 1, src);
+}
+
+static const char *region_code(const tn_derp_region *r)
+{
+	return r && r->code[0] ? r->code : "-";
+}
+
+/* The DERP map as the data plane uses it: one line naming the regions, then a line for each thing
+ * that is not plain (a region never picked as home, a relay given only by name, a node left out).
+ * Once per change of the map, at level 0: the console's log shows why a relay is or is not used. */
+static void derp_map_log(tn_ctx *c, tn_dp *d, uint32_t regions_dropped, uint32_t nodes_dropped)
+{
+	char line[600], ip[16];
+	size_t len;
+	int k = snprintf(line, sizeof line, "derp map: %u region%s:", d->n_regions, d->n_regions == 1 ? "" : "s");
+	len = k > 0 ? (size_t)k : 0;
+	for (uint32_t i = 0; i < d->n_regions; i++) {
+		k = snprintf(line + len, sizeof line - len, " %d %s", d->regions[i].id, region_code(&d->regions[i]));
+		if (k < 0 || (size_t)k >= sizeof line - len) {
+			memcpy(line + sizeof line - 5, " ...", 5); /* cut: say so */
+			break;
+		}
+		len += (size_t)k;
+	}
+	tn_logf(c, 0, "%s", line);
+	if (regions_dropped || nodes_dropped)
+		tn_logf(c, 0,
+			"derp map: left out %u region(s) (no RegionID, or past the limit of %u) and %u node(s) "
+			"(no HostName, a HostName over %d characters, or past %d per region)",
+			regions_dropped, d->cap_regions, nodes_dropped, TN_HOST_MAX - 1, TN_DERP_NODES_MAX);
+	for (uint32_t i = 0; i < d->n_regions; i++) {
+		const tn_derp_region *r = &d->regions[i];
+		if (!region_node(r))
+			tn_logf(c, 0, "derp region %d %s: skipped: %s, so never a relay or home", r->id, region_code(r),
+				r->n_nodes ? "every node is STUN only" : "no nodes");
+		else if (r->avoid)
+			tn_logf(c, 0, "derp region %d %s: marked Avoid: not measured, never picked as home", r->id,
+				region_code(r));
+		else if (r->no_measure_no_home)
+			tn_logf(c, 0, "derp region %d %s: marked NoMeasureNoHome: not measured, never picked as home", r->id,
+				region_code(r));
+		for (uint8_t n = 0; n < r->n_nodes; n++) {
+			const tn_derp_node *nd = &r->nodes[n];
+			if (nd->stun_only && region_node(r))
+				tn_logf(c, 0, "derp region %d node %s (%s): STUN only, not used as a relay", r->id, nd->name,
+					nd->host);
+			if (nd->ipv4 || host_literal(nd->host))
+				continue;
+			uint32_t a = tn_derp_addr_find(c->derp_addrs, c->n_derp_addrs, nd->host);
+			if (a)
+				tn_logf(c, 0, "derp region %d node %s: %s has no IPv4 in the map; using %s, resolved by the app",
+					r->id, nd->name, nd->host, tn_ip4_str(a, ip));
+			else
+				tn_logf(c, 0,
+					"derp region %d node %s: %s has no IPv4 in the map and the app has not resolved it "
+					"(yet); this device's own lookup will be tried",
+					r->id, nd->name, nd->host);
+		}
+	}
 }
 
 static tn_derpc *conn_for(tn_dp *d, int32_t region)
@@ -471,16 +614,22 @@ static void conn_open(tn_ctx *c, tn_dp *d, tn_derpc *k, int32_t region)
 		return;
 	}
 	tn_derp_node node = *n;
-	node.ipv4 = node_ip(n);
+	int src = TN_DIP_NONE;
+	node.ipv4 = node_ip(c, n, &src); /* the address only: TLS still checks node.host */
 	if (!node.ipv4) {
-		tn_logf(c, 0, "derp %d: no address for %s", region, n->host);
+		tn_logf(c, 0,
+			"derp %d: no address for %s: the DERP map gives no IPv4, the app has not resolved the name "
+			"(or it does not resolve), and this device's own lookup failed; retrying in 30 s",
+			region, n->host);
 		k->retry_at = d->now + 30000;
 		return;
 	}
 	int r2 = tn_derpc_open(k, &node, region, &d->dkeys, c->tls->tas, c->tls->n_tas, d->now);
 	char ip[16];
-	tn_logf(c, 1, "derp %d: connecting to %s (%s:%d)%s", region, node.host, tn_ip4_str(node.ipv4, ip),
-		node.derp_port > 0 ? node.derp_port : 443, node.insecure_for_tests ? " [insecure_for_tests]" : "");
+	tn_logf(c, 1, "derp %d: connecting to %s (%s:%d%s)%s", region,
+		node.host, tn_ip4_str(node.ipv4, ip), node.derp_port > 0 ? node.derp_port : 443,
+		src == TN_DIP_APP ? ", address from the app" : src == TN_DIP_LOOKUP ? ", address from a lookup" : "",
+		node.insecure_for_tests ? " [insecure_for_tests]" : "");
 	k->last_use = d->now;
 	if (r2 < 0) {
 		if (k->sys_err)
@@ -638,8 +787,18 @@ static void handle_disco(tn_ctx *c, tn_dp *d, const uint8_t *pkt, size_t n, cons
 		tn_ep4 seen = from->ep;
 		if (from->derp) /* the DERP "address" 127.3.3.40:<region> (tailcfg.go:3079) */
 			seen = (tn_ep4){.ip = 0x7f030328, .port = (uint16_t)from->region};
-		else if (!c->cfg.no_direct)
-			ep_add(p, from->ep, EPSRC_LEARNED); /* a candidate path (magicsock.go:2645-2655) */
+		else if (!c->cfg.no_direct) {
+			int known = 0;
+			for (uint8_t i = 0; i < p->n_ep; i++)
+				known |= ep_eq(p->ep[i].ep, from->ep);
+			if (ep_add(p, from->ep, EPSRC_LEARNED) >= 0 && !known && c->n_extra_eps) {
+				/* Through a forwarded port, a peer's ping comes from the forwarder's address,
+				 * one the peer never announced (a peer's own NAT can do the same). */
+				c->extra_ep_hits++;
+				tn_logf(c, 0, "disco: %s reached us from %s, an address it did not announce "
+					"(the extra public address's forwarder, or the peer's NAT)", p->name, ep_str(from->ep, es));
+			}
+		}
 		tn_disco_put_ep(pong + 14, seen);
 		disco_send(c, d, p, from, pong, sizeof pong);
 		tn_logf(c, 2, "disco: ping from %s via %s", p->name, from->derp ? "derp" : ep_str(from->ep, es));
@@ -837,6 +996,24 @@ static int new_flow_ok(tn_ctx *c, const tn_dp *d, const tn_ip_info *ip)
 	return 0;
 }
 
+void tn_test_set_filter(tn_ctx *c, const tn_filter_rule *rules, uint32_t n, uint32_t self_addr4)
+{
+	tn_mutex_lock(&c->dp_mu);
+	tn_dp *d = c->dp;
+	d->n_rules = n < d->cap_rules ? n : d->cap_rules;
+	memcpy(d->rules, rules, d->n_rules * sizeof *d->rules);
+	d->filter_known = 1;
+	d->self_addr4 = self_addr4;
+	tn_mutex_unlock(&c->dp_mu);
+}
+
+static int inbound_ok(tn_ctx *c, const tn_dp *d, const tn_ip_info *ip);
+
+int tn_dp_inbound_ok(tn_ctx *c, const tn_ip_info *ip)
+{
+	return inbound_ok(c, c->dp, ip);
+}
+
 static int inbound_ok(tn_ctx *c, const tn_dp *d, const tn_ip_info *ip)
 {
 	if (!c->n_serve)
@@ -846,8 +1023,21 @@ static int inbound_ok(tn_ctx *c, const tn_dp *d, const tn_ip_info *ip)
 	int listed = 0;
 	for (uint32_t i = 0; i < c->n_serve && !listed; i++)
 		listed = c->serve[i].proto == ip->proto && c->serve[i].port == ip->dport;
+	/* An extra port the app turned on (tn_set_extra_ports): the same gate as a served one. TCP:
+	 * a listed port, "all", the FTP helper's; UDP: a listed port only. */
+	if (!listed && ip->proto == TN_IPPROTO_TCP && c->extra_on)
+		listed = tn_fwd_extra_wants(c, ip->src, ip->dport, d->now);
+	if (!listed && ip->proto == TN_IPPROTO_UDP && c->extra_on)
+		listed = tn_fwd_extra_udp_wants(c, ip->dport);
 	if (!listed)
-		return 0;
+		/* The replies on a connection or flow this node dialed itself through tn_map (a serving
+		 * node that also maps: the PS5 helper's one forward for PS5Upload Play; the engine,
+		 * which serves its guest port and maps a console's Remote Play and discovery UDP ports).
+		 * TCP: only a connection lwIP already has matches. UDP: only a datagram from the peer
+		 * address and port a map sends to, to that map's own tailnet port. Nothing new gets in
+		 * this way. */
+		return (ip->proto == TN_IPPROTO_TCP && tn_fwd_tcp_known(c, ip)) ||
+		       (ip->proto == TN_IPPROTO_UDP && tn_fwd_udp_mapped(c, ip));
 	/* A new flow also needs the app's own peer list (tn_set_peer_allow). */
 	if (ip->proto == TN_IPPROTO_TCP) /* only a SYN opens a connection */
 		return (ip->tcp_flags & 0x12) != 0x02 || new_flow_ok(c, d, ip);
@@ -856,13 +1046,32 @@ static int inbound_ok(tn_ctx *c, const tn_dp *d, const tn_ip_info *ip)
 	return 0;
 }
 
+/* A packet inbound_ok turned away: answer it with a RST? Only with extra ports on, and only a new
+ * TCP connection to a port that is not on, from a peer that could reach one that is (the tailnet's
+ * filter allows that port, the app's list has the peer): it is refused at once rather than left
+ * to time out. Nothing is noted for the list (the peer is on it). Anything else: dropped, as
+ * without extra ports. */
+static int refuses(tn_ctx *c, const tn_dp *d, const tn_ip_info *ip)
+{
+	return c->n_serve && c->extra_on && ip->proto == TN_IPPROTO_TCP && (ip->tcp_flags & 0x16) == 0x02 &&
+	       tn_peer_allowed(&c->allow, ip->src) && filter_allows(d, ip->src, ip->proto, ip->dport);
+}
+
+int tn_dp_refuses(tn_ctx *c, const tn_ip_info *ip)
+{
+	return !inbound_ok(c, c->dp, ip) && refuses(c, c->dp, ip);
+}
+
 static void deliver(tn_ctx *c, tn_dp *d, dp_peer *p, uint8_t *pkt, size_t n)
 {
 	tn_ip_info ip;
 	if (tn_ip_parse(pkt, n, &ip) < 0 || ip.dst != d->self_addr4 || !peer_allows(p, ip.src))
 		return; /* cryptokey routing + our address only (spec 10) */
-	if (!inbound_ok(c, d, &ip))
+	if (!inbound_ok(c, d, &ip)) {
+		if (refuses(c, d, &ip))
+			tn_fwd_refuse_syn(c, pkt, &ip);
 		return;
+	}
 	if (ip.proto == TN_IPPROTO_ICMP && ip.icmp_type == 8) {
 		/* Echo request: answer in the core (a cheap diagnostic). Built in place in d->buf. */
 		size_t m = tn_dp_echo_reply(d->buf, &ip);
@@ -975,7 +1184,7 @@ static void netcheck_start(tn_ctx *c, tn_dp *d)
 			const tn_derp_node *nd = &r->nodes[k];
 			if (nd->stun_port < 0)
 				continue;
-			uint32_t ip = node_ip(nd);
+			uint32_t ip = node_ip(c, nd, NULL);
 			if (!ip)
 				continue;
 			dp_probe *pr = &d->probes[d->n_probes++];
@@ -1036,6 +1245,84 @@ static void publish(tn_ctx *c, tn_dp *d)
 	}
 }
 
+uint32_t tn_eps_build(const tn_ep4 *mapped, uint32_t nm, const tn_ep4 *extra, uint32_t nx, const tn_ep4 *local,
+		      uint32_t nl, uint16_t port, tn_ep4 *out, uint32_t cap)
+{
+	uint32_t n = 0;
+	int hard = 0;
+#define EPS_PUT(e)                                                   \
+	do {                                                         \
+		int dup_ = 0;                                        \
+		for (uint32_t k_ = 0; k_ < n; k_++)                  \
+			dup_ |= ep_eq(out[k_], (e));                 \
+		if (!dup_ && n < cap && (e).ip && (e).port)          \
+			out[n++] = (e);                              \
+	} while (0)
+	for (uint32_t i = 0; i < nm; i++) {
+		if (i > 0 && mapped[i].ip == mapped[0].ip && mapped[i].port != mapped[0].port)
+			hard = 1;
+		EPS_PUT(mapped[i]);
+	}
+	for (uint32_t i = 0; i < nx; i++)
+		EPS_PUT(extra[i]);
+	if (hard && nm) { /* destination-dependent NAT: guess our port (type 4) */
+		tn_ep4 g = {.ip = mapped[0].ip, .port = port};
+		EPS_PUT(g);
+	}
+	for (uint32_t i = 0; i < nl; i++)
+		EPS_PUT(local[i]);
+#undef EPS_PUT
+	return n;
+}
+
+/* Endpoints (spec 5): the last STUN results, the extra public addresses, local interfaces with our
+ * port; announced to control (publish) and in CallMeMaybe. dp_mu held. */
+static void eps_update(tn_ctx *c, tn_dp *d)
+{
+	tn_ep4 eps[TN_REPORT_EPS], local[TN_REPORT_EPS];
+	uint32_t nl = 0;
+	local_endpoints(d, local, &nl, TN_REPORT_EPS);
+	uint32_t n = tn_eps_build(d->mapped, d->n_mapped, c->extra_eps, c->n_extra_eps, local, nl, d->port, eps,
+				  TN_REPORT_EPS);
+	if (c->cfg.no_direct)
+		n = 0;
+	if (n != d->n_eps || memcmp(eps, d->eps, n * sizeof *eps)) {
+		char b[24];
+		tn_logf(c, 1, "endpoints: %u (first %s)", n, n ? ep_str(eps[0], b) : "-");
+	}
+	d->n_eps = n;
+	memset(d->eps, 0, sizeof d->eps);
+	memcpy(d->eps, eps, n * sizeof *eps);
+	d->eps_at = d->now;
+	publish(c, d);
+}
+
+/* The extra public addresses changed (tn_set_extra_endpoints): say what is announced now, and
+ * announce it without waiting for the next netcheck (once one has run: before that, its own
+ * end announces everything). dp_mu held. */
+static void extra_eps_apply(tn_ctx *c, tn_dp *d)
+{
+	char line[200], b[24];
+	size_t len = 0;
+	c->extra_eps_dirty = 0;
+	if (!c->n_extra_eps)
+		snprintf(line, sizeof line, "extra public address: none");
+	else
+		len = (size_t)snprintf(line, sizeof line, "extra public address: announcing");
+	for (uint32_t i = 0; i < c->n_extra_eps && len < sizeof line; i++) {
+		int k = snprintf(line + len, sizeof line - len, "%s %s", i ? "," : "", ep_str(c->extra_eps[i], b));
+		if (k < 0)
+			break;
+		len += (size_t)k;
+	}
+	if (c->n_extra_eps && len < sizeof line)
+		snprintf(line + len, sizeof line - len, " (to be forwarded to UDP port %u here)%s", d->port,
+			 c->cfg.no_direct ? "; direct paths are off" : "");
+	tn_logf(c, 0, "%s", line);
+	if (d->eps_at)
+		eps_update(c, d);
+}
+
 static void netcheck_finish(tn_ctx *c, tn_dp *d)
 {
 	d->nc_running = 0;
@@ -1057,20 +1344,40 @@ static void netcheck_finish(tn_ctx *c, tn_dp *d)
 		mapped[nm++] = pr->mapped;
 	}
 	int32_t home = d->home;
-	if (best && (!home || old_us < 0 || (old_us - best_us > 10000 && best_us * 3 < old_us * 2)))
+	const char *why = "kept";
+	if (best && (!home || old_us < 0 || (old_us - best_us > 10000 && best_us * 3 < old_us * 2))) {
+		why = !home ? "the lowest latency"
+		      : old_us < 0 ? "the lowest latency; the old home did not answer"
+				   : "clearly lower latency than the old home";
 		home = best;
+	}
 	if (!home) {
 		/* UDP blocked: no STUN answers. Keep DERP working: the netmap's home for us,
 		 * else the first region that has a DERP node. */
 		tn_mutex_lock(&c->mu);
 		home = c->nms.nm.self_home_derp;
 		tn_mutex_unlock(&c->mu);
+		why = "no STUN answers; the control server's choice for this device";
 		for (uint32_t i = 0; !home && i < d->n_regions; i++)
-			if (region_node(&d->regions[i]) && !d->regions[i].avoid)
+			if (region_node(&d->regions[i]) && !d->regions[i].avoid) {
 				home = d->regions[i].id;
+				why = "no STUN answers; the first region with a relay";
+			}
 	}
+	if (!home && !d->no_home_logged) {
+		tn_logf(c, 0, "netcheck: no home DERP region: %u of %u probed regions answered and no region has a relay",
+			nm, d->n_probes);
+		d->no_home_logged = 1;
+	}
+	if (home)
+		d->no_home_logged = 0;
 	if (home != d->home) {
-		tn_logf(c, 1, "netcheck: home DERP region %d (%.2f ms)", home, best == home ? best_us / 1000.0 : -1.0);
+		char lat[24] = "";
+		if (home && best == home)
+			snprintf(lat, sizeof lat, ", %.2f ms", best_us / 1000.0);
+		if (home)
+			tn_logf(c, 0, "netcheck: home DERP region %d %s (%s%s; %u of %u probed regions answered)", home,
+				region_code(region_by_id(d, home)), why, lat, nm, d->n_probes);
 		for (int i = 0; i < DERP_CONNS; i++)
 			if (d->conns[i].region == d->home && d->conns[i].st == TN_DC_READY)
 				tn_derpc_note_preferred(&d->conns[i], 0);
@@ -1080,41 +1387,9 @@ static void netcheck_finish(tn_ctx *c, tn_dp *d)
 			tn_derpc_note_preferred(k, 1);
 	}
 	d->home_lat_us = old_us >= 0 && home == d->home && home != best ? old_us : (home == best ? best_us : -1);
-	/* Endpoints: local interfaces with our port, then STUN results (spec 5). */
-	tn_ep4 eps[TN_REPORT_EPS];
-	uint32_t n = 0;
-	int hard = 0;
-	for (uint32_t i = 0; i < nm; i++) {
-		int dup = 0;
-		for (uint32_t k = 0; k < n; k++)
-			dup |= ep_eq(eps[k], mapped[i]);
-		if (i > 0 && mapped[i].ip == mapped[0].ip && mapped[i].port != mapped[0].port)
-			hard = 1;
-		if (!dup && n < TN_REPORT_EPS)
-			eps[n++] = mapped[i];
-	}
-	if (hard && nm && n < TN_REPORT_EPS) /* destination-dependent NAT: guess our port (type 4) */
-		eps[n++] = (tn_ep4){.ip = mapped[0].ip, .port = d->port};
-	tn_ep4 local[TN_REPORT_EPS];
-	uint32_t nl = 0;
-	local_endpoints(d, local, &nl, TN_REPORT_EPS);
-	for (uint32_t i = 0; i < nl && n < TN_REPORT_EPS; i++) {
-		int dup = 0;
-		for (uint32_t k = 0; k < n; k++)
-			dup |= ep_eq(eps[k], local[i]);
-		if (!dup)
-			eps[n++] = local[i];
-	}
-	if (c->cfg.no_direct)
-		n = 0;
-	if (n != d->n_eps || memcmp(eps, d->eps, n * sizeof *eps)) {
-		char b[24];
-		tn_logf(c, 1, "endpoints: %u (first %s)", n, n ? ep_str(eps[0], b) : "-");
-	}
-	d->n_eps = n;
-	memcpy(d->eps, eps, sizeof eps);
-	d->eps_at = d->now;
-	publish(c, d);
+	memcpy(d->mapped, mapped, nm * sizeof *mapped);
+	d->n_mapped = nm;
+	eps_update(c, d);
 }
 
 static void handle_stun(tn_ctx *c, tn_dp *d, const uint8_t *p, size_t n)
@@ -1264,6 +1539,8 @@ static void tick(tn_ctx *c, tn_dp *d)
 	}
 	if (d->udp < 0 && d->now >= d->udp_retry_at && udp_open(c, d) < 0)
 		d->udp_retry_at = d->now + 2000;
+	if (c->extra_eps_dirty && d->udp >= 0)
+		extra_eps_apply(c, d);
 	/* netcheck: every 23 s while a peer is active (or we have no home yet), every 5 min when idle */
 	if (!d->nc_running && d->now >= d->nc_next && d->n_regions &&
 	    (!d->home || (!d->n_eps && !c->cfg.no_direct) || any_active(d) || d->now - (d->nc_next - RESTUN_MS) >= RESTUN_IDLE_MS))
@@ -1522,6 +1799,100 @@ static void *dp_loop(void *arg)
 }
 
 /* ---------------- API ---------------- */
+
+int tn_set_extra_endpoints(tn_ctx *c, const tn_ep4 *eps, int n)
+{
+	if (!c || n < 0 || n > TN_EXTRA_EPS_MAX || (n > 0 && !eps))
+		return TN_E_ARG;
+	/* the parser's rules, through the parser (one place) */
+	char list[TN_EXTRA_EPS_MAX * 24 + 1], ip[16];
+	size_t len = 0;
+	list[0] = 0;
+	for (int i = 0; i < n; i++)
+		len += (size_t)snprintf(list + len, sizeof list - len, "%s:%u,", tn_ip4_str(eps[i].ip, ip), eps[i].port);
+	tn_ep4 v[TN_EXTRA_EPS_MAX];
+	int m = tn_parse_extra_endpoints(list, v, TN_EXTRA_EPS_MAX, NULL);
+	if (m < 0)
+		return TN_E_ARG;
+	tn_mutex_lock(&c->dp_mu);
+	int changed = (uint32_t)m != c->n_extra_eps || memcmp(v, c->extra_eps, (size_t)m * sizeof *v);
+	if (changed) {
+		memset(c->extra_eps, 0, sizeof c->extra_eps);
+		memcpy(c->extra_eps, v, (size_t)m * sizeof *v);
+		c->n_extra_eps = (uint32_t)m;
+		c->extra_eps_dirty = 1;
+	}
+	tn_mutex_unlock(&c->dp_mu);
+	if (changed)
+		tn_dp_wake(c);
+	return TN_OK;
+}
+
+uint64_t tn_extra_endpoint_hits(tn_ctx *c)
+{
+	if (!c)
+		return 0;
+	tn_mutex_lock(&c->dp_mu);
+	uint64_t h = c->extra_ep_hits;
+	tn_mutex_unlock(&c->dp_mu);
+	return h;
+}
+
+int tn_set_derp_addrs(tn_ctx *c, const tn_host_addr *a, int n)
+{
+	if (!c || n < 0 || n > TN_DERP_ADDRS_MAX || (n > 0 && !a))
+		return TN_E_ARG;
+	for (int i = 0; i < n; i++)
+		if (!a[i].ip || !a[i].host[0] || !memchr(a[i].host, 0, sizeof a[i].host))
+			return TN_E_ARG;
+	tn_mutex_lock(&c->dp_mu);
+	int changed = (uint32_t)n != c->n_derp_addrs;
+	for (int i = 0; i < n && !changed; i++)
+		changed = tn_derp_addr_find(c->derp_addrs, c->n_derp_addrs, a[i].host) != a[i].ip;
+	if (changed) {
+		memset(c->derp_addrs, 0, sizeof c->derp_addrs);
+		for (int i = 0; i < n; i++) {
+			tn_strlcpy(c->derp_addrs[i].host, a[i].host, sizeof c->derp_addrs[i].host);
+			c->derp_addrs[i].ip = a[i].ip;
+		}
+		c->n_derp_addrs = (uint32_t)n;
+		char line[600], ip[16];
+		size_t len = 0;
+		int k = snprintf(line, sizeof line, "derp: %d relay address%s from the app%s", n, n == 1 ? "" : "es",
+				 n ? ":" : "");
+		len = k > 0 ? (size_t)k : 0;
+		for (int i = 0; i < n; i++) {
+			k = snprintf(line + len, sizeof line - len, " %s=%s", a[i].host, tn_ip4_str(a[i].ip, ip));
+			if (k < 0 || (size_t)k >= sizeof line - len)
+				break;
+			len += (size_t)k;
+		}
+		tn_logf(c, 0, "%s", line);
+		tn_dp *d = c->dp;
+		if (d) {
+			/* A relay that had no address: try it now, and measure the regions again. */
+			for (int i = 0; i < DERP_CONNS; i++)
+				if (d->conns[i].fd < 0 && d->conns[i].retry_at)
+					d->conns[i].retry_at = 1;
+			if (!d->nc_running)
+				d->nc_next = 0;
+		}
+	}
+	tn_mutex_unlock(&c->dp_mu);
+	if (changed)
+		tn_dp_wake(c);
+	return TN_OK;
+}
+
+int tn_derp_hosts_unresolved(tn_ctx *c, char (*out)[TN_HOST_MAX], int max)
+{
+	if (!c || !out || max <= 0)
+		return 0;
+	tn_mutex_lock(&c->mu);
+	int n = tn_derp_unresolved(c->nms.nm.regions, c->nms.nm.n_regions, out, max);
+	tn_mutex_unlock(&c->mu);
+	return n;
+}
 
 int tn_dp_create(tn_ctx *c)
 {

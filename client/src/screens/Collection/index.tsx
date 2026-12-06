@@ -29,6 +29,7 @@ import {
   SegmentedControl,
   Select,
   Spinner,
+  SectionErrorBoundary,
 } from "../../components";
 import { pickPath } from "../../lib/pickPath";
 import {
@@ -95,6 +96,7 @@ import {
   useLibraryStore,
 } from "../../state/library";
 import { useRunningTitleIds } from "../../state/runningApps";
+import { useInstallingTitles } from "../../state/consoleSync";
 
 /** How often an open grid looks whether the engine finished a scan of its own. */
 const COLLECTION_FOLLOW_MS = 30_000;
@@ -258,6 +260,8 @@ export default function CollectionScreen({ embedded = false }: { embedded?: bool
   const playSeconds = useCallback((id: string) => playOf(id).seconds, [playOf]);
   // What runs on this PS5 now, for the cards' "Playing" tag.
   const runningIds = useRunningTitleIds(helperUp ? host : null);
+  // Games another device (or the PS5 itself) is installing there now, for "{device} is installing".
+  const installingOn = useInstallingTitles(helperUp ? host : null);
 
   // Play and Close game on the cards of games this PS5 has installed: the game page's own
   // (useGameLaunch: closes a running game first with the user's say-so, repairs a homebrew
@@ -366,10 +370,22 @@ export default function CollectionScreen({ embedded = false }: { embedded?: bool
       return next;
     });
   }, []);
+  // What the bar acts on and counts: the picked games that are on screen now. One hidden by a
+  // filter or a search since it was picked is left alone.
   const selectedGames = useMemo(
-    () => games.filter((g) => selected.has(g.game_id)),
-    [games, selected],
+    () => shown.filter((g) => selected.has(g.game_id)),
+    [shown, selected],
   );
+  const allShownSelected = shown.length > 0 && selectedGames.length === shown.length;
+  // A game a rescan no longer finds is no longer picked.
+  useEffect(() => {
+    setSelected((prev) => {
+      if (prev.size === 0) return prev;
+      const have = new Set(games.map((g) => g.game_id));
+      const next = new Set([...prev].filter((id) => have.has(id)));
+      return next.size === prev.size ? prev : next;
+    });
+  }, [games]);
   const endSelect = () => {
     setSelecting(false);
     setSelected(new Set());
@@ -462,7 +478,7 @@ export default function CollectionScreen({ embedded = false }: { embedded?: bool
     "Choose the folder that holds your games",
   );
   async function addFolder() {
-    const path = await pickPath({ mode: "folder", title: pickFolderTitle });
+    const path = await pickPath({ purpose: "sources", mode: "folder", title: pickFolderTitle });
     if (path) await addCollectionRoot(path);
   }
   /** "Add a folder", with a ▾ for a folder on a saved server (NAS, FTP, SFTP, WebDAV). The
@@ -470,6 +486,7 @@ export default function CollectionScreen({ embedded = false }: { embedded?: bool
    *  until the Collection already had a folder (#534). */
   const addFolderButton = (primary: boolean) => (
     <BrowseButton
+      purpose="sources"
       mode="folder"
       remote
       primary={primary}
@@ -683,7 +700,9 @@ export default function CollectionScreen({ embedded = false }: { embedded?: bool
     <div className={pageClass}>
       {header}
       {/* #961: games on the PS5's drives that its home screen lost (Rebuild Database). */}
-      <RestoreAllBanner host={host} helperUp={helperUp} />
+      <SectionErrorBoundary logName="restore all banner" resetKey={host}>
+        <RestoreAllBanner host={host} helperUp={helperUp} />
+      </SectionErrorBoundary>
       {s.error && (
         <div className="mb-4">
           <ErrorCard
@@ -1159,6 +1178,7 @@ export default function CollectionScreen({ embedded = false }: { embedded?: bool
                   onlyOnDrives={drivesOnlyIds.has(g.game_id)}
                   drivePath={drivePaths.get(g.game_id)}
                   running={runningIds.has(g.game_id)}
+                  installingOn={installingOn.get(g.game_id.toUpperCase())}
                   play={playStateOf(g.game_id)}
                   onPlay={playGame}
                   onStop={stopGame}
@@ -1199,20 +1219,20 @@ export default function CollectionScreen({ embedded = false }: { embedded?: bool
         // The selection's actions, kept in view while the grid scrolls.
         <div className="sticky bottom-3 z-20 mt-4 flex flex-wrap items-center gap-2 rounded-[var(--radius-card)] border border-[var(--glass-edge)] bg-[var(--color-float)] px-4 py-3 text-sm shadow-lg backdrop-blur">
           <span className="me-auto tabular-nums">
-            {tr("collection.selected_n", { n: selected.size }, "{n} selected")}
+            {tr("collection.selected_n", { n: selectedGames.length }, "{n} selected")}
           </span>
           <Button
             size="sm"
             variant="ghost"
             onClick={() =>
               setSelected(
-                selected.size === shown.length && shown.length > 0
+                allShownSelected
                   ? new Set()
                   : new Set(shown.map((g) => g.game_id)),
               )
             }
           >
-            {selected.size === shown.length && shown.length > 0
+            {allShownSelected
               ? tr("collection.select_none", undefined, "Select none")
               : tr(
                   "collection.select_all",
@@ -1224,7 +1244,7 @@ export default function CollectionScreen({ embedded = false }: { embedded?: bool
             size="sm"
             variant="primary"
             leftIcon={<Send size={13} />}
-            disabled={selected.size === 0}
+            disabled={selectedGames.length === 0}
             onClick={() => setSendOpen(true)}
           >
             {tr("collection.send_many", undefined, "Send to PS5…")}
@@ -1242,7 +1262,7 @@ export default function CollectionScreen({ embedded = false }: { embedded?: bool
             size="sm"
             variant="secondary"
             leftIcon={<ShieldCheck size={13} />}
-            disabled={selected.size === 0}
+            disabled={selectedGames.length === 0}
             onClick={checkSelected}
           >
             {tr("collection.check_many_go", undefined, "Check copies")}

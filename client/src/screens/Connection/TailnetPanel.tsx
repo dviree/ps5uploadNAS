@@ -22,11 +22,14 @@ import {
 } from "../../api/tailnet";
 import { openExternalUrl } from "../../lib/openExternalUrl";
 import { consoleAddr } from "../../lib/addr";
+import { consoleKnownDown, useConsoleKnownDown } from "../../lib/consoleKnownDown";
 import { QrCode } from "../Play/PhonePads";
 import { humanizeCaught } from "../../lib/humanizeError";
 import { TailnetProblems } from "./TailnetProblems";
 import { KeyExpiryHint, NameField, OnPausedSwitch, RenewButton } from "./TailnetBits";
 import { DeviceRow, orderDevices, peerRows } from "./TailnetDevices";
+import { ExtraPortsSection } from "./TailnetPorts";
+import { ExtraEndpointsSection } from "./TailnetEndpoints";
 import { useRosterStore } from "../../state/roster";
 
 /** "Test it now" sends the PS5 through Tailscale from home for this long. */
@@ -64,12 +67,17 @@ export default function TailnetPanel({
   const [testUntil, setTestUntil] = useState(0);
   const [testVia, setTestVia] = useState("");
 
+  // A console the status poll already found unreachable is not asked (lib/consoleKnownDown):
+  // the read starts again when it answers.
+  const down = useConsoleKnownDown(host);
   const refresh = useCallback(async () => {
-    try {
-      setSt(await tailnetStatus(host));
-      setUnsupported(false);
-    } catch (e) {
-      if (e instanceof TailnetUnsupportedError) setUnsupported(true);
+    if (!consoleKnownDown(host)) {
+      try {
+        setSt(await tailnetStatus(host));
+        setUnsupported(false);
+      } catch (e) {
+        if (e instanceof TailnetUnsupportedError) setUnsupported(true);
+      }
     }
     try {
       setMe(await appTailnetStatus());
@@ -85,7 +93,7 @@ export default function TailnetPanel({
       if ((st?.enabled || testUntil) && !document.hidden) void refresh();
     }, 3000);
     return () => window.clearInterval(t);
-  }, [refresh, st?.enabled, testUntil]);
+  }, [refresh, st?.enabled, testUntil, down]);
 
   // While a test runs: how the engine reaches the PS5 now, and the end of the test.
   useEffect(() => {
@@ -201,7 +209,7 @@ export default function TailnetPanel({
         />
       </ol>
       <p className="text-xs text-[var(--color-muted)]">
-        {tr("tn_only_rp", undefined, "Only Remote Play and PS5Upload can reach the PS5 this way.")}{" "}
+        {tr("tn_only_rp", undefined, "Only Remote Play, PS5Upload and the extra ports you add below can reach the PS5 this way.")}{" "}
         {tr("tn_no_wake", undefined, "A PS5 in rest mode is off Tailscale, so it can only be woken at home.")}
       </p>
       {unsupported ? (
@@ -328,6 +336,14 @@ export default function TailnetPanel({
                 onIgnore={(ip) => void run("blocked_ignore", { ip })}
               />
               <AllowSection st={st} busy={busy} listed={listed} onSave={(mode, list) => void run("allow", { allow_mode: mode, allow: list.join(",") })} />
+              <ExtraPortsSection ports={st.extra_ports} busy={busy} onSave={(opts) => void run("ports", opts)} />
+              <ExtraEndpointsSection
+                endpoints={st.extra_endpoints}
+                udpPort={st.udp_port}
+                lanAddr={consoleAddr(host)}
+                busy={busy}
+                onSave={(opts) => void run("endpoints", opts)}
+              />
             </div>
           ) : state === "wait-approval" ? (
             <p className="text-xs">

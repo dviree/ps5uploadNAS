@@ -8,6 +8,7 @@ import {
   keepLiveWakeKeys,
   pickSlot,
   trimBundle,
+  CONSOLE_BUDGET,
   type Bundle,
 } from "./settingsBackup";
 import { installWindowStub } from "../test-utils/storage";
@@ -185,6 +186,50 @@ describe("settings bundles", () => {
     const t = trimBundle(b, 2000);
     expect(Object.keys(t.local_storage).sort()).toEqual(["ps5upload.mid", "ps5upload.small"]);
     expect(t.meta.dropped).toEqual(["ps5upload.big"]);
+  });
+
+  // #986: a 104 KB console copy was over what one request to the console may carry, and the
+  // console ended the connection each time it was written.
+  it("the console copy fits one request to the console, escaped quotes and all", () => {
+    const json = JSON.stringify({ list: Array.from({ length: 400 }, (_, i) => ({ id: `"q${i}"`, at: i })) });
+    const local_storage: Record<string, string | null> = { "ps5upload.theme": "dark" };
+    for (let i = 0; i < 12; i++) local_storage[`ps5upload.history.${i}`] = json;
+    const t = trimBundle({ meta: { generated_at_ms: 1, schema: 1 }, local_storage });
+    const doc = JSON.stringify({ name: "backup-01", base: 1, doc: { app: "a".repeat(40), ...t } });
+    expect(doc.length).toBeLessThan(CONSOLE_BUDGET + 200);
+    expect(CONSOLE_BUDGET + 200).toBeLessThan(56 * 1024);
+    expect(t.local_storage["ps5upload.theme"]).toBe("dark");
+    expect((t.meta.dropped ?? []).length).toBeGreaterThan(0);
+  });
+
+  // 13.0.6: restoring yesterday's backup replaced today's queues with yesterday's.
+  it("never backs up or restores the queues and the task list", () => {
+    const work = [
+      "ps5upload.convert_queue.v1",
+      "ps5upload.fsUploadQueue.v1",
+      "ps5upload.uploadQueue",
+      "ps5upload.queue.leader",
+      "ps5upload.tasks.v1",
+    ];
+    for (const k of work) window.localStorage.setItem(k, "live");
+    window.localStorage.setItem("ps5upload.theme", "dark");
+    expect(buildBackupBundle().local_storage).toEqual({ "ps5upload.theme": "dark" });
+    // An older backup that still holds them: the live ones stay.
+    const old: Bundle = {
+      meta: { generated_at_ms: 1, schema: 1 },
+      local_storage: { ...Object.fromEntries(work.map((k) => [k, "old"])), "ps5upload.theme": "light", "ps5upload.tasks.v1": null },
+    };
+    expect(applyBundle(old)).toBe(1);
+    for (const k of work) expect(window.localStorage.getItem(k)).toBe("live");
+    expect(window.localStorage.getItem("ps5upload.theme")).toBe("light");
+  });
+
+  it("marks a restore for the start that follows, and never carries the mark in a bundle", () => {
+    expect(applyBundle({ meta: { generated_at_ms: 1, schema: 1 }, local_storage: {} })).toBe(0);
+    expect(window.localStorage.getItem("ps5upload.settings_backup.restored.v1")).toBeNull();
+    applyBundle({ meta: { generated_at_ms: 1, schema: 1 }, local_storage: { "ps5upload.theme": "dark" } });
+    expect(window.localStorage.getItem("ps5upload.settings_backup.restored.v1")).toBe("1");
+    expect(Object.keys(buildBackupBundle().local_storage)).toEqual(["ps5upload.theme"]);
   });
 
   it("never backs up or restores this app's own sync identity", () => {

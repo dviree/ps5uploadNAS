@@ -5,10 +5,12 @@
  * served, vite.pad.config.ts). The same file goes to site/join/index.html, the website's copy that
  * internet invites open (WebRTC, src/join/rtcTransport.ts). Commit both.
  *
- * - Localized, unlike /pad: state/lang is swapped for src/join/joinLang.ts, whose strings come
- *   from `virtual:join-strings`: every locale, but only the keys the page's own modules use
- *   (`tr("key"` in their sources), found after bundling and written into the page (shared with
- *   /pad, vite.pagePlugins.ts).
+ * - Localized: state/lang is swapped for src/join/joinLang.ts, whose strings come from
+ *   `virtual:join-strings`: only the keys the page's own modules use (`tr("key"` in their
+ *   sources), found after bundling (shared with /pad, vite.pagePlugins.ts). English goes in the
+ *   page; every other language is its own file, lang/<code>.json, written beside the page for the
+ *   engine (src/join_lang/, embedded by join_lang.rs) and the website (site/join/lang/); the page
+ *   fetches its own from its first lines (src/join/langPreload.ts). Commit those too.
  * - The built CSS goes through what the app's does (oneLangPerSelector): older Android WebViews
  *   and Safari 14.0 are friends' phones too.
  * - Budget: the build fails over 906 KiB raw (900 until the picture as a video track,
@@ -20,7 +22,7 @@ import { fileURLToPath } from "node:url";
 import { defineConfig, type Plugin } from "vite";
 import react from "@vitejs/plugin-react";
 import tailwindcss from "@tailwindcss/vite";
-import { oneLangPerSelector, pageModuleSwap, pageStrings } from "./vite.pagePlugins";
+import { oneLangPerSelector, pageModuleSwap, pageStrings, pruneCss } from "./vite.pagePlugins";
 import { pageCss } from "./vite.pageCss";
 
 // 768 KiB in 12.1.0, once the page stopped importing the host's whole Remote Play store for rpInput
@@ -28,11 +30,55 @@ import { pageCss } from "./vite.pageCss";
 // pick the host's PS5 user took about 2 KiB. 806: the iPhone Home Screen tip (no Fullscreen API there).
 // 807: a phone turned sideways in a browser goes full screen, and Safari's bars fold away.
 // 808: the Home Screen name, icon and manifest tags (engine app_icon.rs).
-const RAW_BUDGET = 808 * 1024;
+// 813: the guest's "nothing moves on that screen?" hint, in every language.
+// 840 (was 829): "Play on my PS5" (join/ps5Handoff.ts, Ps5Page.tsx): 4 KiB of code, its strings in 21 languages 15.
+// 842 (837.6 measured): the connection's tier in a word beside its way (join/routeTier.ts, in every
+// language), about 4 KiB on top of "Play on my PS5".
+// 1000 (13.0.0, 993.4 measured): Play Rooms on the page: a room from the website's Rooms list
+// (knock, sealed password), the room strip, chat, voice (capture, Opus encode, jitter buffers,
+// per-person volume), the responsibility notice and the room's refusals, about 50 KiB of code and
+// 100 KiB of their words in 21 languages. The words the page never shows (region names, the Rooms
+// list's misses, name and knock hints) live in their own modules so they stay out of it.
+// 900 (886.7 measured, was 994.5): the strings go packed (the keys once, not once per language:
+// vite.pagePlugins.ts packStrings), words of code the bundle dropped stay out (stillNamed), and
+// the shared stylesheet's rules for classes the page never names go (pruneCss).
+// 904 (901.1 measured, was 898.9): friend passes on the page (13.0.2): the pass a host gives is
+// kept on the device, shown in the hello and in a knock from "Your friends' rooms", so the host
+// sees "Played with you before" for a browser guest too; about 2.8 KiB, no new words.
+// 912 (904.3 measured): first-use language from the whole device list, and a rejoin that keeps
+// its place in a Play Room (13.0.6); about 3 KiB, no new words.
+// Raised for 13.0.8, which adds two things to this page, both mostly words in 21 languages:
+// viewers in Play Rooms (asking to watch, the viewer's view; about 15 KiB of words and 9 KiB of
+// code) and why a connection could not be made (seven sentences with what to do; about 40 KiB,
+// the code under 2 KiB). 972 KiB measured with them.
+// 690 (682.5 measured, 13.0.8): the page carries English only; each other language is a file of
+// its own beside it (lang/<code>.json, 10-30 KiB, 4-7 KiB gzipped), fetched from the page's first
+// lines while the rest downloads (src/join/langPreload.ts). Every language cost every guest about
+// 300 KiB (90 KiB on the wire): on a slow phone network the page now draws over a second sooner
+// than 13.0.7's (scripts/perf-join-page.mjs). A new word costs the page its English only.
+// 694 (691.3 measured, 13.1.0): a controller the PS5 keeps refusing is said on the page, and the
+// top bar keeps clear of the room strip (#1079); about 1.9 KiB with its English.
+// 702 (699.6 measured, 13.1.7): a guest changes their own keyboard keys in the controller check
+// (join/guestKeymap.ts, the host's list screens/Play/KeyRemap.tsx); about 8.6 KiB with the
+// controls' names in English.
+// 706 (704.8 measured, 13.1.10): "Have a room code?" on the website's bare join page (join/CodeBox,
+// the hub lookup lib/room/roomCode, the code knock); about 4 KiB with its English.
+// 13.1.10 (room safety): the English fallbacks the page's lookups carried, the same words as its
+// English table, are dropped from the built code (vite.pagePlugins.ts dropFallbacks), about 8 KiB;
+// the budget stays where it was.
+const RAW_BUDGET = 706 * 1024;
+/** One language's file: the largest (Hindi) is 29 KiB. */
+const LANG_BUDGET = 40 * 1024;
 const OUT = fileURLToPath(new URL("../engine/crates/ps5upload-engine/src/join_page.html", import.meta.url));
 /** The same page on the website (https://ps5upload.phantomptr.com/join/, .github/workflows/
  *  pages.yml), where internet invites open (#room=…&k=…&fp=…&hub=…, join/rtcTransport.ts). */
 const SITE_OUT = fileURLToPath(new URL("../site/join/index.html", import.meta.url));
+/** The page's other languages, one small file each, fetched from beside it (…/join/lang/<code>.json,
+ *  src/join/langPreload.ts): the engine embeds its folder (join.rs), the website ships its own. */
+const LANG_OUT = [
+  fileURLToPath(new URL("../engine/crates/ps5upload-engine/src/join_lang/", import.meta.url)),
+  fileURLToPath(new URL("../site/join/lang/", import.meta.url)),
+];
 
 const escapeRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
@@ -61,11 +107,24 @@ function singleFile(): Plugin {
       const raw = Buffer.byteLength(page);
       this.info(`join page: ${(raw / 1024).toFixed(1)} KiB (budget ${RAW_BUDGET / 1024} KiB)`);
       if (raw > RAW_BUDGET) this.error(`join page over budget: ${(raw / 1024).toFixed(1)} KiB`);
-      const { mkdirSync, writeFileSync } = await import("node:fs");
-      const { dirname } = await import("node:path");
+      const { mkdirSync, readdirSync, rmSync, writeFileSync } = await import("node:fs");
+      const { dirname, join } = await import("node:path");
       writeFileSync(OUT, page);
       mkdirSync(dirname(SITE_OUT), { recursive: true });
       writeFileSync(SITE_OUT, page);
+      // Each other language beside the page (vite.pagePlugins.ts pageStrings split): the engine's
+      // folder (join.rs embeds it) and the website's, only this build's files in each.
+      const langs = Object.values(bundle).filter((f) => f.type === "asset" && /^lang\/[\w-]+\.json$/.test(f.fileName));
+      if (langs.length < 2) return this.error("join: the language files are not in the bundle");
+      for (const f of langs) {
+        const n = f.type === "asset" ? Buffer.byteLength(f.source) : 0;
+        if (n > LANG_BUDGET) return this.error(`join: ${f.fileName} over budget: ${(n / 1024).toFixed(1)} KiB`);
+      }
+      for (const dir of LANG_OUT) {
+        mkdirSync(dir, { recursive: true });
+        for (const f of readdirSync(dir)) if (f.endsWith(".json")) rmSync(join(dir, f));
+        for (const f of langs) if (f.type === "asset") writeFileSync(join(dir, f.fileName.slice("lang/".length)), f.source);
+      }
     },
   };
 }
@@ -73,11 +132,12 @@ function singleFile(): Plugin {
 export default defineConfig({
   base: "./",
   plugins: [
-    pageStrings("join"),
+    pageStrings("join", { split: true, dropFallbacks: true }),
     pageCss(fileURLToPath(new URL("./src/join/main.tsx", import.meta.url)), pageModuleSwap),
     react(),
     tailwindcss(),
     oneLangPerSelector(),
+    pruneCss(),
     singleFile(),
   ],
   build: {

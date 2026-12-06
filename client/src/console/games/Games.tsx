@@ -23,6 +23,8 @@ import { formatDate } from "../time";
 import { ConfirmDialog } from "../ui/ConfirmDialog";
 import { Modal } from "../ui/Modal";
 import { pollWhileVisible } from "../ui/visiblePoll";
+import { useQueue } from "../queue/queue";
+import { useTitlesReload } from "../sync/titles";
 import { useLazyCover } from "./covers";
 import {
   codeOf,
@@ -346,6 +348,7 @@ export function GamesView(p: GamesViewProps) {
         onAlt={p.onConfirmDelete}
         onConfirm={p.onConfirm}
         onCancel={p.onDismiss}
+        roomNotice={p.ask.kind === "close"}
       />
     ) : null;
 
@@ -476,7 +479,7 @@ export async function closeGame(
   let lastErr: unknown = null;
   if (run.appId) {
     try {
-      await deps.call("/api/app/close", { app_id: run.appId });
+      await deps.call("/api/app/close", { app_id: run.appId, room_ok: true });
       for (let waited = 0; waited < CLOSE_WAIT_MS; waited += 1000) {
         await deps.wait(1000);
         const now = await deps.running();
@@ -491,7 +494,7 @@ export async function closeGame(
   const cur = now ? now.get(titleId) : run;
   if (now && !cur) return;
   try {
-    await deps.call("/api/proc/kill", { pid: (cur ?? run).pid });
+    await deps.call("/api/proc/kill", { pid: (cur ?? run).pid, room_ok: true });
   } catch (e) {
     // Gone between the read and the kill: closed after all.
     if (e instanceof ApiError && e.code === "not_running") return;
@@ -500,7 +503,7 @@ export async function closeGame(
 }
 
 /** The Games section: the console's installed games, launched, closed, hidden or uninstalled from the controller. */
-export function Games({ ctx, switcher }: { ctx: SectionContext; switcher?: ReactNode }) {
+export function Games({ ctx, switcher, initialOpen = null }: { ctx: SectionContext; switcher?: ReactNode; initialOpen?: string | null }) {
   const [data, setData] = useState<Installed | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [query, setQuery] = useState("");
@@ -510,11 +513,18 @@ export function Games({ ctx, switcher }: { ctx: SectionContext; switcher?: React
   const [launching, setLaunching] = useState<string | null>(null);
   const [removing, setRemoving] = useState<Set<string>>(() => new Set());
   const [message, setMessage] = useState<Message | null>(null);
-  const [openId, setOpenId] = useState<string | null>(null);
+  // A game the Library grid sent here (its "Start, hide or uninstall") opens on its page (#1073).
+  const [openId, setOpenId] = useState<string | null>(initialOpen);
   const [ask, setAsk] = useState<GameAsk | null>(null);
   const [busy, setBusy] = useState(false);
   const [askError, setAskError] = useState<string | null>(null);
   const live = useRef(true);
+  /** The folder walk of the Uninstall question open now (planSource), stopped on Cancel. */
+  const planWalk = useRef<{ stopped: boolean } | null>(null);
+  const stopPlan = () => {
+    if (planWalk.current) planWalk.current.stopped = true;
+    planWalk.current = null;
+  };
   const root = useRef<HTMLDivElement>(null);
   const { refreshStatus } = ctx;
 
@@ -550,6 +560,9 @@ export function Games({ ctx, switcher }: { ctx: SectionContext; switcher?: React
   useEffect(() => {
     void load();
   }, [load]);
+  // An install or registration that ends while the list is open shows in it (#1017).
+  const { queue, loaded: queueLoaded } = useQueue();
+  useTitlesReload(() => void load(), queue, queueLoaded);
   useEffect(() => pollWhileVisible(pollRunning, GAMES_POLL_MS), [pollRunning]);
 
   // Create (refresh): read the list again; App's fallback re-reads the status.
@@ -742,9 +755,14 @@ export function Games({ ctx, switcher }: { ctx: SectionContext; switcher?: React
         onAsk={(a) => {
           setAskError(null);
           setAsk(a);
+          // A walk for an earlier question stops now: only this one is asked.
+          stopPlan();
           if (a.kind === "uninstall" && asksAboutSource(a.game) && a.source === undefined) {
             const id = a.game.titleId;
-            void planSource(id).then((source) => {
+            const token = { stopped: false };
+            planWalk.current = token;
+            void planSource(id, undefined, undefined, () => token.stopped || !live.current).then((source) => {
+              if (planWalk.current === token) planWalk.current = null;
               if (!live.current) return;
               setAsk((cur) => (cur?.kind === "uninstall" && cur.game.titleId === id ? { ...cur, source } : cur));
             });
@@ -755,6 +773,8 @@ export function Games({ ctx, switcher }: { ctx: SectionContext; switcher?: React
         onSaves={ctx.canOpen("saves") ? (g) => ctx.openSection("saves", { title: g.titleId }) : undefined}
         onDismiss={() => {
           if (!busy) {
+            // Cancel while the game's folder is still being sized: the walk stops with it.
+            stopPlan();
             setAsk(null);
             setAskError(null);
           }

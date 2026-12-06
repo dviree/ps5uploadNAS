@@ -193,6 +193,29 @@ int path_resolve_allowed(const char *p, int (*lexical_ok)(const char *)) {
 
 int path_tree_op_refused(const char *p) { return path_in_protected(p) || path_contains_protected(p); }
 
+/* The helper's own folder, and the one part of it library care may clear: the install staging area
+ * (a package copied in from USB or a share, the queue's "queue-" copies), where a failed or cancelled
+ * install can leave a large copy behind. Fixed, like PROTECTED_SMB. */
+#define HELPER_DIR "/data/ps5upload"
+#define HELPER_STAGE_DIR "/data/ps5upload/pkg_temp"
+
+int path_care_ok(const char *p) {
+    char norm[PATH_MAX], canon[PATH_MAX], stage[PATH_MAX], alias[PATH_MAX];
+    int i;
+    if (!p || p[0] != '/' || path_tree_op_refused(p)) return 0;
+    lex_normalize(p, norm, sizeof norm);
+    canonical_of(p, canon, sizeof canon);
+    if (!in_dir(norm, canon, HELPER_DIR)) return 1;
+    /* inside the helper's folder: only an entry BELOW the staging folder (not the folder itself),
+     * by both forms of the path, so a link in it cannot lead elsewhere in the helper's folder */
+    if (!in_dir(norm, norm, HELPER_STAGE_DIR) || !in_dir(canon, canon, HELPER_STAGE_DIR)) return 0;
+    lex_normalize(HELPER_STAGE_DIR, stage, sizeof stage);
+    if (!strcasecmp(norm, stage) || !strcasecmp(canon, stage)) return 0;
+    for (i = 0; data_alias(stage, i, alias, sizeof alias); i++)
+        if (!strcasecmp(norm, alias) || !strcasecmp(canon, alias)) return 0;
+    return 1;
+}
+
 void path_protected_forms(char *lex, char *canon) {
     lex_normalize(g_protected, lex, PATH_MAX);
     canonical_of(g_protected, canon, PATH_MAX);
@@ -201,4 +224,26 @@ void path_protected_forms(char *lex, char *canon) {
 int path_under_forms(const char *p, const char *lex, const char *canon) {
     if (!p || !p[0]) return 0;
     return under(p, lex) || under(p, canon);
+}
+
+int path_protected_all_forms(char *forms) {
+    const char *dirs[2] = { g_protected, PROTECTED_SMB };
+    int n = 0;
+    for (int d = 0; d < 2; d++) {
+        char *lex = forms + (size_t)n * PATH_MAX;
+        lex_normalize(dirs[d], lex, PATH_MAX);
+        n++;
+        canonical_of(dirs[d], forms + (size_t)n * PATH_MAX, PATH_MAX);
+        n++;
+        for (int i = 0; n < PATH_PROTECTED_FORMS && data_alias(lex, i, forms + (size_t)n * PATH_MAX, PATH_MAX); i++)
+            n++;
+    }
+    return n;
+}
+
+int path_under_any_form(const char *p, const char *forms, int n) {
+    if (!p || !p[0]) return 0;
+    for (int i = 0; i < n; i++)
+        if (under(p, forms + (size_t)i * PATH_MAX)) return 1;
+    return 0;
 }

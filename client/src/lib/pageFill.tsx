@@ -48,7 +48,18 @@ export function fillWithoutApi(): boolean {
   } catch {
     // Not a real window (tests).
   }
+  return homeTipDue();
+}
+
+/** The Home Screen tip has yet to be shown: an iPhone or iPad, in the browser, not shown before. */
+export function homeTipDue(): boolean {
   return isAppleTouch() && !standalone() && safeGetItem(HOME_TIP_KEY) !== "1";
+}
+
+/** The pad page's Full screen button: with the API, or (an iPhone) while the Home Screen tip is
+ *  still to come. After Got it, or opened from the Home Screen, the button would do nothing. */
+export function padShowsFullButton(api = hasFullscreenApi()): boolean {
+  return api || homeTipDue();
 }
 
 /** The one-time tip: the browser's bars stay; the Home Screen has none. */
@@ -135,6 +146,23 @@ export function useTurns(active: boolean, onTurn: (sideways: boolean) => void): 
     }
     window.addEventListener("orientationchange", fire);
     return () => window.removeEventListener("orientationchange", fire);
+  }, [active]);
+}
+
+/** On <html> of the pages that scroll as a document (Rooms, the guest and controller pages;
+ *  index.css). The app never has it. */
+const PAGE_SCROLL_ATTR = "data-page-scroll";
+
+/** While a sheet is over such a page, the page under it stays where it is. */
+export function useLockPageScroll(active = true): void {
+  useEffect(() => {
+    if (!active || typeof document === "undefined" || !document.documentElement.hasAttribute(PAGE_SCROLL_ATTR)) return;
+    const body = document.body;
+    const before = body.style.overflow;
+    body.style.overflow = "hidden";
+    return () => {
+      body.style.overflow = before;
+    };
   }, [active]);
 }
 

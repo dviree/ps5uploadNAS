@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { caughtText, humanizeCaught, humanizePs5Error } from "./humanizeError";
+import { caughtText, humanizeCaught, humanizePs5Error, humanizeUninstallError, isPairPending } from "./humanizeError";
 import en from "../i18n/locales/en";
 
 describe("humanizePs5Error", () => {
@@ -16,6 +16,51 @@ describe("humanizePs5Error", () => {
         "the file at this link changed while it was being read, so what was read so far can't be finished with it; start again",
       ),
     ).toBe(en.err_link_changed);
+  });
+
+  it("says which folder macOS is holding behind its dialog, and to click Allow (#1022)", () => {
+    // The engine's 403 when the first read waited past its patience (local_access.rs).
+    const m = humanizePs5Error(
+      "engine HTTP 403: PS5Upload is still waiting to read your Documents folder (/Users/me/Documents/game). macOS is probably asking … (mac_folder_access_waiting:Documents)",
+    );
+    expect(m).toBe(en.err_mac_folder_waiting.replace("{folder}", en.err_mac_place_documents));
+    expect(m).toContain("hidden behind other windows");
+    expect(m).toContain("click Allow");
+  });
+
+  it("says where in System Settings to allow a folder macOS refused (#1022)", () => {
+    const want = (place: string, sw: string) =>
+      en.err_mac_folder_denied.replace("{folder}", place).replace("{switch}", sw);
+    // The engine's own sentence, by its token.
+    expect(humanizePs5Error("engine HTTP 403: macOS is not letting … (mac_folder_access_denied:Desktop)")).toBe(
+      want(en.err_mac_place_desktop, en.err_mac_switch_desktop),
+    );
+    // A refusal mid-transfer, as the OS words it (EPERM and EACCES).
+    expect(
+      humanizePs5Error("open /Users/me/Downloads/game/eboot.bin: Operation not permitted (os error 1)"),
+    ).toBe(want(en.err_mac_place_downloads, en.err_mac_switch_downloads));
+    expect(humanizePs5Error("read_dir /Users/me/Documents: Permission denied (os error 13)")).toBe(
+      want(en.err_mac_place_documents, en.err_mac_switch_documents),
+    );
+    expect(humanizePs5Error("cannot read source /Volumes/NAS/games/x.pkg: Operation not permitted (os error 1)")).toBe(
+      want(en.err_mac_place_volumes, en.err_mac_switch_volumes),
+    );
+    expect(want(en.err_mac_place_documents, en.err_mac_switch_documents)).toContain(
+      "Privacy & Security › Files and Folders, turn on Documents Folder under PS5Upload",
+    );
+  });
+
+  it("leaves permission errors outside macOS's guarded folders alone", () => {
+    // The console's own paths, and a folder of the home that macOS does not guard.
+    const ps5 = "open /mnt/usb0/game/x: Permission denied (os error 13)";
+    expect(humanizePs5Error(ps5)).not.toBe(
+      en.err_mac_folder_denied.replace("{folder}", en.err_mac_place_volumes).replace("{switch}", en.err_mac_switch_volumes),
+    );
+    expect(humanizePs5Error("open /Users/me/Games/x: Permission denied (os error 13)")).not.toContain("System Settings");
+    // A guarded folder's name, but no refusal.
+    expect(humanizePs5Error("source directory not found or not a directory: /Users/me/Documents/x")).not.toContain(
+      "System Settings",
+    );
   });
 
   it("says in words why a folder's title ID is not put on the home screen", () => {
@@ -35,6 +80,29 @@ describe("humanizePs5Error", () => {
     // pairing with the PIN is the way left when it still refuses.
     expect(m).toContain("Users and Accounts");
     expect(m).toContain(en.play_setup_pair_with_pin);
+    // A user the PS5 removed after an account ID change is refused the same way (#971): the cause
+    // known and the way out are in the list.
+    expect(m).toContain("system language was changed");
+    expect(m).toContain("original language");
+    expect(isPairPending("registration failed (HTTP 403): x (reason 80108b03)")).toBe(true);
+    expect(isPairPending("registration failed (HTTP 403): x (reason 80108b09)")).toBe(false);
+  });
+
+  it("says the changed-language cause of a refused pairing in every language (#971)", () => {
+    const mods = import.meta.glob<{ default: Record<string, string> }>("../i18n/locales/*.ts", { eager: true });
+    const seen = Object.entries(mods).filter(([f]) => !f.endsWith("/types.ts"));
+    expect(seen.length).toBe(21);
+    // The sentence is the last one; a language left at the old text would be as short as before.
+    const japan = /jap[oaóá]n|japão|japoń|giappon|япон|日本|日版|일본|jepang|nhật|ญี่ปุ่น|जापान|জাপান|اليابان|ژاپن/i;
+    for (const [file, mod] of seen) {
+      const t = mod.default;
+      expect(t.err_pair_pending, file).toMatch(japan);
+      for (const key of ["profile.accountId.language_cause", "profile.accountId.user_gone_body"]) {
+        expect(t[key], `${file} ${key}`).toBeTruthy();
+      }
+      expect(t["profile.accountId.language_cause"], file).toMatch(japan);
+      expect(t["profile.accountId.user_gone_body"], file).toContain("{user}");
+    }
   });
 
   it("names the PIN pairing button the way each language's setup screen shows it", async () => {
@@ -90,6 +158,9 @@ describe("humanizePs5Error", () => {
       expect(humanizePs5Error("connect to 192.168.1.5:9120: refused")).toMatch(
         /Can't reach your PS5/i,
       );
+    });
+    it("words the engine's console_unreachable (game check, covers) as the reachability hint", () => {
+      expect(humanizePs5Error("console_unreachable")).toBe(en.err_connect_mgmt);
     });
     it("maps transfer-port refused → transfer hint", () => {
       expect(
@@ -471,6 +542,17 @@ describe("archive extract causes", () => {
   it("leaves an unknown extract cause as it is", () => {
     expect(humanizePs5Error("fs_extract_something_new")).toBe("fs_extract_something_new");
   });
+  it("a stop after part of the archive was deleted says why, what is gone and where the files are", () => {
+    const tr = en as Record<string, string>;
+    const out = humanizePs5Error("fs_extract_partly_freed: 3 5 g.part4.rar.partial-deleted | /data/g | fs_extract_no_space: g/a, 0 free");
+    expect(out).toBe(
+      tr.err_extract_partly_freed.replace("{reason}", tr.err_extract_no_space).replace("{folder}", "/data/g").replace("{n}", "5"),
+    );
+    const stopped = humanizePs5Error("fs_extract_partly_freed: 1 2 x.7z.002.partial-deleted | /data/x | fs_extract_cancelled");
+    expect(stopped.startsWith(tr.err_extract_free_stopped)).toBe(true);
+    expect(stopped).toContain("/data/x");
+    expect(humanizePs5Error("fs_extract_free_refused: /data/a.zip has a second name (a hard link)")).toBe(tr.err_extract_free_refused);
+  });
 });
 
 describe("a React render loop in the queue", () => {
@@ -504,5 +586,40 @@ describe("humanizeCaught", () => {
   it("gives the sentence for a known code and the text for an unknown one", () => {
     expect(humanizeCaught(new Error("fs_unmount_busy"))).not.toContain("fs_unmount_busy");
     expect(humanizeCaught(new Error("something else"))).toBe("something else");
+  });
+});
+
+describe("humanizeUninstallError", () => {
+  it("says a refused uninstall is a refusal, not an install fetch failure (0x80B2 from Sony's uninstall)", () => {
+    // The desktop showed the PlayGo install text for a refused Uninstall of a game.
+    const helper = humanizeUninstallError("engine HTTP 502: payload rejected APP_UNREGISTER: uninstall_refused:0x80b21b02");
+    expect(helper).toBe(en.err_uninstall_sony_refused.replace("{code}", "0x80B21B02"));
+    expect(helper).toContain("sceAppInstUtilAppUnInstall");
+    expect(helper).not.toBe(en.err_install_80b2_generic_v2);
+    // Kraken Mount's remove answers with Sony's code in its own words.
+    const kraken = humanizeUninstallError(
+      "/api/delete/CUSA00001: Kraken Mount answered HTTP 500 (uninstall failed 0x80B2_1B02)",
+    );
+    expect(kraken).toBe(en.err_uninstall_sony_refused.replace("{code}", "0x80B21B02"));
+    // The shared humanizer agrees for the helper's refusal.
+    expect(humanizePs5Error("uninstall_refused:0x80B21B02")).toBe(helper);
+    // The install path keeps its own wording.
+    expect(humanizePs5Error("install failed 0x80B21B02")).toBe(en.err_install_80b2_generic_v2);
+  });
+
+  it("words the other uninstall failures as uninstall failures", () => {
+    expect(humanizeUninstallError("uninstall_refused:unknown")).toBe(
+      en.err_uninstall_refused.replace("{code}", "unknown"),
+    );
+    expect(humanizeUninstallError("engine HTTP 502: uninstall_unavailable")).toBe(en.err_uninstall_unavailable);
+    expect(humanizeUninstallError("engine HTTP 502: unregister_unmount_failed")).toBe(en.err_uninstall_unmount_failed);
+    // A registration-only removal of a game the PS5 installed itself keeps its own text (#884).
+    const own = humanizeUninstallError("engine HTTP 502: unregister_title_installed:internal");
+    expect(own).toBe(humanizePs5Error("engine HTTP 502: unregister_title_installed:internal"));
+    expect(own).not.toBe("engine HTTP 502: unregister_title_installed:internal");
+    // Anything else goes through the shared humanizer.
+    expect(humanizeUninstallError("connect to 1.2.3.4:9114: Connection refused")).toBe(
+      humanizePs5Error("connect to 1.2.3.4:9114: Connection refused"),
+    );
   });
 });

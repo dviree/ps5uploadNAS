@@ -22,11 +22,26 @@
  *     match the last result's is taken from it, not read again, so a rescan of a big share
  *     reads only what is new or changed.
  *
+ * A package is listed for itself, never for its title: a game, its update and its add-ons carry
+ * the same title id and are each an item ("type" says which), wherever in the walk they sit. One
+ * whose header does not read is left out, and the daemon's log names it and why.
+ *
+ * A folder whose sce_sys/param.sfo says save data (CATEGORY "sd": a save tool's export) is no game:
+ * not listed and not walked into.
+ *
  * Bounded, because a share can be huge: LIB_DEPTH_MAX folders deep, LIB_ENTRIES_MAX entries looked
- * at, LIB_DIR_ENTRIES_MAX per folder, LIB_ITEMS_MAX items, LIB_TIME_MAX_S, covers up to
- * LIB_ICON_MAX each and LIB_ICON_BUDGET together. Hitting one ends the walk with "stopped" naming
- * it ("depth" only skips that folder); what was found so far is kept. Hidden entries (".x"),
- * macOS / NAS metadata folders and the helper's own data folder are skipped.
+ * at in each root (the console's drives are roots of one scan, LIB_CONSOLE_ENTRIES_MAX each), each
+ * folder at a root's top walking on its own share of them (an even part of what the root has left:
+ * one huge folder never uses up its root; one that runs out with no game found in it is passed
+ * over, logged, and the result stays complete), LIB_DIR_ENTRIES_MAX per folder,
+ * LIB_ITEMS_MAX items, LIB_TIME_MAX_S, covers up to LIB_ICON_MAX each and LIB_ICON_BUDGET together.
+ * Items, time or the result's size end the walk with "stopped" naming it; a root or a folder over
+ * its entries limit is left part read and the walk goes on, the result then "entries" and not
+ * complete. What was found so far is kept. A folder below LIB_DEPTH_MAX is only passed over, the walk
+ * goes on, and the result then says "depth" and is not "complete" (#1001: it used to call itself
+ * complete, so an update kept in a subfolder of a game seven folders down was missing with no
+ * word of it). Hidden entries (".x"), macOS / NAS metadata folders and the helper's own data
+ * folder are skipped.
  *
  * The previous result stays in place until the new one is written whole (temp file + rename in the
  * same folder); the old scan's covers are then removed. */
@@ -38,12 +53,24 @@
 
 #include "smbd_copy.h"
 
-#define LIB_DEPTH_MAX 6
+/* Folders below a root (a share's start folder, a console drive). 6 until #1001: a NAS keeps games
+ * under "Games/Consoles/Sony/PS5/PKGs/<game>/<update folder>", seven down. The entry, item and
+ * time limits are what bound a walk of a big share, this only how far a single branch goes. */
+#define LIB_DEPTH_MAX 12
 #define LIB_ENTRIES_MAX 20000u
+/* A console drive's own (#1096): /data keeps emulator, mod and app folders of tens of thousands of
+ * files beside the games. Its listing is local (no round trip per folder as on a share) and the
+ * walk holds one folder's listing at a time (at most LIB_DIR_ENTRIES_MAX), so more entries cost
+ * only time, and LIB_TIME_MAX_S still bounds that and says "time" when it does. */
+#define LIB_CONSOLE_ENTRIES_MAX 100000u
 #define LIB_DIR_ENTRIES_MAX 5000u
-#define LIB_ITEMS_MAX 500u
+/* 500 until #1096: one game's add-on pack can hold 246 packages, so a share with a few of them
+ * stopped before its later folders. The result's own size (LIB_RESULT_MAX) also ends a walk. */
+#define LIB_ITEMS_MAX 5000u
 #define LIB_TIME_MAX_S 600
-#define LIB_ICON_MAX (1024u * 1024u)
+#define LIB_ICON_MAX (2u * 1024u * 1024u)
+/* Add-on packages' covers take at most 1/LIB_ICON_ADDON_SHARE of LIB_ICON_BUDGET (#1096). */
+#define LIB_ICON_ADDON_SHARE 4u
 #define LIB_ICON_BUDGET (128ull * 1024ull * 1024ull)
 #define LIB_SOURCE_MAX 32u
 #define LIB_RESULT_MAX (4u * 1024u * 1024u)
@@ -69,5 +96,8 @@ int lib_scan(xfs_t *fs, const char *source, const char *roots, const char *skip_
 
 /* A title id ("PPSA01234", "CUSA12345") inside a file name, into out (10 bytes); 1 found, 0 not. */
 int lib_title_id_in(const char *name, char out[10]);
+
+/* A .zip, .7z or .rar the scan lists (kind "archive"), the first volume of a split set only. */
+int smbd_lib_is_archive(const char *name);
 
 #endif

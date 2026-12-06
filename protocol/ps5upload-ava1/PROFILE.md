@@ -35,7 +35,7 @@ Related files in this directory:
 | what | path | set by |
 |------|------|--------|
 | job directories (SPEC §14.3) | `/data/ps5upload/ava/jobs/` | `ava1_data_cfg_t.jobs_dir` in `payload/src/ava1_glue.c` |
-| job event log | `/data/ps5upload/ava/events.log` (one line per job open, resume, done and fail with status, bytes, files and lanes; 1 MiB, rolled to `events.log.old`), read with `fs.read` like the other log files | `ava1_events_set_path` in `ava1_glue.c` |
+| job event log | `/data/ps5upload/ava1_events.log` (one line per job open, resume, done and fail with status, bytes, files and lanes; 1 MiB, rolled to `ava1_events.log.old`), read with `fs.read` like the other log files (outside `/data/ps5upload/ava`, which `fs.read` refuses) | `ava1_events_set_path` in `ava1_glue.c` |
 | timing flag (CLIENT_CONTRACT §4.2.1) | `/data/ps5upload/debug/ava1-timing` | `-DAVA1_TIMING_FLAG` in `payload/Makefile` |
 | durable-by-log off flag | `/data/ps5upload/debug/ava1-log-small-off` | `-DAVA1_LOG_SMALL_OFF_FLAG` in `payload/Makefile` |
 | read-back (#783) | none: the engine asks per upload with `JF_READBACK` when the helper advertises `CAP_READBACK` and the app's `verify_writes` setting is on (default). Each mismatch is a `readback-mismatch` line in the helper's stderr.log and in events.log | `payload/src/ava1_glue.c` (caps) |
@@ -166,6 +166,8 @@ ps5upload registers these operations (`JOB_OP_*` in `app.toml`; `ava1_op_registe
 | 12 | `JOB_OP_ARCHIVE_EXTRACT` | a `.zip`/`.7z`/`.rar`/`.tar.*` on the console extracted into a folder there | yes |
 | 13 | `JOB_OP_APP_DUMP` | an installed, running title's files copied to a drive, optionally decrypted | no (`AVA1_OP_ONCE`) |
 | 14 | `JOB_OP_CONSOLE_CONVERT` | a game folder or image on the console inspected or converted there (`payload/src/console_convert.c`) | yes |
+| 15 | `JOB_OP_TREE_SIZE` | a folder's size: its files' bytes and what everything below takes on the drive, names and metadata only (#974) | yes |
+| 16 | `JOB_OP_CONSOLE_DOWNLOAD` | "Download to PS5": an http(s) link downloaded by the helper into a new file in a console folder (`payload/src/console_download.c`) | no (`AVA1_OP_ONCE`) |
 
 - `args` is the operation's request body: the same legacy JSON the FTX2 frame carried (at most
   60 KiB).

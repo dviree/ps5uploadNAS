@@ -23,16 +23,17 @@ More than 120 tools, all of them thin layers over [the engine's API](API.md):
 | Consoles | `consoles_*`, `tailnet_consoles` | The known ones, find them on the network or on Tailscale, how one stands and how its last status checks went, make sure the helper runs |
 | Files | `files_*` | List, read, write, copy, move, delete, hash, extract, mount, eject |
 | Moving things | `upload_*`, `queue_*`, `files_download`, `sources_*`, `jobs_*` | Send a file or folder or archive, line work up per console, follow it, pause or stop it, fetch from a NAS |
-| Installs | `install_*` | Install a package by the best route, check first, wait for it; read or change a fake package's name before it goes |
+| Installs | `install_*` | Install a package by the best route, check first, wait for it, read why one failed (`install_watch`: the error code, free space, the TV's picture); read or change a fake package's name before it goes |
 | Convert | `convert_*` | Whether an archive can give its space back while it unpacks; put the AMPR emulator on a console for Convert on the PS5 (a conversion itself goes through `api_request`) |
 | Games | `games_*`, `processes_*`, `saves_*`, `cheats_*` | Installed titles, launch and stop, back up saves, cheats |
-| Hardware | `hw_*`, `power_*`, `notifications_*`, `health_*`, `disk_usage_*`, `cleanup_*`, `shell_run` | Temperatures, rest and wake, health checks and repairs, what fills the drive |
+| Hardware | `hw_*`, `power_*`, `notifications_*`, `health_*`, `disk_usage_*`, `folder_sizes*`, `cleanup_*`, `shell_run` | Temperatures, rest and wake, health checks and repairs, what fills the drive, folder sizes |
 | Payloads | `payloads_*` | Catalogue, the payload sources you added (list, check for a new release, download its file), new-version checks and rollback, send (a file, or a copy already on the computer), store, autoload, Payload Manager sync. Built-in catalogue payloads are never downloaded, and only you can add a source, in the app |
-| Remote Play | `rp_*` | Start and stop a session, see the picture, press buttons, type, answer a passcode; see what the controller sends and how pairing went |
-| Friends and viewers | `together_*`, `golive_*`, `share_*` | Open Play Together and invite; go live; share an app's things with a friend |
+| Remote Play | `rp_*` | Start and stop a session, see the picture, press buttons, type, answer a passcode; run presses, waits and pictures in one call (`rp_sequence`), wait for the screen to change or settle (`rp_wait`); see what the controller sends and how pairing went |
+| Friends and viewers | `together_*`, `room_test_guest*`, `golive_*`, `share_*` | Open a Play Room and invite; join it as a test guest (player or viewer) to test it alone; go live; share an app's things with a friend |
+| The console without Remote Play | `console_*`, `registry_*` | Press buttons on a virtual controller while Remote Play is busy or streams another console; which app has the screen and who is signed in; read registry settings, snapshot them, and see what a change on the console changed |
 | Everything else | `settings_*`, `devices_list`, `drive_*`, `api_catalog`, `api_describe`, `api_request` | Settings, Mesh Drive, and any route of the API |
 
-**Play Together has one invite.** `together_invite` gives one link (`share.url`) that works on your
+**A Play Room has one invite.** `together_invite` gives one link (`share.url`) that works on your
 Wi-Fi and over the internet; a friend on your Wi-Fi stays on it. Without internet, or when the invite
 service is down, it gives your Wi-Fi's link (`share.works: "wifi"`, `share.why: "offline"`). What
 changed for agents:
@@ -43,7 +44,14 @@ changed for agents:
   across restarts. `internet_invites` still works and means the same: on is anywhere, off is Wi-Fi
   only.
 - `together_status` gives each friend `link.path` (`lan`, `tailscale` or `internet`) and
-  `link.rtt_ms`.
+  `link.rtt_ms`, and `route` with its `tier` (`excellent`, `good`, `playable`, `poor`).
+- `together_routes` (read-only) explains each friend's connection: the tier lines, what their
+  app measured on its way (round trip, jitter, loss), how often it changed way during play, its
+  backups, and the checks socket's counts.
+- `together_room` (read-only) shows the Play Room: who can see it, its size, lock, whether a
+  password is set (never the password), why it is or isn't listed in Rooms, how many are blocked,
+  each player's seat, how they came and connection tier, the asks waiting, and chat and voice as
+  modes and counts only. Neither tool ever returns what anyone said in chat.
 
 **Finding and checking consoles.** `tailnet_consoles` lists the PS5Upload consoles on this
 device's Tailscale network (or probes one `addr`): tailnet and home address, whether its helper
@@ -61,6 +69,10 @@ screenshots and clips, cheats, controls, stream settings and a note can go too).
 and asks; `share_decide` allows or declines each request, and only then do files go, directly from
 this computer to theirs. `share_status` shows the shares, requests, receives and history without
 the links; `share_cancel` stops one.
+
+**Testing without a person.** [docs/AUTOMATION.md](docs/AUTOMATION.md) says how an agent tests
+each part end to end with these tools (Remote Play, rooms and viewers, the PS5 app, installs,
+transfers, saves, the app's own screens) and what still needs a person.
 
 `api_catalog` finds a route, `api_describe` gives its fields and answers, and `api_request` calls it,
 so what the other tools don't cover is still reachable. The only exceptions hold console keys, and
@@ -271,7 +283,7 @@ clients let you allow tools one by one, so keep these on "ask".
 | Tool | What it can do |
 |---|---|
 | `files_delete`, `files_move`, `files_copy`, `files_write` | Delete or overwrite files on the console |
-| `files_extract` | Unpack over what's already there |
+| `files_extract` | Unpack over what's already there, and with `free` delete the archive as it unpacks |
 | `files_unmount`, `files_eject` | Pull a drive out from under a running game |
 | `upload_file`, `upload_dir`, `upload_archive`, `queue_add` | Overwrite what's at the destination |
 | `install_pkg_rename` | Change the name inside a package file on this computer |
@@ -286,6 +298,7 @@ clients let you allow tools one by one, so keep these on "ask".
 | `payloads_store`, `payloads_delete`, `payloads_autoload`, `payloads_pm_sync` | Change what the console keeps and runs at boot |
 | `cleanup_apply`, `health_fix` | Delete what a scan found, and apply repairs |
 | `rp_stop` | End the Remote Play session someone may be playing |
+| `console_pad` | Press buttons on the console, which can do anything a controller can (delete a game, change a setting) |
 | `together_kick`, `together_close` | Send friends out of the game |
 | `together_owner_access` | Let a friend play as your own PS5 profile (your saves and trophies): Player 1 on the stream's controller, or your profile for a guest player. `together_settings` refuses both |
 | `golive_start` | Stream your session in public |
@@ -293,6 +306,11 @@ clients let you allow tools one by one, so keep these on "ask".
 | `share_create`, `share_decide` | Make a Share link, and send the files to a friend who asked |
 | `share_cancel` | Stop a share and its transfers |
 | `api_request` | Anything the API can do |
+
+While friends play in a Play Room, `rp_stop`, `power_control`, `games_stop`, `processes_kill`,
+`games_launch`, `payloads_send` (the helper) and `consoles_helper_ensure` fail with `friends_playing`
+and the friends' names. The agent should ask you; it calls again with `confirm_friends: true` only
+when you say go ahead.
 
 Some tools aren't marked destructive but still matter: `install_pkg`, `games_launch`, `games_restore`,
 `games_restore_finish`,
@@ -315,7 +333,7 @@ catalog too. No tool reaches the console documents that hold keys (`state`, `con
 backup slots), through `/api/mesh/doc` or by the helper's file path; the other documents stay readable.
 Keys are taken out of every answer a tool gets: `POST /api/ps5/power/pair` still pairs and stores them,
 and a Mesh Drive's password hash reads as `has_password`. `/api/consoles` says only whether a console has
-keys. Stream keys for Go live show only their last four characters. A live Play Together invite (its key, code and
+keys. Stream keys for Go live show only their last four characters. A live Play Room invite (its key, code and
 links) and the phone controller link (its QR address lets a phone on your network in without your
 Allow) are taken out of the status reads, `together_status` and a `GET /api/join` or `GET
 /api/ps5/rp/pad-link` through `api_request`, even when agents may only look: those answers keep
@@ -391,7 +409,7 @@ with a time limit. `queue_add` lines work up instead, `queue_wait` follows it, a
 known gaps](API.md#the-queue) apply.
 
 **Not reachable at all.** Schedules, play time, the notification inbox, a phone as a controller, and a
-friend's side of Play Together live in the app or on that device. See
+friend's side of a Play Room live in the app or on that device. See
 [What the API can't do](API.md#what-the-api-cant-do).
 
 ## What was tested

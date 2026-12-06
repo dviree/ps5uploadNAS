@@ -154,6 +154,16 @@
 #define AVA1_METHOD_NODE_UNINSTALL 200ULL
 #define AVA1_METHOD_TROPHY_FIX 201ULL
 #define AVA1_METHOD_APP_RESTORE 202ULL
+#define AVA1_METHOD_PLAY_ROOM 203ULL
+#define AVA1_METHOD_PLAY_GRANT 204ULL
+#define AVA1_METHOD_PADS_LIST 205ULL
+#define AVA1_METHOD_USBNET 206ULL
+#define AVA1_METHOD_HOME_RESTART 207ULL
+#define AVA1_METHOD_REG_READ 208ULL
+#define AVA1_METHOD_LEASE 209ULL
+#define AVA1_METHOD_EVENTS 210ULL
+#define AVA1_METHOD_LIBRARY 211ULL
+#define AVA1_METHOD_INSTALLER_ENSURE 212ULL
 #define AVA1_JOB_OP_DELETE 1ULL
 #define AVA1_JOB_OP_CHMOD_R 2ULL
 #define AVA1_JOB_OP_HASH 3ULL
@@ -168,6 +178,8 @@
 #define AVA1_JOB_OP_ARCHIVE_EXTRACT 12ULL
 #define AVA1_JOB_OP_APP_DUMP 13ULL
 #define AVA1_JOB_OP_CONSOLE_CONVERT 14ULL
+#define AVA1_JOB_OP_TREE_SIZE 15ULL
+#define AVA1_JOB_OP_CONSOLE_DOWNLOAD 16ULL
 #define AVA1_ENTRY_LINK 2ULL
 #define AVA1_ENTRY_OTHER 3ULL
 #define AVA1_ENTRY_UNKNOWN 4ULL
@@ -197,6 +209,12 @@ typedef struct {
     int has_prior_instance;
     const uint8_t *prior_instance;
     uint16_t prior_instance_len;
+    int has_usbnet;
+    const uint8_t *usbnet;
+    uint16_t usbnet_len;
+    int has_caps;
+    const uint8_t *caps;
+    uint16_t caps_len;
 } ava1_node_status_t;
 
 int ava1_node_status_encode(const ava1_node_status_t *m, ava1_w_t *w);

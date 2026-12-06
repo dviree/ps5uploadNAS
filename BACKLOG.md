@@ -2,6 +2,20 @@
 
 ## >RESUME HERE
 
+- 2026-12-06: merged PS5Upload 13.1.10 (44dcf7be; 47 commits, 12.6.43-13.1.10).
+  - Workflows: upstream's new issue-triage, scorecard, stats-snapshot and uptime, and the
+    push/schedule triggers put back into codeql and release-cache, are all workflow_dispatch
+    only. docker-engine is unchanged.
+  - /api/version is upstream's EngineVersion now; the fork's web UI reads default_console
+    (PS5_ADDR), with ps5_addr kept as a fallback, so the engine needs no fork field.
+  - BearSSL is vendored upstream (no submodule); ava1 takes upstream's e15fa43.
+  - ffmpeg test: Dockerfile.webui is checked for the Debian base, not a glibc copy.
+  - README stays the fork's; i18n allowlist and openapi regenerated.
+  - Engine check: upstream's check-rust-toolchain flags Dockerfile.webui's ng-runtime rust
+    1.99.0 (fork stage). It only runs in engine-ci (by hand); left as is.
+- Waiting for the owner's OK: Forge v0.6.2 (pinned 0.5.5) and ampr-emu-ng v0.5.2 (pinned 0.4.0).
+- Next: verify the Docker build (publishing jobs ran), then run the NAS updater.
+
 - 2026-11-27: merged PS5Upload 12.6.42 (c35ad94f; 12.6.25-12.6.42: Go live from the Docker web
   UI with ffmpeg in the images, Play Together full screen on iPhone/iPad and on a TV, two-pane
   and phone Files, fake packages, put games back after Rebuild Database, password-protected

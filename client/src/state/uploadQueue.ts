@@ -1,5 +1,6 @@
 import { consoleAddr } from "../lib/addr";
 import { create } from "zustand";
+import { friendsPlaying } from "../lib/rpStopConfirm";
 import { audit } from "./auditLog";
 
 import { pkgMkdirChain } from "../lib/pkgStorage";
@@ -34,6 +35,7 @@ import {
   type ReconcileMode,
 } from "../api/ps5";
 import { fileResumeTxId } from "../lib/fileResumeTx";
+import { withArchiveChoice } from "../lib/archiveChoice";
 import { consoleSettingFor } from "./consoleSettings";
 import {
   moveItemDownWithinGroup,
@@ -77,10 +79,12 @@ import { log } from "./logs";
 import { isRemotePath } from "../lib/remotePath";
 import { partialUploadPath } from "../lib/partialUpload";
 import { resumableTxId } from "../lib/resumeGuard";
+import { startTransferDirRecover } from "../api/unfinished";
 import { discardUploadLeftovers } from "../lib/uploadLeftovers";
 import { clearForReplace, destInFolder, offersConflictActions } from "../lib/destinationConflict";
 import { existingCopyOf, materializeRemote, releaseCopy } from "../lib/materialize";
 import { staticTranslator as tx } from "../lib/trStatic";
+import { deviceNameText } from "../lib/consoleLeases";
 import { registerAfterUploadWarning } from "../lib/registerAfterUpload";
 
 /** Failed status reads in a row (2 s apart) before a found install counts as lost. */
@@ -109,6 +113,7 @@ function releaseArchiveCopy(id: string) {
 import {
   getInstallExecutor,
   resolveInstallJob,
+  setRunningInstallItem,
   watchInstallJob,
   registerInstallEnqueuer,
   registerPkgQueueApi,
@@ -231,6 +236,10 @@ export interface QueueItem {
    *  start: `take` ends it there and sends from here, `watch` follows it while it runs direct.
    *  Cleared once the engine has it, so a later retry is an ordinary resume. */
   adopt?: "take" | "watch" | null;
+  /** Folder items only (#1120): this row takes up the PS5's unfinished upload `txIdHex` from
+   *  `sourcePath`, which may be another folder than the one it started from. The PS5 keeps only
+   *  what that folder matches. Set by Unfinished uploads on this PS5 > Resume from. */
+  recover?: boolean;
   strategy: UploadStrategy;
   reconcileMode: ReconcileMode;
   excludes: string[];
@@ -242,6 +251,10 @@ export interface QueueItem {
    *  `rar_password_required`); the user re-adds it from the Upload screen.
    *  Null/absent for unencrypted archives and non-rar items. */
   rarPassword?: string | null;
+  /** Archive-only (#969): the entries chosen with "Choose files" (paths inside the archive, a
+   *  folder with everything in it); only those are unpacked and sent. Null/absent = the whole
+   *  archive. Sent as `=path` entries in the transfer's excludes (lib/archiveChoice). */
+  archiveOnly?: string[] | null;
   /** Image-only: mount the uploaded image after the transfer commits. */
   mountAfterUpload: boolean;
   /** Image-only: when mounting, mount read-only (default true — RO
@@ -438,6 +451,7 @@ export type AddQueueItem = Pick<
   | "reconcileMode"
   | "excludes"
   | "rarPassword"
+  | "archiveOnly"
   | "mountAfterUpload"
   | "mountReadOnly"
   | "registerAfterUpload"
@@ -449,6 +463,7 @@ export type AddQueueItem = Pick<
   | "install"
   | "deleteSourceAfterUpload"
   | "adopt"
+  | "recover"
 > & {
   /** Keep this job id instead of minting one: a send another device started (#444). */
   txIdHex?: string;
@@ -508,6 +523,9 @@ interface QueueState {
    *  inspection): it becomes the row's `estimatedBytes`. A row that already has a size, or is
    *  no longer waiting, is left alone. */
   noteSourceSize: (id: string, bytes: number) => void;
+  /** "Choose files" on a waiting archive row (#969): only `paths` go (null = the whole archive);
+   *  `bytes` is what they unpack to. False when the row is not a waiting archive. */
+  chooseArchiveEntries: (id: string, paths: string[] | null, bytes: number) => boolean;
   moveUp: (id: string) => void;
   moveDown: (id: string) => void;
   /** Drag and drop: put `id` where `targetId` is. Only between waiting rows of the same
@@ -1365,16 +1383,18 @@ export const useUploadQueueStore = create<QueueState>((rawSet, get) => {
         set((s) => ({ items: patchItem(s.items, item.id, { installNote: null }) }));
         return turn.release;
       }
+      // The helper names an unnamed device in English ("Another device"): the user's words instead.
+      const who = deviceNameText(turn.byName, (k, v) => tx(k, v));
       set((s) => ({
         items: patchItem(s.items, item.id, {
           installPhase: "installing",
           installNote: turn.label
-            ? tx("queue_waiting_for_device_doing", { who: turn.byName, what: turn.label }, "Waiting for {who}: {what} on this console")
-            : tx("queue_waiting_for_device", { who: turn.byName }, "Waiting for {who} to finish installing on this console"),
+            ? tx("queue_waiting_for_device_doing", { who, what: turn.label }, "Waiting for {who}: {what} on this console")
+            : tx("queue_waiting_for_device", { who }, "Waiting for {who} to finish installing on this console"),
         }),
       }));
       await new Promise((r) => setTimeout(r, 5_000));
-      if (!isLive()) throw new Error(tx("queue_stopped_waiting", { who: turn.byName }, "Stopped while waiting for {who} to finish installing"));
+      if (!isLive()) throw new Error(tx("queue_stopped_waiting", { who }, "Stopped while waiting for {who} to finish installing"));
     }
   };
 
@@ -1409,6 +1429,8 @@ export const useUploadQueueStore = create<QueueState>((rawSet, get) => {
       set((s) => ({ items: patchItem(s.items, item.id, { installJobId: job }) }));
       scheduleSave();
     });
+    // The task the install registers carries this item, so its Cancel stops the install here.
+    setRunningInstallItem(h, item.id);
     const running = exec(item.install, h, {
       // Progress keeps flowing even after Stop: the install is still going.
       // Fresh numbers retire a status note: "waiting for the PS5" is no
@@ -1433,6 +1455,7 @@ export const useUploadQueueStore = create<QueueState>((rawSet, get) => {
       r = await running;
     } finally {
       unwatch();
+      setRunningInstallItem(h, null);
       if (installInFlight.get(h) === tracked) installInFlight.delete(h);
     }
     audit("pkg_install", item.displayName, { context: h, failed: !r.ok });
@@ -1475,7 +1498,7 @@ export const useUploadQueueStore = create<QueueState>((rawSet, get) => {
         tone: "warn",
         message: tx(
           "queue_also_writing",
-          { who: write.byName, what: write.label || item.resolvedDest },
+          { who: deviceNameText(write.byName, (k, v) => tx(k, v)), what: write.label || item.resolvedDest },
           "{who} is also writing here ({what}).",
         ),
       });
@@ -1563,6 +1586,8 @@ export const useUploadQueueStore = create<QueueState>((rawSet, get) => {
       const bandwidthCap = useUploadSettingsStore.getState().bandwidthCapMbps;
       const fmt = archiveFormat(item.sourcePath);
       const archivePath = await archiveSourceFor(item);
+      // "Choose files" (#969): only the chosen entries are unpacked and sent.
+      const archiveExcludes = withArchiveChoice(item.excludes, item.archiveOnly);
       if (fmt === "rar") {
         // .rar → host UnRAR extract; carry the (optional) password captured
         // at add time. Resume re-extracts and re-sends only un-acked shards.
@@ -1572,7 +1597,7 @@ export const useUploadQueueStore = create<QueueState>((rawSet, get) => {
           item.addr,
           item.rarPassword ?? null,
           item.txIdHex,
-          item.excludes,
+          archiveExcludes,
           bandwidthCap,
         );
       } else {
@@ -1584,10 +1609,21 @@ export const useUploadQueueStore = create<QueueState>((rawSet, get) => {
           item.resolvedDest,
           item.addr,
           item.txIdHex,
-          item.excludes,
+          archiveExcludes,
           bandwidthCap,
         );
       }
+    } else if (isFolder && item.recover) {
+      // #1120: an unfinished upload taken up from the folder the user picked.
+      const bandwidthCap = useUploadSettingsStore.getState().bandwidthCapMbps;
+      jobId = await startTransferDirRecover(
+        item.sourcePath,
+        item.resolvedDest,
+        item.addr,
+        item.txIdHex,
+        item.excludes,
+        bandwidthCap,
+      );
     } else if (isFolder && item.strategy === "resume") {
       await startOverIfTreeGone(item);
       // (A folder on a saved server too: the engine walks it through its own connection.)
@@ -2614,6 +2650,20 @@ export const useUploadQueueStore = create<QueueState>((rawSet, get) => {
     return resumed;
   };
 
+  /** The scope `h`'s run keeps once row `id` is taken out of it (plus `alsoIds`), or undefined
+   *  for a full run. */
+  const scopeWithout = (h: string, id: string, alsoIds: string[] = []) => {
+    const scope = runScope.get(h);
+    if (!scope) return undefined;
+    return {
+      installsOnly: scope.installs,
+      onlyIds: [...[...scope.ids].filter((x) => x !== id), ...alsoIds],
+    };
+  };
+  /** A limited run that takes nothing (startHost would read it as a full run). */
+  const scopeIsEmpty = (again: { installsOnly?: boolean; onlyIds?: string[] } | undefined) =>
+    !!again && !again.installsOnly && (again.onlyIds?.length ?? 0) === 0;
+
   /** After a console's loop was stopped to take one row out of it (Cancel, Pause, Send now):
    *  waits for the engine to let go of the stopped job (it ends at its next shard boundary),
    *  then runs the console again. Starting at once put a second transfer on the console beside
@@ -2647,6 +2697,8 @@ export const useUploadQueueStore = create<QueueState>((rawSet, get) => {
       }
       if (stoppingHosts.get(h) === pending) stoppingHosts.delete(h);
       if (hostGen.get(h) !== stoppedGen) return;
+      // A limited run with nothing left in it: the other rows wait for their own Start.
+      if (scopeIsEmpty(pending.again)) return;
       if (nextPendingForHost(get().items, h)) void get().startHost(h, pending.again);
     })();
   };
@@ -3064,8 +3116,12 @@ export const useUploadQueueStore = create<QueueState>((rawSet, get) => {
           set((s) => ({ items: removeItem(s.items, id) }));
           scheduleSave();
           // Stopping the loop held the console's other waiting items: let them go on.
+          // In the scope the run had: a row started alone doesn't start the rest.
           const h = hostOf(item.addr);
-          if (!job && nextPendingForHost(get().items, h)) void get().startHost(h);
+          const again = scopeWithout(h, id);
+          if (!job && !scopeIsEmpty(again) && nextPendingForHost(get().items, h)) {
+            void get().startHost(h, again);
+          }
         })();
         return;
       }
@@ -3093,9 +3149,10 @@ export const useUploadQueueStore = create<QueueState>((rawSet, get) => {
       scheduleSave();
       void discardUploadLeftovers(item, () => get().items);
       // Cancelling a row sent now ends that Send now: the row it paused goes back in line.
-      settleSendNow(h);
+      const resumed = settleSendNow(h);
       // Even with nothing waiting: a Resume while the cancelled job ends must wait for it.
-      if (wasRunning) restartAfterStop(h, item.addr, cancelledJob);
+      // The run goes on in the scope it had: a row started alone doesn't start the rest.
+      if (wasRunning) restartAfterStop(h, item.addr, cancelledJob, scopeWithout(h, id, resumed));
     },
 
     pauseItem(id) {
@@ -3148,6 +3205,24 @@ export const useUploadQueueStore = create<QueueState>((rawSet, get) => {
       if (!it || it.status !== "pending" || (it.estimatedBytes ?? 0) > 0) return;
       set((s) => ({ items: patchItem(s.items, id, { estimatedBytes: size }) }));
       scheduleSave();
+    },
+
+    chooseArchiveEntries(id, paths, bytes) {
+      const it = get().items.find((x) => x.id === id);
+      if (!it || it.status !== "pending" || it.sourceKind !== "archive") return false;
+      const next = paths && paths.length > 0 ? [...paths] : null;
+      const same = JSON.stringify(next) === JSON.stringify(it.archiveOnly ?? null);
+      set((s) => ({
+        items: patchItem(s.items, id, {
+          archiveOnly: next,
+          estimatedBytes: knownSize(bytes) || (it.estimatedBytes ?? 0),
+          // Another set of files is another job: an earlier partial send of this row must not
+          // be resumed as if it were this one.
+          ...(same ? {} : { txIdHex: generateTxIdHex() }),
+        }),
+      }));
+      scheduleSave();
+      return true;
     },
 
     moveUp(id) {
@@ -3284,7 +3359,7 @@ export const useUploadQueueStore = create<QueueState>((rawSet, get) => {
       await fsDelete(mgmtAddr(hostOf(item.addr)), path);
       set((s) => ({
         items: s.items.map((candidate) =>
-          candidate.id === id ? { ...candidate, txIdHex: generateTxIdHex() } : candidate,
+          candidate.id === id ? { ...candidate, txIdHex: generateTxIdHex(), recover: false } : candidate,
         ),
       }));
       scheduleSave();
@@ -3322,6 +3397,7 @@ export const useUploadQueueStore = create<QueueState>((rawSet, get) => {
                 ...retryPatch(candidate),
                 strategy: placed ? "resume" : "overwrite",
                 txIdHex: generateTxIdHex(),
+                recover: false,
               }
             : candidate,
         ),
@@ -3338,7 +3414,7 @@ export const useUploadQueueStore = create<QueueState>((rawSet, get) => {
       set((s) => ({
         items: s.items.map((candidate) =>
           candidate.id === id
-            ? { ...candidate, ...retryPatch(candidate), resolvedDest, txIdHex: generateTxIdHex() }
+            ? { ...candidate, ...retryPatch(candidate), resolvedDest, txIdHex: generateTxIdHex(), recover: false }
             : candidate,
         ),
       }));
@@ -3512,7 +3588,18 @@ export const useUploadQueueStore = create<QueueState>((rawSet, get) => {
             // has its install queued right after it: sleeping then would cut
             // either one off.
             if (shouldRestAfterRun(get().items, h, runStartedAt, installInFlight.has(h))) {
-              void powerStandby(mgmtAddr(h))
+              // Play Rooms: never rest a PS5 friends are playing on (the scenario audit).
+              void friendsPlaying(h)
+                .catch(() => 0)
+                .then((friends) => {
+                  if (friends > 0) {
+                    pushNotification(
+                      "info",
+                      withConsolePrefix(h, trStatic("queue_rest_skipped_friends", "Uploads done. Friends are playing, so the PS5 stays on.")),
+                    );
+                    return;
+                  }
+              return powerStandby(mgmtAddr(h))
                 .then((ack) => {
                   pushNotification(
                     ack.ok ? "info" : "warning",
@@ -3538,6 +3625,7 @@ export const useUploadQueueStore = create<QueueState>((rawSet, get) => {
                       e instanceof Error ? e.message : String(e)
                     }`,
                   );
+                });
                 });
             }
           }
@@ -3640,6 +3728,7 @@ export const useUploadQueueStore = create<QueueState>((rawSet, get) => {
     remove: () => undefined,
     cancelItem: () => undefined,
     noteSourceSize: () => undefined,
+    chooseArchiveEntries: () => false,
     moveUp: () => undefined,
     moveDown: () => undefined,
     moveTo: () => undefined,

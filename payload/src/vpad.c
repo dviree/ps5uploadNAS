@@ -150,7 +150,20 @@ typedef struct {
     /* Who the console says owned the pad when it was seated (the companion's answer): what a resume
      * reports as `owner` again, never the bound user in its place. */
     uint32_t bind_owner;
+    /* For the helper log (a guest whose presses do nothing): states the console took and refused,
+     * the last refusal's errno, and when one was last logged (at most one line a minute). */
+    unsigned taken, refused, resumes;
+    int last_err;
+    long long refuse_logged_ms, resume_logged_ms;
+    /* Who the console has on the pad now (vpad_read_owners): seen_ms the last reading's time (0:
+     * none yet), seen_ok whether it was read, seen_user its owner (0: nobody yet), seen_code the
+     * answer (0, or the Sony / companion code). Logged when it changes. */
+    long long seen_ms;
+    int seen_ok, seen_code;
+    uint32_t seen_user;
 } slot_t;
+
+#define VPAD_REFUSE_LOG_MS 60000
 
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 static slot_t g_slots[VPAD_SLOTS];
@@ -238,18 +251,27 @@ static int tick_locked(long long now_ms) {
 }
 
 static void *watchdog_main(void *arg) {
+    long long next_read = 0;
     (void)arg;
     proc_name_set_self(PS5UPLOAD2_PROC_NAME);
     for (;;) {
+        long long now;
         usleep(VPAD_WATCHDOG_STEP_MS * 1000u);
         pthread_mutex_lock(&g_lock);
-        (void)tick_locked(vpad_now_ms());
+        now = vpad_now_ms();
+        (void)tick_locked(now);
         if (!open_count_locked()) {
             g_wd_running = 0;
             pthread_mutex_unlock(&g_lock);
             return NULL;
         }
         pthread_mutex_unlock(&g_lock);
+        /* Who is on each pad: outside the lock (the companion answers within 200 ms, and the
+         * other players' input must not wait for it). */
+        if (now >= next_read) {
+            next_read = now + VPAD_OWNER_READ_MS;
+            (void)vpad_read_owners(now);
+        }
     }
 }
 
@@ -290,6 +312,76 @@ int vpad_tick(long long now_ms) {
     r = tick_locked(now_ms);
     pthread_mutex_unlock(&g_lock);
     return r;
+}
+
+int vpad_read_owners(long long now_ms) {
+    int handles[VPAD_SLOTS], codes[VPAD_SLOTS], idx[VPAD_SLOTS], n = 0, rc;
+    uint32_t owners[VPAD_SLOTS];
+    const vpad_binder_t *b;
+    pthread_mutex_lock(&g_lock);
+    b = g_binder;
+    for (int i = 0; i < VPAD_SLOTS; i++)
+        if (g_slots[i].open) {
+            handles[n] = g_slots[i].handle;
+            idx[n++] = i;
+        }
+    pthread_mutex_unlock(&g_lock);
+    if (!n || !b || !b->owners) return 0;
+    /* Keep the companion up while guests' pads are open (and start it): the reading needs it. */
+    if (b->hold) (void)b->hold();
+    memset(codes, 0, sizeof codes);
+    memset(owners, 0, sizeof owners);
+    rc = b->owners(handles, n, codes, owners);
+    pthread_mutex_lock(&g_lock);
+    for (int k = 0; k < n; k++) {
+        slot_t *s = &g_slots[idx[k]];
+        int ok = rc == 0 && codes[k] == 0;
+        uint32_t user = ok ? owners[k] : 0;
+        /* Still that pad (a close or another open may have come meanwhile)? */
+        if (!s->open || s->handle != handles[k]) continue;
+        if (!s->seen_ms || ok != s->seen_ok || user != s->seen_user)
+            fprintf(stderr, "[vpad] player %d: pad %d %s (0x%08x, code %d)\n", player_of(s), s->handle,
+                    !ok ? "owner unreadable" : user ? "is seated in a user" : "has nobody on it yet", (unsigned)user,
+                    rc != 0 ? rc : codes[k]);
+        s->seen_ok = ok;
+        s->seen_user = user;
+        s->seen_code = rc != 0 ? rc : codes[k];
+        s->seen_ms = now_ms > 0 ? now_ms : 1;
+    }
+    pthread_mutex_unlock(&g_lock);
+    return rc == 0 ? n : -1;
+}
+
+/* Whether someone is on the pad: -1 not known (not read yet, unreadable), 1, 0. Measured on the Pro
+ * (13.60, 2026-11-27): a pad made for user U (the description's user, the user in front unless the
+ * host chose one) reads back owner U at once, before anyone answered "Who's using this
+ * controller?". So owner U is "nobody picked yet" (or the guest picked that same user: the two
+ * cannot be told apart); another user is a pick (a Quick Play guest, another profile); a bound pad
+ * still in its bound user is seated. Lock held. */
+static int has_user_locked(const slot_t *s) {
+    if (!s->open || !s->seen_ms || !s->seen_ok) return -1;
+    if (s->bound && s->seen_user == s->bound) return 1;
+    return s->seen_user != 0 && s->seen_user != s->user;
+}
+
+void vpad_seats(vpad_seat_t out[VPAD_SLOTS]) {
+    pthread_mutex_lock(&g_lock);
+    for (int i = 0; i < VPAD_SLOTS; i++) {
+        const slot_t *s = &g_slots[i];
+        out[i].slot = player_of(s);
+        out[i].open = s->open;
+        out[i].handle = s->open ? s->handle : -1;
+        out[i].has_user = has_user_locked(s);
+        out[i].user = s->open && s->seen_ok ? s->seen_user : 0;
+        out[i].made_for = s->open ? s->user : 0;
+    }
+    pthread_mutex_unlock(&g_lock);
+}
+
+/* has_user as JSON: true, false or null (not read yet, or unreadable). */
+static const char *has_user_json(const slot_t *s) {
+    int h = has_user_locked(s);
+    return h < 0 ? "null" : h ? "true" : "false";
 }
 
 int vpad_open_count(void) {
@@ -583,6 +675,13 @@ static int refuse_bind(char *out, size_t cap, const char *err, const char *compa
 static int resume_locked(slot_t *s, long long now_ms, char *out, size_t cap) {
     s->last_alive_ms = now_ms;
     s->have_seq = 0;
+    /* The engine opens again after any refused state, so a pad the console refuses resumes once
+     * per state: a line a minute at most here too. */
+    if (s->resumes++ == 0 || now_ms - s->resume_logged_ms >= VPAD_REFUSE_LOG_MS) {
+        s->resume_logged_ms = now_ms;
+        fprintf(stderr, "[vpad] player %d: pad %d resumed (%u times; %u states taken, %u refused)\n", player_of(s),
+                s->handle, s->resumes, s->taken, s->refused);
+    }
     return opened_answer(out, cap, s, 1, s->bind_owner);
 }
 
@@ -730,9 +829,21 @@ static const char *apply_locked(const state_req_t *q, long long now_ms, int *app
     if (s->have_seq && q->seq <= s->seq) return NULL;
     rc = insert_locked(s, &q->st);
     if (rc != 0) {
+        /* The pad was made but the console will not take its input: on a firmware whose pad layout
+         * differs this is all a guest sees (nothing moves). Logged, a line a minute at most. */
+        s->refused++;
+        s->last_err = rc;
+        if (s->refused == 1 || now_ms - s->refuse_logged_ms >= VPAD_REFUSE_LOG_MS) {
+            s->refuse_logged_ms = now_ms;
+            fprintf(stderr, "[vpad] player %d: pad %d refused a state (%d; %u refused, %u taken)\n", q->slot,
+                    s->handle, rc, s->refused, s->taken);
+        }
         *code = rc;
         return "vpad_failed";
     }
+    if (s->taken++ == 0)
+        fprintf(stderr, "[vpad] player %d: pad %d took its first input (%lld ms after it was made)\n", q->slot, s->handle,
+                now_ms - s->opened_ms);
     s->have_seq = 1;
     s->seq = q->seq;
     s->last = q->st;
@@ -756,7 +867,7 @@ int vpad_state_json(const char *body, size_t n, long long now_ms, char *out, siz
 
 int vpad_states_json(const char *body, size_t n, long long now_ms, char *out, size_t cap) {
     state_req_t q[VPAD_MAX_BATCH];
-    char fails[VPAD_MAX_BATCH * 48 + 1];
+    char fails[VPAD_MAX_BATCH * 72 + 1];
     const char *arr, *el;
     size_t alen, el_len, pos = 0, fl = 0;
     int count = 0, k, applied = 0, stale = 0;
@@ -775,11 +886,18 @@ int vpad_states_json(const char *body, size_t n, long long now_ms, char *out, si
         int one, code, w;
         const char *err = apply_locked(&q[i], now_ms, &one, &code);
         if (err) {
-            w = snprintf(fails + fl, sizeof fails - fl, "%s{\"slot\":%d,\"err\":\"%s\"}", fl ? "," : "", q[i].slot, err);
+            /* vpad_failed carries the console's errno, as vpad.state's refusal does: the engine's
+             * log and bug report say why a friend's presses do nothing. */
+            if (code)
+                w = snprintf(fails + fl, sizeof fails - fl, "%s{\"slot\":%d,\"err\":\"%s\",\"code\":%d}", fl ? "," : "",
+                             q[i].slot, err, code);
+            else
+                w = snprintf(fails + fl, sizeof fails - fl, "%s{\"slot\":%d,\"err\":\"%s\"}", fl ? "," : "", q[i].slot,
+                             err);
             if (w > 0 && (size_t)w < sizeof fails - fl)
                 fl += (size_t)w;
             else
-                fails[fl] = '\0'; /* cannot happen (48 bytes each), but never a cut entry */
+                fails[fl] = '\0'; /* cannot happen (72 bytes each at most), but never a cut entry */
         } else if (one) {
             applied++;
         } else {
@@ -819,7 +937,11 @@ int vpad_hb_json(const char *body, size_t n, long long now_ms, char *out, size_t
     } else {
         s->last_alive_ms = now_ms;
         if (live) s->last_live_ms = now_ms;
-        rc = answer(cap, snprintf(out, cap, "{\"ok\":true,\"neutral\":%s}", s->neutral ? "true" : "false"));
+        rc = answer(cap, snprintf(out, cap,
+                                  "{\"ok\":true,\"neutral\":%s,\"has_user\":%s,\"user\":%u,\"made_for\":%u,\"seen_ms\":%lld}",
+                                  s->neutral ? "true" : "false", has_user_json(s),
+                                  (unsigned)(s->seen_ok ? s->seen_user : 0), (unsigned)s->user,
+                                  s->seen_ms ? now_ms - s->seen_ms : -1LL));
     }
     pthread_mutex_unlock(&g_lock);
     return rc;
@@ -887,10 +1009,13 @@ int vpad_status_json(long long now_ms, char *out, size_t cap) {
         if (s->open)
             w = snprintf(out + len, cap - len,
                          "%s{\"slot\":%d,\"player\":%d,\"open\":true,\"owner\":\"%08x\",\"user\":%u,\"since_ms\":%lld,"
-                         "\"last_state_ms\":%lld,\"neutral\":%s,\"neutral_ms\":%lld,\"bound\":%u}",
+                         "\"last_state_ms\":%lld,\"neutral\":%s,\"neutral_ms\":%lld,\"bound\":%u,\"taken\":%u,\"refused\":%u,"
+                         "\"last_err\":%d,\"has_user\":%s,\"seen_user\":%u,\"seen_ms\":%lld,\"seen_code\":%d}",
                          i ? "," : "", player_of(s), player_of(s), (unsigned)token_hash(s->token), (unsigned)s->user,
                          now_ms - s->opened_ms, s->last_state_ms < 0 ? -1LL : now_ms - s->last_state_ms,
-                         s->neutral ? "true" : "false", s->neutral ? now_ms - s->neutral_ms : 0LL, (unsigned)s->bound);
+                         s->neutral ? "true" : "false", s->neutral ? now_ms - s->neutral_ms : 0LL, (unsigned)s->bound,
+                         s->taken, s->refused, s->last_err, has_user_json(s), (unsigned)(s->seen_ok ? s->seen_user : 0),
+                         s->seen_ms ? now_ms - s->seen_ms : -1LL, s->seen_code);
         else
             w = snprintf(out + len, cap - len, "%s{\"slot\":%d,\"player\":%d,\"open\":false}", i ? "," : "",
                          player_of(s), player_of(s));

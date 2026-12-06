@@ -10,7 +10,7 @@ import { useTr } from "../state/lang";
 import {
   HomeScreenTip,
   hasFullscreenApi,
-  isAppleTouch,
+  padShowsFullButton,
   sidewaysNow,
   useCollapseBars,
   useHomeScreenTip,
@@ -60,7 +60,15 @@ export function netText(tr: Tr, why: string): string {
   switch (why) {
     case "mismatch":
       return tr("join_net_mismatch", undefined, "This link doesn't match the host; ask them for a new one.");
+    // The phone link says it in one sentence whatever the reason found (join/rtcTransport).
     case "no_direct":
+    case "nd_guest_udp":
+    case "nd_host_udp":
+    case "nd_both_strict":
+    case "nd_host_firewall":
+    case "nd_guest_firewall":
+    case "nd_host_strict":
+    case "nd_guest_strict":
       return tr(
         "join_net_no_direct",
         undefined,
@@ -320,7 +328,7 @@ export function PadApp({
               : tr("pad_watch_watching", { host: stage.host }, `Watching ${stage.host}`)
             : stageText(tr, stage, computer)}
         </span>
-        {live && typeof document !== "undefined" && !document.fullscreenElement && (hasFullscreenApi() || isAppleTouch()) && (
+        {live && typeof document !== "undefined" && !document.fullscreenElement && padShowsFullButton() && (
           <button
             type="button"
             onClick={() => (hasFullscreenApi() ? void fillScreen() : homeTip.showIfNeeded())}

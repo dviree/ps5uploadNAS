@@ -111,19 +111,6 @@ pub struct Store {
     state: Mutex<Vec<(Connection, Secret)>>,
 }
 
-/// `PS5UPLOAD_DATA_DIR`, else `~/.ps5upload`.
-pub fn data_dir() -> Option<PathBuf> {
-    if let Ok(v) = std::env::var("PS5UPLOAD_DATA_DIR") {
-        if !v.trim().is_empty() {
-            return Some(PathBuf::from(v));
-        }
-    }
-    let home = std::env::var("HOME")
-        .or_else(|_| std::env::var("USERPROFILE"))
-        .ok()?;
-    (!home.trim().is_empty()).then(|| PathBuf::from(home).join(".ps5upload"))
-}
-
 /// Where the engine keeps large temporary copies: a package uploaded from a browser, a folder copied
 /// from a saved server for Convert. `PS5UPLOAD_STAGING_DIR`, else the data folder. Not the OS temp
 /// folder: in the Docker image that is the container's own layer (no volume, it survives restarts
@@ -138,7 +125,7 @@ pub fn staging_root() -> PathBuf {
             std::env::temp_dir().join(format!("ps5upload-staging-{}", std::process::id())),
         );
     }
-    staging_root_from(pinned, data_dir())
+    staging_root_from(pinned, ps5upload_core::state_dir::state_dir())
 }
 
 fn staging_root_from(pinned: Option<std::ffi::OsString>, data: Option<PathBuf>) -> PathBuf {
@@ -214,8 +201,9 @@ impl Store {
     pub fn add(&self, mut conn: Connection, secret: Secret) -> anyhow::Result<ConnectionView> {
         let mut st = self.lock();
         conn.id = new_id(&conn.name, &st);
+        let old = st.clone();
         st.push((conn.clone(), secret.clone()));
-        self.save(&st)?;
+        self.commit(&mut st, old)?;
         Ok(view(&conn, &secret))
     }
 
@@ -227,6 +215,7 @@ impl Store {
         secret: Option<Secret>,
     ) -> anyhow::Result<ConnectionView> {
         let mut st = self.lock();
+        let old = st.clone();
         let slot = st
             .iter_mut()
             .find(|(c, _)| c.id == id)
@@ -249,28 +238,43 @@ impl Store {
             None => {}
         }
         let v = view(&slot.0, &slot.1);
-        self.save(&st)?;
+        self.commit(&mut st, old)?;
         Ok(v)
     }
 
     pub fn remove(&self, id: &str) -> anyhow::Result<()> {
         let mut st = self.lock();
-        let before = st.len();
+        let old = st.clone();
         st.retain(|(c, _)| c.id != id);
-        if st.len() == before {
+        if st.len() == old.len() {
             anyhow::bail!("no connection {id}");
         }
-        self.save(&st)
+        self.commit(&mut st, old)
     }
 
     pub fn set_host_key(&self, id: &str, fingerprint: &str) -> anyhow::Result<()> {
         let mut st = self.lock();
+        let old = st.clone();
         let slot = st
             .iter_mut()
             .find(|(c, _)| c.id == id)
             .ok_or_else(|| anyhow::anyhow!("no connection {id}"))?;
         slot.0.host_key = Some(fingerprint.to_string());
-        self.save(&st)
+        self.commit(&mut st, old)
+    }
+
+    /// Saves the changed list, and puts `old` back when the file could not be written: a change
+    /// that was reported as failed must not work until the next restart and then be gone.
+    fn commit(
+        &self,
+        st: &mut Vec<(Connection, Secret)>,
+        old: Vec<(Connection, Secret)>,
+    ) -> anyhow::Result<()> {
+        if let Err(e) = self.save(st) {
+            *st = old;
+            return Err(e);
+        }
+        Ok(())
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Vec<(Connection, Secret)>> {

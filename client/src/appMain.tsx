@@ -18,11 +18,12 @@ import {
   hydrateFromUserConfig,
 } from "./state/userConfig";
 import { installConsoleCapture, installDiskLogSink, log } from "./state/logs";
+import { usePayloadPlaylistsStore } from "./state/payloadPlaylists";
 import { installEngineLogBridge } from "./state/engineLogBridge";
 import { installEngineStartupEvents } from "./state/engineStartupEvents";
 import { installAccidentalReloadGuard } from "./lib/preventAccidentalReload";
 import { installSystemBack } from "./lib/systemBack";
-import { installTvNav } from "./lib/tvNav";
+import { installTvModeNav, installTvNav } from "./lib/tvNav";
 import { installNumberInputWheelGuard } from "./lib/numberInputWheel";
 
 // Capture console.error / warn + unhandled promise rejections into
@@ -38,7 +39,11 @@ log.info("app", "ps5upload client booting");
 installEngineStartupEvents();
 // The Linux app: Play crashed while starting the picture last time, so this launch decodes video
 // in software. Said once (lib/videoDecoderGuard.ts).
-void import("./lib/videoDecoderGuard").then((m) => m.announceVideoRecovery());
+// So is Faster video turned off after two crashes in a row (#996).
+void import("./lib/videoDecoderGuard").then((m) => {
+  m.announceVideoRecovery();
+  m.announceGpuRendererRevert();
+});
 
 // Auto-collect a detailed diagnostic report to ~/.ps5upload/crash-reports/
 // whenever the app surfaces an error (error-level notification) or the React
@@ -58,6 +63,10 @@ void import("./lib/appJournal").then(({ recordAppEvent }) =>
 // command errors) only reaches the dev terminal during `tauri dev` —
 // packaged users would see nothing when something goes wrong.
 installEngineLogBridge();
+// Play Rooms (13.0.0): an engine call that would end friends' game asks first (lib/friendsGuard).
+void Promise.all([import("./lib/friendsGuard"), import("./state/engine")]).then(([g, e]) =>
+  g.installFriendsGuard((url) => url.startsWith(e.getEngineUrl())),
+);
 // "Detailed logs" (Logs tab): tell the engine, and turn it off when its time is up.
 void import("./lib/logLevels").then((m) => m.installLogLevels());
 
@@ -74,6 +83,10 @@ void import("./lib/defaultConsole").then((m) => m.adoptEngineConsole());
 // Fire-and-forget: if the Tauri command isn't registered yet (dev mode
 // first launch before compile), the inner call silently no-ops.
 void hydrateFromUserConfig();
+// The saved playlists and the auto-loader choice, at startup. They were read only when Payloads ›
+// Send was first opened, so until then the auto-loader never ran when a console's helper came
+// up, and Quick bring-up sent the helper without the playlists set for before and after it.
+void usePayloadPlaylistsStore.getState().hydrate();
 
 // Suppress the WebView's right-click menu (Back/Reload/Inspect) so a stray
 // click can't restart the app out from under a running transfer/install;
@@ -86,6 +99,8 @@ installSystemBack();
 
 // Android TV: the remote's D-pad moves focus from control to control.
 installTvNav();
+// TV mode on a phone or a computer (#976): the arrows move focus in its frame too.
+installTvModeNav();
 
 // A mouse wheel over a focused number box (the upload speed limit) must not change it.
 installNumberInputWheelGuard();

@@ -11,6 +11,9 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/types.h>
+#include <sys/sysctl.h>
+#include <sys/time.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -137,8 +140,8 @@ static void resolve_once(void) {
 
 /* ── Account ID auto-detect via the registry ──────────────────────────
  *
- * Chiaki/pxplay need the console's PSN account ID (base64 of the 8-byte
- * raw id) in addition to the pairing PIN. Sony buries it; we read it
+ * Remote Play pairing needs the console's PSN account ID (base64 of the
+ * 8-byte raw id) in addition to the pairing PIN. Sony buries it; we read it
  * straight from the registry for the foreground user. Ported from
  * elf-arsenal's remoteplay.c, adapted to ps5upload's sys_registry
  * wrappers (dlsym'd sceRegMgr, read-only — no writes to the registry).
@@ -316,10 +319,17 @@ static int rp_enable_locked(int user_scope, char *out, size_t out_size) {
          * fails closed. */
         if (!rp_fw_has_per_user_enable(fw)) return -2;
 
+        /* The user pairing and the readiness snapshot use (rp_resolve_account_slot): the
+         * foreground one first, else the signed-in one with an account. Writing only the
+         * foreground user's slot allowed nobody on a console where the helper reads no
+         * foreground user (13.60 often), and a different user than the one readiness reports
+         * when the foreground one has no account, so "Allow" left the step open (#971). */
         int uid = 0;
-        rp_user_service_ready();
-        if (sceUserServiceGetForegroundUser(&uid) != 0 || uid <= 0) return -3;
-        int slot = rp_slot_for_user(uid);
+        int slot = rp_resolve_account_slot(&uid, NULL);
+        if (slot < 1) {
+            if (sceUserServiceGetForegroundUser(&uid) != 0 || uid <= 0) return -3;
+            slot = rp_slot_for_user(uid);
+        }
         if (slot < 1) return -3;
 
         uint32_t ec = 0;
@@ -331,6 +341,101 @@ static int rp_enable_locked(int user_scope, char *out, size_t out_size) {
 }
 
 static void rp_json_escape(const char *src, char *dst, size_t dst_cap);
+
+/* Every user the registry knows, as raw facts, closing the readiness object: "slots":[...]}.
+ *
+ * Read-only. For a bug report: which slot each user is in and what the console holds for it,
+ * never a name or an account id. A user set up for Play that is gone after a restart, or one the
+ * console will not treat as signed in, shows here as its slot's values (#971, #990).
+ *
+ *   slot  registry slot (1..16)      uid   the user's id
+ *   acct  an account id is set       np    the account type reads "np"
+ *   lf    login_flag                 us    user_status
+ *   sf    NP_sub_account (the offline sign-in sets it)
+ *   oid   an online id is set
+ *   ah    a short tag of the slot's account id (rp_account_tag), only when one is set: lets the
+ *         app tell which of its Remote Play pairings belong to a user still on this console
+ *         (#1009) without the id itself going into a report
+ * An int the registry would not give reads -1.
+ *
+ * Callers hold the answer in 1 KiB, so slots stop being added before the whole answer would pass
+ * RP_READINESS_MAX; the object is always closed. Kept last, so the readers that take the first
+ * match of a key (app_api.c) meet the top-level values first. */
+#define RP_READINESS_MAX 1000u
+
+/* FNV-1a (32-bit) over an account id's 8 raw bytes, as 8 lower-case hex digits: the same bytes
+ * the base64 account id is made of, so the engine and the app work out the same tag from a
+ * pairing's account id (rp_user_watch.rs account_tag, client lib/rpUsers.ts accountTag). Not
+ * reversible to the id. An unset (all zero) id has no tag: out is left empty. */
+static void rp_account_tag(const uint8_t raw[8], char out[9]) {
+    static const char hex[] = "0123456789abcdef";
+    uint32_t h = 2166136261u;
+    int any = 0;
+    out[0] = '\0';
+    for (int i = 0; i < 8; i++) {
+        if (raw[i]) any = 1;
+        h ^= raw[i];
+        h *= 16777619u;
+    }
+    if (!any) return;
+    for (int i = 0; i < 8; i++) {
+        out[i] = hex[(h >> (28 - 4 * i)) & 0xfu];
+    }
+    out[8] = '\0';
+}
+static int rp_append_slots(char *out, size_t out_size, size_t len) {
+    size_t cap = out_size < RP_READINESS_MAX ? out_size : RP_READINESS_MAX;
+    static const char open_list[] = ",\"slots\":[";
+    size_t open_len = sizeof(open_list) - 1;
+    if (len + open_len + 3 > cap) {
+        /* No room for the list at all: close the object as it was. */
+        if (len + 2 > out_size) return -1;
+        out[len] = '}';
+        out[len + 1] = '\0';
+        return (int)len + 1;
+    }
+    memcpy(out + len, open_list, open_len);
+    len += open_len;
+    int first = 1;
+    for (uint32_t i = 1; i <= 16; i++) {
+        int reg_uid = 0;
+        if (sys_registry_get_int(rp_key_user_id(i), &reg_uid, NULL) != 0 || reg_uid <= 0) {
+            continue;
+        }
+        uint32_t off = (i - 1) * 65536u;
+        int lf = -1, us = -1, sf = -1;
+        if (sys_registry_get_int(125831168u + off, &lf, NULL) != 0) lf = -1;
+        if (sys_registry_get_int(125832960u + off, &us, NULL) != 0) us = -1;
+        if (sys_registry_get_int(125874185u + off, &sf, NULL) != 0) sf = -1;
+        char type[24] = "";
+        (void)sys_registry_get_str(rp_key_account_type(i), type, sizeof(type), NULL);
+        char online[18] = "";
+        (void)sys_registry_get_str(125874188u + off, online, 17, NULL);
+        uint8_t acct_raw[8] = {0};
+        char tag[9] = "";
+        if (sys_registry_get_bin(rp_key_account_id(i), acct_raw, sizeof(acct_raw), NULL) == 0) {
+            rp_account_tag(acct_raw, tag);
+        }
+        char tag_field[20] = "";
+        if (tag[0]) (void)snprintf(tag_field, sizeof(tag_field), ",\"ah\":\"%s\"", tag);
+        char one[192];
+        int m = snprintf(one, sizeof(one),
+                         "%s{\"slot\":%u,\"uid\":%d,\"acct\":%d,\"np\":%d,\"lf\":%d,"
+                         "\"us\":%d,\"sf\":%d,\"oid\":%d%s}",
+                         first ? "" : ",", (unsigned)i, reg_uid,
+                         rp_slot_has_account((int)i), strcmp(type, "np") == 0 ? 1 : 0,
+                         lf, us, sf, online[0] ? 1 : 0, tag_field);
+        if (m <= 0 || (size_t)m >= sizeof(one)) continue;
+        if (len + (size_t)m + 3 > cap) break; /* room for "]}" and the NUL */
+        memcpy(out + len, one, (size_t)m);
+        len += (size_t)m;
+        first = 0;
+    }
+    out[len++] = ']';
+    out[len++] = '}';
+    out[len] = '\0';
+    return (int)len;
+}
 
 /* Read-only snapshot of everything that decides whether Remote Play can
  * work on this console, right now.
@@ -420,7 +525,20 @@ static int rp_readiness_json_locked(char *out, size_t out_size) {
 
     rp_json_escape(acct_type, acct_type_esc, sizeof(acct_type_esc));
 
-    return snprintf(out, out_size,
+    /* When the console booted, on its own clock (0 = unknown). Play's setup compares it with
+     * the value from when the offline sign-in ran: that sign-in only takes effect after a
+     * restart, and a step that ticked before one sent people on to a pairing the console
+     * refuses (80108b03, #971). */
+    unsigned long long boot_sec = 0;
+    {
+        struct timeval bt;
+        size_t bt_len = sizeof(bt);
+        if (sysctlbyname("kern.boottime", &bt, &bt_len, NULL, 0) == 0 && bt.tv_sec > 0) {
+            boot_sec = (unsigned long long)bt.tv_sec;
+        }
+    }
+
+    int n = snprintf(out, out_size,
                     "{\"fw_magic\":%u,\"has_per_user\":%d,"
                     "\"foreground_uid\":%d,\"account_uid\":%d,"
                     "\"account_via\":\"%s\",\"user_slot\":%d,"
@@ -428,12 +546,14 @@ static int rp_readiness_json_locked(char *out, size_t out_size) {
                     "\"account_type\":\"%s\",\"service_enabled\":%d,"
                     "\"user_enabled\":%d,\"symbols_ok\":%d,\"registry_err\":%u,"
                     "\"fg_rc\":%u,\"login_rc\":%u,\"login_count\":%d,"
-                    "\"signed_in_slot\":%d}",
+                    "\"signed_in_slot\":%d,\"boot_time_sec\":%llu",
                     fw, has_per_user, fg_uid, uid, acct_via, slot, acct_b64,
                     (unsigned long long)acct_raw, acct_type_esc,
                     svc ? 1 : 0, usr ? 1 : 0, g_resolved ? 1 : 0, svc_ec,
                     (unsigned)fg_rc, (unsigned)login_rc,
-                    login_rc == 0 ? login_count : -1, signed_in_slot);
+                    login_rc == 0 ? login_count : -1, signed_in_slot, boot_sec);
+    if (n < 0 || (size_t)n >= out_size) return n;
+    return rp_append_slots(out, out_size, (size_t)n);
 }
 
 static void rp_json_escape(const char *src, char *dst, size_t dst_cap) {
@@ -747,7 +867,7 @@ int remoteplay_request(const char *manual_account_id) {
     pthread_once(&g_pair_once, rp_pair_once);
     pthread_mutex_lock(&sony_api_lock);
     /* A caller-supplied account id wins; otherwise the one pairing will use,
-     * so the UI can show what Chiaki/pxplay need. */
+     * so the UI can show the id pairing needs. */
     char account_id[sizeof(g_rp_account_id)] = "";
     if (manual_account_id && manual_account_id[0]) {
         snprintf(account_id, sizeof(account_id), "%s", manual_account_id);

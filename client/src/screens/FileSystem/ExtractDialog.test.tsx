@@ -20,8 +20,15 @@ import {
   hereConflicts,
   listErrorKind,
   namesAt,
+  nothingChosen,
+  withSkipped,
+  ExtractItemsChoice,
+  FreeWhileExtracting,
+  extractRoomShort,
+  freeRoomShort,
   type ExtractChoice,
 } from "./ExtractDialog";
+import type { FreePlan } from "../../lib/archiveName";
 
 describe("extractChoice", () => {
   const taken = (names: string[]) => (n: string) => names.includes(n);
@@ -220,5 +227,109 @@ describe("Extract here (#891)", () => {
     html = render("/data", { ...here, parent: "/data" });
     expect(html).toContain('data-testid="fs-extract-here-root"');
     expect(goButton(html)).toContain('disabled=""');
+  });
+});
+
+describe("Choose items (#969)", () => {
+  const base: ExtractChoice = { parent: "/data", folder: "g", merge: false, replace: false, password: "" };
+
+  it("leaves the unticked top-level entries out, over a rename they had", () => {
+    expect(withSkipped(base, [])).toBe(base);
+    expect(withSkipped(base, ["readme.txt"]).top).toEqual([{ from: "readme.txt", to: "" }]);
+    const kept = { ...base, top: [{ from: "Game", to: "Game (2)" }, { from: "a", to: "a (2)" }] };
+    expect(withSkipped(kept, ["Game"]).top).toEqual([
+      { from: "a", to: "a (2)" },
+      { from: "Game", to: "" },
+    ]);
+  });
+
+  it("nothing is left to extract only when every listed item is unticked and none went unlisted", () => {
+    expect(nothingChosen({ top: ["a", "b"], more: false }, new Set(["a", "b"]))).toBe(true);
+    expect(nothingChosen({ top: ["a", "b"], more: false }, new Set(["a"]))).toBe(false);
+    expect(nothingChosen({ top: ["a", "b"], more: true }, new Set(["a", "b"]))).toBe(false);
+    expect(nothingChosen({ top: [], more: false }, new Set())).toBe(false);
+  });
+
+  it("offers the choice, then lists the items with their ticks", () => {
+    const none = renderToStaticMarkup(
+      <ExtractItemsChoice listing={null} loading={false} error={null} skipped={new Set()} canList onLoad={vi.fn()} onSkipped={vi.fn()} />,
+    );
+    expect(none).toContain("Choose items…");
+    expect(none).toContain("Everything is extracted unless you choose.");
+    const listed = renderToStaticMarkup(
+      <ExtractItemsChoice
+        listing={{ top: ["Game", "readme.txt"], dirs: ["Game"], more: false }}
+        loading={false}
+        error={null}
+        skipped={new Set(["readme.txt"])}
+        canList
+        onLoad={vi.fn()}
+        onSkipped={vi.fn()}
+      />,
+    );
+    expect(listed).toContain("1 of 2 items chosen");
+    expect(listed).toContain("readme.txt");
+    expect((listed.match(/checked=""/g) ?? []).length).toBe(1);
+    expect(listed).not.toContain("Choose at least one item");
+    const empty = renderToStaticMarkup(
+      <ExtractItemsChoice
+        listing={{ top: ["a"], dirs: [], more: false }}
+        loading={false}
+        error={null}
+        skipped={new Set(["a"])}
+        canList
+        onLoad={vi.fn()}
+        onSkipped={vi.fn()}
+      />,
+    );
+    expect(empty).toContain("Choose at least one item to extract.");
+  });
+});
+
+describe("Delete the archive as it's unpacked", () => {
+  const plan: FreePlan = { mode: "parts", parts: 8, archiveBytes: 8_000, unpacked: 9_000, peak: 2_000, sameDrive: true, known: true, why: "" };
+  const render = (over: Partial<Parameters<typeof FreeWhileExtracting>[0]> = {}) =>
+    renderToStaticMarkup(
+      <FreeWhileExtracting checked state={{ plan }} itemsLeftOut={false} onChange={() => {}} {...over} />,
+    );
+
+  it("is worded as what it costs, and off unless asked", () => {
+    const off = render({ checked: false, state: null });
+    expect(off).toContain("Delete the archive as it&#x27;s unpacked");
+    expect(off).toContain("the archive can&#x27;t be used again");
+    expect(off).not.toContain("fs-extract-free-note");
+  });
+
+  it("says how much less room a set freed part by part needs", () => {
+    const html = render();
+    expect(html).toContain('data-kind="parts"');
+    expect(html).toMatch(/Frees each of its 8 parts as soon as everything in it is unpacked: about .+ less free space needed\./);
+  });
+
+  it("says plainly when nothing is saved while it runs, or it can't be done", () => {
+    expect(render({ state: { plan: { ...plan, mode: "end" } } })).toContain("deleted once everything is unpacked");
+    expect(render({ state: { plan: { ...plan, sameDrive: false } } })).toContain("makes no room on this one");
+    expect(render({ state: { plan: { ...plan, mode: "", why: "fs_extract_free_refused: x" } } })).toContain('data-kind="refused"');
+    expect(render({ state: { plan: null } })).toContain("too old for this");
+    expect(render({ state: { loading: true } })).toContain("Checking how this archive can be freed");
+  });
+
+  it("is not offered with items left out", () => {
+    const html = render({ itemsLeftOut: true });
+    expect(html).toContain("fs-extract-free-items");
+    expect(html).toContain("disabled");
+    expect(html).not.toContain("fs-extract-free-note");
+  });
+
+  it("the room warnings count the parts given back on the archive's drive", () => {
+    // 5 000 free, less than the archive (8 000): kept, it can't fit; freed on its drive it can.
+    expect(extractRoomShort(8_000, 5_000)).toBe(true);
+    expect(extractRoomShort(8_000, 5_000, plan)).toBe(false);
+    expect(freeRoomShort(plan, 5_000)).toBeNull();
+    expect(freeRoomShort(plan, 1_000)).toBe(2_000);
+    // On another drive its space comes back there, not here: the plain check stands.
+    expect(extractRoomShort(8_000, 5_000, { ...plan, sameDrive: false })).toBe(true);
+    expect(freeRoomShort({ ...plan, sameDrive: false }, 5_000)).toBe(9_000);
+    expect(freeRoomShort({ ...plan, known: false }, 0)).toBeNull();
   });
 });

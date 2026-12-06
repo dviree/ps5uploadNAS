@@ -8,6 +8,8 @@
  * Kept in memory only, the last RP_CLIENT_SESSIONS sessions; small and bounded per session.
  */
 
+import type { DecodeFacts } from "./softwareDecode";
+
 /** Sessions kept. */
 export const RP_CLIENT_SESSIONS = 8;
 /** Decoder events kept (and logged and sent to the engine) per session. */
@@ -46,13 +48,77 @@ export interface RpClientSession {
   /** The sound's path: "worker", "page", "scheduled" (no worklet), "mse", "wasm" (the WebAssembly decoder), "none". */
   audio_path: string | null;
   frames_decoded: number | null;
+  /** Video frames that reached the page (null: not counted, an older session). */
+  frames_received?: number | null;
+  /** Times the decoder was so far behind that the page skipped to the next keyframe, and the
+   *  frames those skips cost. */
+  behind_skips?: number | null;
+  behind_frames?: number | null;
+  /** Times the decoder was briefly behind and caught up by itself, so no skip was taken. */
+  behind_avoided?: number | null;
+  /** The decoded frames' pixel format ("I420", "NV12", …; "opaque": none, the frame stays on the
+   *  GPU). I420 is what software decoders usually give, whatever `video_path` says. */
+  frame_format?: string | null;
+  /** How the last frame reached WebGL: "frame", "nv12-planes", "nv12-planes-padded", … */
+  picture_input?: string | null;
+  /** Times the page's main thread was held up longer than `over_ms` (its sound passes through
+   *  there), the longest, and all of them together. */
+  page_stalls?: { over_ms: number; count: number; longest_ms: number; total_ms: number } | null;
+  /** The console's controller effects (#1009, #1013): whether the session was started in
+   *  DualSense mode, what the stream brought (rumble, trigger effects, strength settings, haptics
+   *  frames), what the page passed on, and, in the desktop app, what its readers did with it
+   *  (`native`: opens and losses of the pad, trigger reports written, haptics frames played). */
+  pad_feedback?: RpPadFeedback | null;
+  /** Which decoder really ran and on which GPU, with decode time against the frame budget
+   *  (#996; lib/softwareDecode.ts). */
+  decode_facts?: DecodeFacts | null;
   events: (RpDecoderEvent & { t: number })[];
   fallbacks: string[];
   end_reason: string | null;
 }
 
+export interface RpPadFeedback {
+  dualsense: boolean;
+  rumble_received: number;
+  /** Rumble passed on to the controllers (not while vibration is off or the picture is elsewhere). */
+  rumble_played: number;
+  triggers_received: number;
+  intensity_received: number;
+  haptics_received: number;
+  /** Where the rumble went (#1009): written to the DualSense by the app ("hid"), played through
+   *  the browser's vibration ("browser"), or nowhere ("none": no pad here can vibrate). */
+  rumble_hid?: number;
+  rumble_browser?: number;
+  rumble_none?: number;
+  /** The pads the page saw at the first rumble, and how many had a vibration actuator. */
+  rumble_pads?: number;
+  rumble_actuators?: number;
+  native?: Record<string, number> | null;
+}
+
 export interface RpClientSessionHandle {
-  set(fields: Partial<Pick<RpClientSession, "codec_asked" | "video_path" | "draw_path" | "hdr" | "audio_path" | "frames_decoded">>): void;
+  set(
+    fields: Partial<
+      Pick<
+        RpClientSession,
+        | "codec_asked"
+        | "video_path"
+        | "draw_path"
+        | "hdr"
+        | "audio_path"
+        | "frames_decoded"
+        | "frames_received"
+        | "behind_skips"
+        | "behind_frames"
+        | "behind_avoided"
+        | "frame_format"
+        | "picture_input"
+        | "page_stalls"
+        | "pad_feedback"
+        | "decode_facts"
+      >
+    >,
+  ): void;
   /** False once the session holds MAX_EVENTS: the event is dropped, and the caller neither logs
    *  nor sends it (a decoder failing on every frame would otherwise flood both). */
   event(ev: RpDecoderEvent): boolean;
@@ -105,7 +171,7 @@ export function beginRpClientSession(codecAsked: string | null, now = Date.now()
 
 /** The kept sessions, oldest first (copies). */
 export function rpClientSessions(): RpClientSession[] {
-  return ring.map((s) => ({ ...s, events: s.events.map((e) => ({ ...e })), fallbacks: [...s.fallbacks] }));
+  return ring.map((s) => ({ ...s, page_stalls: s.page_stalls ? { ...s.page_stalls } : s.page_stalls, decode_facts: s.decode_facts ? { ...s.decode_facts } : s.decode_facts, pad_feedback: s.pad_feedback ? { ...s.pad_feedback, native: s.pad_feedback.native ? { ...s.pad_feedback.native } : s.pad_feedback.native } : s.pad_feedback, events: s.events.map((e) => ({ ...e })), fallbacks: [...s.fallbacks] }));
 }
 
 /** For tests. */
@@ -131,4 +197,14 @@ export function videoConfigFacts(
 /** "webcodecs-hw" / "-sw" / "-default" for the hardwareAcceleration a config ended up with. */
 export function webcodecsPath(hw: string | null | undefined): string {
   return hw === "prefer-hardware" ? "webcodecs-hw" : hw === "prefer-software" ? "webcodecs-sw" : "webcodecs-default";
+}
+
+/** The decoder path as it turned out, not as asked: WebKitGTK accepts "prefer-hardware" and then
+ *  decodes in software when GStreamer has no graphics card decoder (#996). `hardware`: whether
+ *  the Linux app's GStreamer decodes this codec on the graphics card (null: not known, as
+ *  everywhere but the Linux app, so the asked path stands). */
+export function seenWebcodecsPath(hw: string | null | undefined, hardware: boolean | null): string {
+  if (hardware === false && hw === "prefer-hardware") return "webcodecs-sw";
+  if (hardware === true && hw !== "prefer-software") return "webcodecs-hw";
+  return webcodecsPath(hw);
 }

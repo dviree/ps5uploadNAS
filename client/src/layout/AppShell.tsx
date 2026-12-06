@@ -17,8 +17,10 @@ import ActivityBar from "./ActivityBar";
 import { WhatsNewOnLaunch } from "./UpdateToast";
 import UpdateBanner from "./UpdateBanner";
 import UpdateFinishing from "./UpdateFinishing";
+import { TvModeReturnBar, useTvFrame } from "./TvModeFrame";
 import { useWebUpdateStore } from "./WebUpdateToast";
 import { Button } from "../components/Button";
+import { SectionErrorBoundary } from "../components/ErrorBoundary";
 import {
   useConnectionFrozen,
   useConnectionStore,
@@ -81,6 +83,7 @@ import { ensureOsNotificationPermission } from "../lib/osNotify";
 import { powerTick } from "../api/ps5";
 import { anyAwakeWork, awakeConsoles } from "../lib/awakeWork";
 import { readConsoleTasks } from "../state/consoleTasks";
+import { readConsoleSync } from "../state/consoleSync";
 import { useTaskStore } from "../state/tasks";
 import { transferScreenBusy } from "../lib/ps5Transfers";
 import { bytesMoved } from "../lib/bytesMoved";
@@ -153,6 +156,7 @@ import { ensurePayloadCurrent, lastEnsureOutcome } from "../lib/ensurePayloadCur
 import { noteConsoleGone, noteHelperUp, unattendedSettle } from "../lib/loaderSettle";
 import { isHelperStopped, noteHelperAnswering } from "../state/helperStopped";
 import { guardElfldr } from "../lib/elfldrGuard";
+import { helperSendUnsettled } from "../lib/helperSendGate";
 import { startAutoUpdateLoop } from "../state/helperAutoUpdate";
 import { installPlayTimeAccumulator } from "../state/playTime";
 import { installRunningWatch } from "../state/runningWatch";
@@ -166,7 +170,14 @@ import { OpenLinks } from "../components/OpenLinks";
 import { dropTarget, usePackageViewer } from "../state/packageViewer";
 import { installConvertRunner } from "../lib/convertQueueRunner";
 import { recordAppEvent } from "../lib/appJournal";
-import { engineProbeVerdict } from "../lib/engineUnreachable";
+import {
+  engineAnsweredWithin,
+  engineConfirmedDown,
+  engineProbeVerdict,
+  noteEngineAnswered,
+  shellAnswerExpired,
+} from "../lib/engineUnreachable";
+import { engineDiagnose } from "../lib/engineDiagnosis";
 import {
   nextCheckDelay,
   statusAfterMiss,
@@ -177,6 +188,8 @@ import {
 } from "../lib/statusSchedule";
 import { onStatusRecheck } from "../lib/statusRecheck";
 import { useConfirm } from "../components/ConfirmDialog";
+import { startWebUiStaleWatch } from "../lib/webUiStale";
+import { FriendsGuardHost } from "./FriendsGuard";
 
 // The Convert queue builds through the Convert pipeline wherever the user is in the app.
 installConvertRunner();
@@ -352,11 +365,20 @@ function useStatusPolling() {
     let cancelled = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
     let misses = 0;
+    // The probe is missing while the engine answers something else: journaled once per spell.
+    let starved = false;
+    // Since when only the shell has vouched for the engine in this spell (0: it has not).
+    let shellVouchedSince = 0;
     const tick = async () => {
       const up = await engineApi.ping();
       if (cancelled) return;
       const before = useConnectionStore.getState().engineStatus;
       misses = up ? 0 : misses + 1;
+      if (up) {
+        noteEngineAnswered();
+        starved = false;
+        shellVouchedSince = 0;
+      }
       // One slow probe is not an engine that went away: ask again in a second first.
       if (engineProbeVerdict(before, up, misses) === null) {
         timer = setTimeout(tick, 1000);
@@ -367,6 +389,34 @@ function useStatusPolling() {
       // (#515: the red banner flashed on every launch). A failed start or a crash is reported
       // by the shell itself (engineStartupEvents) and shows at once.
       const starting = !up && before === "unknown" && engineStartupGrace();
+      // A probe that missed is not yet an engine that is down (#1002): believed only when
+      // nothing else heard from the engine lately and the shell cannot reach it either.
+      if (!up && !starting && before !== "down") {
+        const heardLately = engineAnsweredWithin();
+        const down = await engineConfirmedDown({
+          heardLately,
+          shellProbe:
+            isTauriEnv() && !shellAnswerExpired(shellVouchedSince)
+              ? async () => (await engineDiagnose()).answering
+              : null,
+        });
+        if (cancelled) return;
+        if (!down) {
+          // Only the shell's word runs out: an answer the window itself got is the real thing.
+          if (!heardLately && !shellVouchedSince) shellVouchedSince = Date.now();
+          if (!starved) {
+            starved = true;
+            recordAppEvent({
+              cat: "app",
+              level: "warn",
+              code: "engine_probe_starved",
+              msg: "the window's engine probe missed while the engine answers: not shown as unreachable",
+            });
+          }
+          timer = setTimeout(tick, 2000);
+          return;
+        }
+      }
       if (!starting) {
         // Only the changes go to the journal: "unreachable" and "reachable again".
         if (up && before === "down")
@@ -556,7 +606,11 @@ function useStatusPolling() {
           outcome = "up";
           // What the console's own page has running, for Activity (#658): one small read with
           // this tick, and only when the helper can answer it.
-          if (s.reachable && !sessionNeedsAttention(s.session)) void readConsoleTasks(probedHost);
+          if (s.reachable && !sessionNeedsAttention(s.session)) {
+            void readConsoleTasks(probedHost);
+            // Who uses what on it (leases), from the engine's cached picture of that console.
+            void readConsoleSync(probedHost);
+          }
           // A helper answering well after the user stopped it was started another way: the
           // console is not "stopped by you" any more (state/helperStopped).
           if (noteHelperAnswering(probedHost))
@@ -597,13 +651,19 @@ function useStatusPolling() {
           shouldCaptureBlackBox(probedHost, Date.now())
         ) {
           const captureHost = probedHost;
-          window.setTimeout(() => {
+          const captureWhenSettled = () => {
             const now =
               useConnectionStore.getState().runtimeByHost[key];
             if (now?.payloadStatus !== "up") return;
+            // #1006: "up" is stale while a helper is being sent or is still starting.
+            if (helperSendUnsettled(captureHost)) {
+              window.setTimeout(captureWhenSettled, BLACK_BOX_SETTLE_MS);
+              return;
+            }
             if (transferScreenBusy(captureHost)) return;
             void capturePayloadBlackBox(captureHost);
-          }, BLACK_BOX_SETTLE_MS);
+          };
+          window.setTimeout(captureWhenSettled, BLACK_BOX_SETTLE_MS);
         }
         // Keep the patched elfldr in place (lib/elfldrGuard.ts) each time the helper is seen
         // arriving — including a helper already up when the app starts, which never goes
@@ -615,8 +675,9 @@ function useStatusPolling() {
             const now = useConnectionStore.getState().runtimeByHost[key];
             if (now?.payloadStatus !== "up") return;
             if (transferScreenBusy(guardHost)) return;
-            // Swapping elfldr closes the loader for a moment: not under a playlist still sending.
-            if (autoLoadersRunning.has(key)) {
+            // Swapping elfldr closes the loader for a moment: not under a playlist still sending,
+            // and not while a helper is being sent or is still starting (#1006: "up" is stale then).
+            if (autoLoadersRunning.has(key) || helperSendUnsettled(guardHost)) {
               window.setTimeout(whenSettled, BLACK_BOX_SETTLE_MS);
               return;
             }
@@ -831,6 +892,7 @@ function useStatusPolling() {
               useConnectionStore.getState().engineStatus !== "up" && engineStartupGrace(),
             transferring: transferScreenBusy(probedHost),
             wakeUntil: wakeUntilRef.current[key],
+            selected: isActive(key),
           });
       timers[key] = setTimeout(() => void run(probedHost), delay);
     };
@@ -1758,6 +1820,8 @@ export default function AppShell() {
     const stopRosterShare = startRosterShare();
     // Copies staged from this browser go when the upload they were for has.
     const stopStagedRelease = isTauriEnv() ? () => {} : startStagedRelease();
+    // The web UI left open across an engine update (a Home Screen window lives for days).
+    const stopStaleWatch = isTauriEnv() ? () => {} : startWebUiStaleWatch(reloadWouldInterrupt);
     // ...and the settings (lib/sharedPrefs, /api/settings). The sidebar follows a change made
     // elsewhere at once; every store re-reads the rest.
     const stopSharedPrefs = startSharedPrefs(
@@ -1791,6 +1855,7 @@ export default function AppShell() {
       window.clearInterval(pruneTimer);
       stopRosterShare();
       stopStagedRelease();
+      stopStaleWatch();
       stopSharedPrefs();
       stopMeshShare();
       stopSaveBackupSync();
@@ -1824,10 +1889,13 @@ export default function AppShell() {
     }
   }, []);
 
+  // TV mode's own screens (#976): only the screen, no navigation around it (layout/TvModeFrame).
+  const tvFrame = useTvFrame();
+
   return (
     // No fill: the atmosphere is painted on <html> (index.css) and the shell
     // floats on it.
-    <div className="flex h-full flex-col text-[var(--color-text)]">
+    <div className="flex h-full flex-col text-[var(--color-text)]" data-tv-frame={tvFrame ? "" : undefined}>
       {/* v5 global a11y infrastructure — mounted once at shell root. */}
       <SkipNav />
       <LiveRegion />
@@ -1846,29 +1914,36 @@ export default function AppShell() {
           comfortable to tap, and has no arrows (#936, NavigationControls). A screen that shows
           the bell in a header of its own takes this bar's place (`html[data-screen-bar]`,
           index.css). */}
-      <div
-        data-top-bar=""
-        className="h-top-bar flex shrink-0 items-center gap-2.5 pb-2 pt-[calc(var(--safe-top)_+_0.5rem)] phone:pb-0.5 phone:pt-[calc(var(--safe-top)_+_0.125rem)] md:hidden"
-      >
-        <NavigationControls />
-        <AppLogo size={28} />
-        {/* One word that never breaks (on a 320 px phone it wrapped its last letter onto a
-            second line). */}
-        <span className="shrink-0 whitespace-nowrap text-base font-semibold tracking-[-0.02em]">PS5Upload</span>
-        {/* The bell on a phone too: its panel is a full-width sheet there. */}
-        <div className="ms-auto">
-          <NotificationInbox align="right" placement="below" variant="orb" />
+      {!tvFrame && (
+        <div
+          data-top-bar=""
+          className="h-top-bar flex shrink-0 items-center gap-2.5 pb-2 pt-[calc(var(--safe-top)_+_0.5rem)] phone:pb-0.5 phone:pt-[calc(var(--safe-top)_+_0.125rem)] md:hidden"
+        >
+          <NavigationControls />
+          <AppLogo size={28} />
+          {/* One word that never breaks (on a 320 px phone it wrapped its last letter onto a
+              second line). */}
+          <span className="shrink-0 whitespace-nowrap text-base font-semibold tracking-[-0.02em]">PS5Upload</span>
+          {/* The bell on a phone too: its panel is a full-width sheet there. */}
+          <div className="ms-auto flex items-center gap-2">
+            {/* The web UI saved to a phone's Home Screen has no browser bar, so no reload: this
+                is it. The apps have theirs in More. */}
+            {!isTauriEnv() && <ReloadButton />}
+            <NotificationInbox align="right" placement="below" variant="orb" />
+          </div>
         </div>
-      </div>
+      )}
       {/* Clear of a column of system icons, as the page is (an iPhone Duo folded, #675). */}
       <div className="shell-safe-x shrink-0">
         <SessionBanner />
-        <RemotePlayBanner />
+        {/* TV mode's home has Resume itself. */}
+        {!tvFrame && <RemotePlayBanner />}
         <MovedConsoleBanner />
         <LinkDropBanner />
         <EngineDownBanner />
         <AndroidLocalNetworkBanner />
         <AndroidStorageAccessBanner />
+        <TvModeReturnBar />
       </div>
 
       {/* Desktop: the sidebar runs to the window edge, the content beside it. */}
@@ -1876,7 +1951,7 @@ export default function AppShell() {
         <div className="flex min-h-0 min-w-0 flex-1">
           {/* Desktop defaults to labeled navigation again. Users who prefer the
               compact v5 rail can collapse it explicitly; that choice persists. */}
-          <Sidebar />
+          {!tvFrame && <Sidebar />}
 
           <main
             id="main"
@@ -1886,6 +1961,7 @@ export default function AppShell() {
             {/* A phone held sideways is short: less room over this row there. */}
             {/* On a phone held sideways, a screen with its own header (Files) takes this row's
                 place: only the console tabs stay (`html[data-screen-bar]`, index.css). */}
+            {!tvFrame && (
             <div
               data-top-row=""
               className="flex min-w-0 items-center gap-3 px-3 md:px-6 md:pt-[calc(var(--safe-top)_+_1rem)] phone:md:pt-[calc(var(--safe-top)_+_0.375rem)]"
@@ -1898,12 +1974,13 @@ export default function AppShell() {
               </div>
               {/* Console tab strip — one tab per PS5; switches the viewed console
                   while every console's uploads/installs keep running in their own
-                  background loops. Hidden for single-console users. */}
+                  background loops. Shown from the first console on, with the "+" that adds one. */}
               <div className="min-w-0 flex-1" data-keep="">
                 <ConsoleTabs />
               </div>
               <TopBarActions />
             </div>
+            )}
             {/* One line, only when the person has to act: a failed update install, or a PS5
                 that runs a newer helper than this app (lib/updateNotice). A routine update is a
                 dot on Settings and a row there. Pinned above the scroll area. */}
@@ -1927,15 +2004,17 @@ export default function AppShell() {
           </main>
         </div>
       </div>
-      <ActivityBar />
-      <StatusBar />
+      {!tvFrame && <ActivityBar />}
+      {!tvFrame && <StatusBar />}
       <CommandPalette />
       <ShortcutsOverlay />
       {/* v5 mobile bottom nav — labels stay visible and More is a full route. */}
-      <TabBottomNav />
+      {!tvFrame && <TabBottomNav />}
       {/* v5 Toaster — critical-toast overlay. Mounted last so it
           sits above all other chrome in DOM order. */}
       <Toaster />
+      {/* Play Rooms: "friends are playing, stop anyway?" for every engine call, and the window's close. */}
+      <FriendsGuardHost />
       <HelperUpdatePromptHost />
       <SignInNeededHost />
       <WakePasscodeHost />
@@ -1947,27 +2026,28 @@ export default function AppShell() {
 }
 
 
-/** The right end of the desktop top bar: search (the command palette),
- *  notifications and the theme switch, as white round buttons. */
-function TopBarActions() {
+/** A reload now would take something from the person: running work's progress, or a stream. */
+function reloadWouldInterrupt(): boolean {
+  return (
+    useTaskStore.getState().tasks.some((t) => t.status === "running") ||
+    useRemotePlayStore.getState().stream != null
+  );
+}
+
+/** Reload the app, as a round top-bar button (the desktop row, and a phone's bar in the web UI). */
+function ReloadButton() {
   const tr = useTr();
-  const theme = useThemeStore((s) => s.theme);
-  const toggleTheme = useThemeStore((s) => s.toggleTheme);
-  const searchLabel = tr("topbar_search_label", undefined, "Search screens and commands");
   const { confirm: confirmReload, dialog: reloadDialog } = useConfirm();
   // A reload restarts the app (lib/preventAccidentalReload.ts): the progress of running work
   // disappears and a Remote Play stream or Play Together session ends. Ask only when it would.
   const reloadPage = async () => {
-    const busy =
-      useTaskStore.getState().tasks.some((t) => t.status === "running") ||
-      useRemotePlayStore.getState().stream != null;
-    if (busy) {
+    if (reloadWouldInterrupt()) {
       const ok = await confirmReload({
         title: tr("topbar_reload_confirm_title", undefined, "Reload while work is running?"),
         message: tr(
           "topbar_reload_confirm_body",
           undefined,
-          "Reloading restarts the app window. A Remote Play stream or Play Together session ends, and running tasks disappear from this window until the app finds them again.",
+          "Reloading restarts the app window. A Remote Play stream or Play Room ends, and running tasks disappear from this window until the app finds them again.",
         ),
         confirmLabel: tr("topbar_reload_page", undefined, "Reload page"),
         destructive: true,
@@ -1976,6 +2056,30 @@ function TopBarActions() {
     }
     window.location.reload();
   };
+  return (
+    <>
+      <button
+        type="button"
+        onClick={() => void reloadPage()}
+        aria-label={tr("topbar_reload_page", undefined, "Reload page")}
+        title={tr("topbar_reload_page", undefined, "Reload page")}
+        className="icon-orb-button"
+        data-testid="reload-page"
+      >
+        <RotateCw size={18} aria-hidden />
+      </button>
+      {reloadDialog}
+    </>
+  );
+}
+
+/** The right end of the desktop top bar: search (the command palette),
+ *  notifications and the theme switch, as white round buttons. */
+function TopBarActions() {
+  const tr = useTr();
+  const theme = useThemeStore((s) => s.theme);
+  const toggleTheme = useThemeStore((s) => s.toggleTheme);
+  const searchLabel = tr("topbar_search_label", undefined, "Search screens and commands");
   // With several consoles the tab strip shares this row. Between 1024 and
   // 1280 the full search field left it room for less than one tab (the pill
   // on show was cut mid-name), so there the field is the round button it
@@ -2002,16 +2106,7 @@ function TopBarActions() {
           {typeof navigator !== "undefined" && /mac/i.test(navigator.platform) ? "⌘K" : "Ctrl K"}
         </kbd>
       </button>
-      <button
-        type="button"
-        onClick={() => void reloadPage()}
-        aria-label={tr("topbar_reload_page", undefined, "Reload page")}
-        title={tr("topbar_reload_page", undefined, "Reload page")}
-        className="icon-orb-button"
-      >
-        <RotateCw size={18} aria-hidden />
-      </button>
-      {reloadDialog}
+      <ReloadButton />
       <UpdateCheckButton variant="orb" />
       <NotificationInbox align="right" placement="below" variant="orb" />
       <button
@@ -2098,7 +2193,12 @@ function KeptScreens({ pathname, className }: { pathname: string; className: str
                       : { ...locationContext, location: leftAt }
                   }
                 >
-                  {active ? outlet : node}
+                  {/* A screen that fails to render shows why in its own place; the
+                      navigation and the other screens go on (the root boundary would take
+                      the whole window). */}
+                  <SectionErrorBoundary logName={`screen ${path}`} resetKey={leftAt.key}>
+                    {active ? outlet : node}
+                  </SectionErrorBoundary>
                 </UNSAFE_LocationContext.Provider>
               </div>
             </Activity>

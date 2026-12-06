@@ -29,6 +29,8 @@ export const JOB_LANES = {
   "client-frontend": "client",
   "client-e2e": "client",
   docs: "docs_only",
+  "play-app": "play",
+  "stress-new-tests": "new_tests",
 };
 
 /**

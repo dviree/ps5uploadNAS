@@ -10,9 +10,11 @@ export async function adoptEngineConsole(): Promise<void> {
   try {
     const r = await fetch(`${getEngineUrl()}/api/version`);
     if (!r.ok) return;
-    const { ps5_addr } = (await r.json()) as { ps5_addr?: string | null };
-    if (ps5_addr?.trim() && useRosterStore.getState().profiles.length === 0) {
-      selectConsoleByAddress(ps5_addr.trim());
+    // The engine's `default_console` (PS5_ADDR); older builds of this fork named it `ps5_addr`.
+    const v = (await r.json()) as { default_console?: string | null; ps5_addr?: string | null };
+    const addr = (v.default_console ?? v.ps5_addr ?? "").trim();
+    if (addr && useRosterStore.getState().profiles.length === 0) {
+      selectConsoleByAddress(addr);
     }
   } catch {
     // No engine yet: the user picks the console as before.
