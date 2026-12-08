@@ -1,6 +1,6 @@
 # SNAPSHOT
 
-Last updated: 2026-12-08. Upstream phantomptr/ps5upload v13.1.10 / 44dcf7be.
+Last updated: 2026-12-08. Upstream phantomptr/ps5upload v13.1.17 / cf14204e.
 
 The Rust engine and React client retain this fork's PKG output folder and installer.
 Convert Games now opens the Zstd NAS converter; Workshop remains alongside it.
@@ -14,7 +14,8 @@ Workshop defaults to Zstd packs; the engine's tested runtime is upstream's ampr-
 
 The current PS5-LZ4-NAS backend is vendored at vendor/ps5-lz4-nas from 6e580691 (full tracked source tree).
 Local patches restrict packing to Zstd, select level 5 by default and bind HTTP to loopback.
-The combined web UI image builds Forge 0.5.5 and ampr-emu-ng 0a5670a (main after v0.3.5),
+The combined web UI image installs Forge 0.6.2 (static Linux CLI, SHA-256 pinned) and builds ampr-emu-ng
+ae5e1d1 (v0.5.2, Rust 1.100.0, payload SDK v0.45),
 including corresponding runtime source and licenses. The engine proxies /api/nas-zstd
 and its subpaths to private port 19124 under its existing access guard (19114 is the engine's HTTPS since upstream 13.x). Binary downloads
 stream through a bounded channel; HTML API/store links retain reverse-proxy prefixes.

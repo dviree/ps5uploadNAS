@@ -95,7 +95,7 @@ def apply_forge(old: str, new: str, tmp: Path) -> str:
     sums = {line.split()[1].lstrip("*"): line.split()[0] for line in fetch(base + "/SHA256SUMS").decode().splitlines() if line.strip()}
     arch = {}
     for machine, name in (("x86_64", "x86-64"), ("aarch64", "arm64")):
-        asset = f"ps5-dump-forge-{new}-linux-{name}.tar.gz"
+        asset = f"ps5-dump-forge-cli-{new}-linux-{name}"
         digest = hashlib.sha256(fetch(f"{base}/{asset}")).hexdigest()
         if sums.get(asset) != digest:
             raise SystemExit(f"{asset}: SHA-256 {digest} is not what upstream's SHA256SUMS lists")

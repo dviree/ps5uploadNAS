@@ -25,7 +25,7 @@ Upload and install packages, browse your console, manage your game collection an
 
 New packing jobs use **Zstd with ampr-emu-ng**, at **level 5 by default** (levels 1–22). LZ4 packing is disabled in the interface, API and CLI. Existing packed files can still be inspected or decoded. Existing games are not automatically converted, deleted or overwritten.
 
-The NAS converter uses **PS5 Dump Forge 0.5.5** and **ampr-emu-ng 0.4.0**, pinned to commit [`920e917`](https://github.com/quer3q/ampr-emu-ng/commit/920e9172b6bf99bd9210361b545e2953659d1e9b). This includes PKG mode, writable `/app0` and split reads, alongside earlier packed-read fixes. The converter can prepare and submit game reports with the detected title ID and version. Build and host verification do not guarantee that every game works on a console.
+The NAS converter uses **PS5 Dump Forge 0.6.2** and **ampr-emu-ng 0.5.2**, pinned to commit [`ae5e1d1`](https://github.com/quer3q/ampr-emu-ng/commit/ae5e1d1ec6834a4bdc8daf8f9990292f093db0fb). This includes PKG mode, writable `/app0` and split reads, alongside earlier packed-read fixes. The converter can prepare and submit game reports with the detected title ID and version. Build and host verification do not guarantee that every game works on a console.
 
 For packed games, use ShadowMountPlus and turn off its fakelib updates so it retains the runtime installed with the converted game.
 

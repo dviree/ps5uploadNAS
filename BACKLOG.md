@@ -2,6 +2,11 @@
 
 ## >RESUME HERE
 
+- 2026-12-08: merged upstream v13.1.17 (README kept; Convert page titles translated for the
+  stricter lint rule) and, with the owner's OK, moved the NAS converter to Forge 0.6.2 (the
+  release now ships a static CLI, not a tar.gz; install-forge.py and tools/quer3q_update.py
+  follow) and ampr-emu-ng v0.5.2 (ae5e1d1; Rust 1.100.0 and SDK v0.45 like quer3q's
+  ps5/Dockerfile). Remote tab's PS5 ELF is 0.6.2. Next: watch the Docker build (NG stage).
 - 2026-12-08: ad0f4889 Docker build green and published (merge and merge-webui ran); owner
   told to run the NAS update script. Next: Forge 0.6.2 / ampr-emu-ng 0.5.2 wait for the owner's OK.
 - 2026-12-08: PKG Installer shows what the PS5 has on every row (owner): a badge (Installed

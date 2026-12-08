@@ -50,8 +50,8 @@
 
 ## Current upstream integration
 
-- ampr-emu-ng is pinned to upstream `920e917` (v0.4.0: pkg mode, writable /app0,
-  split reads for LZ4), including the fd read priority fix from PR #51 (issue #37). Forge is v0.5.5.
+- ampr-emu-ng is pinned to upstream `ae5e1d1` (v0.5.2), built with Rust 1.100.0 and
+  payload SDK v0.45. Forge is v0.6.2 (static Linux CLI release asset).
 - The Remote tab can install/start the checksum-verified Forge PS5 ELF; its
   bundled runtime is separate from the newer runtime installed by NAS packing.
 

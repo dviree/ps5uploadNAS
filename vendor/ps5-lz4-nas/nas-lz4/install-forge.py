@@ -1,26 +1,25 @@
 #!/usr/bin/env python3
 """Install the pinned Forge CLI and NG runtime during the container build.
 
-Release archives are checksum-verified; extract only the CLI (not the GUI).
+Since v0.5.7 Forge ships a static Linux CLI per architecture; it is checksum-verified.
 Keep licenses and the runtime's corresponding source alongside the binaries.
 """
 import hashlib
-import io
 import platform
 from pathlib import Path
 import shutil
-import tarfile
 import tempfile
 import urllib.request
 
-VERSION = '0.5.5'
-REF = '8a3c7d3e4bfeac3b4ddf8e9ff020e819ae8ff1cd'
+VERSION = '0.6.2'
+REF = '288c51c77cfb8a67698d0d59d23e9ef04dc35b13'
 ASSETS = {
-    'x86_64': ('x86-64', '8b5c5243e09bc448b2ba6fd21d8c52921c1358201e4747fb5308a23e06dfc42f'),
-    'aarch64': ('arm64', '42f5309a4892a51129a8c0f75c3aced47f51a4f5c4902942b932f7ead60cef40'),
+    'x86_64': ('x86-64', '9cefe5524ffd7393c478e220493c0fa17bd6571b77e392e412bad1dc1d5e3051'),
+    'aarch64': ('arm64', 'bf83db4574fadd2adf55d98c1009db69264e45625b98119d866cca28eddd9d21'),
 }
-NG_SHA = '7d1bb260f954b755ed687733e52ccfa38c31440a9b88a6fbba5b3b75e08bfa26'
-SOURCE_SHA = 'b9ecf547b3daaff5de905d0d98514730b8d78483875faec1de26d70b9c7466fa'
+NG_SHA = '7ca61afc444f0b44d2f005506dde16cb43e74dae4b1e045323b291b8db1c3d5d'
+SOURCE_SHA = 'cba0c355f2d66bb902e5f88ae8dccdd2955778f89482037cf347739e69e25f2b'
+NG_SOURCE = 'ampr-emu-ng-0.5.1-src.tar.gz'
 
 
 def download(url, target, digest=None):
@@ -38,19 +37,14 @@ def install(bin_dir=Path('/usr/local/bin'), data_dir=Path('/opt/ps5lz4')):
     licenses = data_dir / 'licenses' / 'ps5-dump-forge'
     licenses.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory() as temporary:
-        archive = Path(temporary) / 'forge.tar.gz'
-        download(f'https://github.com/quer3q/ps5-dump-forge/releases/download/v{VERSION}/ps5-dump-forge-{VERSION}-linux-{arch}.tar.gz', archive, sha)
-        with tarfile.open(archive) as tar:
-            matches = [m for m in tar.getmembers() if m.isfile() and Path(m.name).name == 'ps5-dump-forge']
-            if len(matches) != 1:
-                raise RuntimeError('release must contain exactly one Forge CLI')
-            target = bin_dir / 'ps5-dump-forge'
-            with tar.extractfile(matches[0]) as source, target.open('wb') as output:
-                shutil.copyfileobj(source, output)
-            target.chmod(0o755)
+        cli = Path(temporary) / 'ps5-dump-forge'
+        download(f'https://github.com/quer3q/ps5-dump-forge/releases/download/v{VERSION}/ps5-dump-forge-cli-{VERSION}-linux-{arch}', cli, sha)
+        target = bin_dir / 'ps5-dump-forge'
+        shutil.copyfile(cli, target)
+        target.chmod(0o755)
     raw = f'https://raw.githubusercontent.com/quer3q/ps5-dump-forge/{REF}'
     download(raw + '/vendor/ampr-emu-ng/libSceAmpr.sprx', data_dir / 'libSceAmpr-ng.sprx', NG_SHA)
-    download(raw + '/vendor/ampr-emu-ng/ampr-emu-ng-0.3.4-src.tar.gz', licenses / 'ampr-emu-ng-0.3.4-src.tar.gz', SOURCE_SHA)
+    download(raw + '/vendor/ampr-emu-ng/' + NG_SOURCE, licenses / NG_SOURCE, SOURCE_SHA)
     for source, name in [('LICENSE', 'LICENSE'), ('THIRD-PARTY-NOTICES.md', 'THIRD-PARTY-NOTICES.md'),
                          ('vendor/ampr-emu-ng/README.md', 'ampr-emu-ng.md')]:
         download(raw + '/' + source, licenses / name)
