@@ -9,7 +9,8 @@
   ps5/Dockerfile). Remote tab's PS5 ELF is 0.6.2. NG's host test
   zero_system_blocks_leaves_the_game_request_alone assumes x86-64 heap addresses and fails on the
   arm64 builder: skipped there only (no patch to quer3q's code; worth reporting upstream).
-  Next: watch the Docker build.
+  74c52670 Docker build green and published (merge and merge-webui ran). Next: the owner's
+  PS5 test of Forge 0.6.2 / NG 0.5.2 packs.
 - 2026-12-08: ad0f4889 Docker build green and published (merge and merge-webui ran); owner
   told to run the NAS update script. Next: Forge 0.6.2 / ampr-emu-ng 0.5.2 wait for the owner's OK.
 - 2026-12-08: PKG Installer shows what the PS5 has on every row (owner): a badge (Installed
