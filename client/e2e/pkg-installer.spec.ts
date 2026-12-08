@@ -42,9 +42,18 @@ test("More › PKG Installer: what the PS5 has of each package, and Install all 
   await page.goto("/more", { waitUntil: "domcontentloaded" });
   await page.getByRole("link", { name: /PKG Installer/ }).first().click({ timeout: 20_000 });
   await expect(page).toHaveURL(/\/pkg-installer$/);
-  await expect(page.getByText("Game [PPSA00001].pkg")).toBeVisible({ timeout: 20_000 });
-  await expect(page.getByText("Not installed")).toBeVisible({ timeout: 20_000 });
+  // One card per game, named from the file without its Title ID; "Missing" shows the game the
+  // PS5 lacks, "Everything" the installed one too.
+  const groups = page.getByTestId("pkginst-group");
+  await expect(groups.filter({ hasText: "PPSA00001" })).toBeVisible({ timeout: 20_000 });
+  await expect(groups.filter({ hasText: "PPSA00002" })).toHaveCount(0, { timeout: 20_000 });
+  await page.getByRole("radio", { name: "Everything" }).click();
+  await expect(groups).toHaveCount(2);
+  await groups.filter({ hasText: "PPSA00002" }).getByRole("button", { name: /Have/ }).click();
   await expect(page.getByText("Installed v01.00")).toBeVisible();
+  await groups.filter({ hasText: "PPSA00001" }).getByRole("button", { name: /Game/ }).click();
+  await expect(groups.filter({ hasText: "PPSA00001" }).getByText("Not installed").first()).toBeVisible();
+  await expect(groups.filter({ hasText: "PPSA00001" }).getByRole("button", { name: "Install missing (1)" })).toBeEnabled();
   const all = page.getByRole("button", { name: "Install all (1)" });
   await expect(all).toBeEnabled();
   await all.click();

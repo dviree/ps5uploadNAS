@@ -2,6 +2,15 @@
 
 ## >RESUME HERE
 
+- 2026-12-08: PKG Installer redone after the owner approved mockups: one card per game (game,
+  updates and DLC inside, real PS5 icon when installed), kind chips with counts,
+  Missing/Installed/Everything, sort and grouping kept per browser, "Install missing (n)" per
+  game, compact rows. Grouping in client/src/lib/pkgGroups.ts (12 tests); e2e
+  pkg-installer.spec.ts updated. 8891 vitest tests, tsc, eslint and i18n pass.
+- Ideas: a package's own icon0 (read from the .pkg) for games not on the PS5; "newest first"
+  needs a modification time from /api/local/list-dir.
+- Next: verify the Docker build, then run the NAS updater.
+
 - 2026-12-06: merged PS5Upload 13.1.10 (44dcf7be; 47 commits, 12.6.43-13.1.10).
   - Workflows: upstream's new issue-triage, scorecard, stats-snapshot and uptime, and the
     push/schedule triggers put back into codeql and release-cache, are all workflow_dispatch

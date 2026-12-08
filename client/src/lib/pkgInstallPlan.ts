@@ -19,6 +19,8 @@ export interface PkgCheck {
   /** PARAM.SFO CATEGORY: "gd" a game, "gp" an update, "ac" DLC. */
   category: string;
   contentId: string;
+  /** The header's platform ("ps4", "ps5"), when it says. */
+  platform?: string;
 }
 
 /** The Title ID in a content ID ("UP9000-PPSA01234_00-..." gives "PPSA01234"). */
@@ -47,6 +49,7 @@ export function checkFrom(
     version,
     category: head?.category ?? "",
     contentId: head?.content_id ?? "",
+    platform: head?.platform ?? "",
   };
 }
 
