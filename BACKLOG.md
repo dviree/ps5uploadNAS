@@ -2,6 +2,11 @@
 
 ## >RESUME HERE
 
+- 2026-12-08: PKG Installer shows what the PS5 has on every row (owner): a badge (Installed
+  vX / Not installed / Newer or Older than PS5's vX / Checking) and "On PS5" with a check for
+  installed packages. The default view is Everything (the view key moved to
+  ps5upload.pkginst.view.v2, so an old saved "Missing" does not hide installed games).
+
 - 2026-12-08: PKG Installer redone after the owner approved mockups: one card per game (game,
   updates and DLC inside, real PS5 icon when installed), kind chips with counts,
   Missing/Installed/Everything, sort and grouping kept per browser, "Install missing (n)" per

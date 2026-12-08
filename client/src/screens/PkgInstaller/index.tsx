@@ -8,7 +8,7 @@
 // kind and by what the PS5 has, sorted as chosen (lib/pkgGroups.ts).
 
 /** Where the view choices are kept, per browser. */
-const VIEW_KEY = "ps5upload.pkginst.view";
+const VIEW_KEY = "ps5upload.pkginst.view.v2";
 interface ViewPrefs {
   kind: KindFilter;
   show: ShowFilter;
@@ -17,7 +17,7 @@ interface ViewPrefs {
 }
 const DEFAULT_VIEW: ViewPrefs = {
   kind: "all",
-  show: "missing",
+  show: "all",
   sort: "name",
   groupBy: "game",
 };
@@ -228,7 +228,7 @@ export default function PkgInstallerScreen() {
         };
       case "newer":
         return {
-          text: tr("pkginst.st.newer", { v }, "Newer than the installed{v}"),
+          text: tr("pkginst.st.newer", { v }, "Newer than PS5's{v}"),
           tone: "accent",
         };
       case "same":
@@ -239,7 +239,7 @@ export default function PkgInstallerScreen() {
         };
       case "older":
         return {
-          text: tr("pkginst.st.older", { v }, "Older than the installed{v}"),
+          text: tr("pkginst.st.older", { v }, "Older than PS5's{v}"),
           tone: "warn",
         };
       case "base-missing":
@@ -311,8 +311,7 @@ export default function PkgInstallerScreen() {
   };
 
   const groupSummary = (g: PkgGroup): string => {
-    const n = (k: PkgItem["kind"]) =>
-      g.all.filter((i) => i.kind === k).length;
+    const n = (k: PkgItem["kind"]) => g.all.filter((i) => i.kind === k).length;
     const parts = [
       n("game") &&
         tr("pkginst.grp.games", { count: n("game") }, "{count} game"),
@@ -335,19 +334,10 @@ export default function PkgInstallerScreen() {
     { value: "unknown", label: tr("pkginst.f.unknown", undefined, "Unknown") },
   ];
 
-  const toneColor: Record<BadgeTone, string> = {
-    good: "var(--color-good)",
-    accent: "var(--color-accent)",
-    warn: "var(--color-warn)",
-    neutral: "var(--color-muted)",
-  } as Record<BadgeTone, string>;
-
-  // One line per package: its kind, name, version and size, and what the PS5 has of it in
-  // small coloured text (left out for a plain "not installed": the Install button says that).
+  // One row per package: its kind and name, then what the PS5 has of it, its version and size.
   const row = (i: PkgItem) => {
     const status = statusOf(i.pkg);
     const done = i.state === "installed";
-    const showStatus = status && i.check?.relation !== "not-installed";
     return (
       <li key={i.pkg.path} className="flex items-center gap-2 py-1.5">
         <span className="w-12 shrink-0 text-[10px] font-bold tracking-wide text-[var(--color-muted)]">
@@ -357,36 +347,34 @@ export default function PkgInstallerScreen() {
           <div className="truncate text-sm leading-tight" title={i.pkg.name}>
             {i.label}
           </div>
-          <div
-            className="truncate text-[11px] leading-tight text-[var(--color-muted)]"
-            title={i.pkg.path}
-          >
-            {[
-              i.check?.version ? `v${i.check.version}` : "",
-              formatBytes(i.pkg.size),
-            ]
-              .filter(Boolean)
-              .join(" · ")}
-            {showStatus && (
-              <>
-                {" · "}
-                <span
-                  style={{
-                    color: toneColor[status.tone] ?? "var(--color-muted)",
-                  }}
-                >
+          <div className="mt-0.5 flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[11px] leading-tight text-[var(--color-muted)]">
+            {/* What the PS5 has of it, always shown: installed (and which version), not
+                installed, newer or older than the installed one, or still checking. */}
+            {status && (
+              <span className="min-w-0 max-w-full overflow-hidden">
+                <Badge size="sm" tone={status.tone}>
                   {status.text}
-                </span>
-              </>
+                </Badge>
+              </span>
             )}
+            <span className="truncate" title={i.pkg.path}>
+              {[
+                i.check?.version ? `v${i.check.version}` : "",
+                formatBytes(i.pkg.size),
+              ]
+                .filter(Boolean)
+                .join(" · ")}
+            </span>
           </div>
         </div>
         {done ? (
-          <Check
-            size={16}
-            className="shrink-0 text-[var(--color-good)]"
-            aria-hidden
-          />
+          <span
+            className="flex shrink-0 items-center gap-1 text-xs font-medium text-[var(--color-good)]"
+            title={tr("pkginst.on_ps5", undefined, "On the PS5")}
+          >
+            <Check size={16} aria-hidden />
+            {tr("pkginst.on_ps5_short", undefined, "On PS5")}
+          </span>
         ) : (
           <Button
             size="sm"
