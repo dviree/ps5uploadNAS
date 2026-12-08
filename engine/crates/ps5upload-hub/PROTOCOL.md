@@ -113,8 +113,13 @@ with each other.
 
 ```
 → {"v":1,"t":"host","room":"<room>","secret":"<secret>"}
-← {"t":"hosted","room":"<room>"}
+← {"t":"hosted","room":"<room>","caps":["ccode"]}
 ```
+
+`caps` (13.1.13): what a plain room's host may send besides the messages here: `"ccode"`
+(console codes, below). A hub before 13.1.13 answers `{"t":"hosted","room":"<room>"}` with no
+`caps`, and closes a socket that sends a type it does not know (`unknown_type`), so a host sends
+`ccode` only when it saw it there. A lobby room's `hosted` has its own `caps` ("Lobby rooms").
 
 - New room: created, owned by this socket.
 - Existing room, same secret (**reclaim**): this socket becomes the host. The previous host
@@ -135,6 +140,32 @@ Host receives:
 ← {"t":"left","gid":"<gid>"}                        that guest left or disconnected
 ```
 
+### Console code (host, 13.1.13)
+
+PS5Upload Play shows a 6-character console code next to its QR code (`XXX-XXX`, from the room
+code alphabet). A phone that types it finds the console's waiting room through
+`GET /consoles/find` ("Other endpoints") and hands the invite over sealed to the console's key.
+The hub sees only the code's fingerprint and the key:
+
+```
+→ {"v":1,"t":"ccode","cc":"<cc>","pk":"<pk>"}      set or replace this room's console code
+→ {"v":1,"t":"ccode"}                              clear it
+← {"t":"ccode","ok":true}
+← {"t":"ccode","ok":false}                         not taken (below); the socket stays open
+```
+
+- `cc`: base64url, no padding, of the first 16 bytes of
+  SHA-256(`"ps5upload-console-code/1:"` + the 6 characters upper case, no dash): 22 characters
+  (`rooms::console_code_key`). `pk`: the console's P-256 public key, base64url of its 65-byte
+  uncompressed point: 87 characters.
+- One code per room: a new one replaces the old at once. Two rooms with the same `cc`: the
+  newest wins (the older one clearing or leaving does not take it away).
+- `ok:false` (never a close): a `cc` that is not 22 base64url characters, a `pk` that is not 87,
+  only one of the two, a field that is not a string, or a socket that is not the current host of
+  a plain room (no role yet, a guest, a lobby room's host, a replaced host).
+- The code goes when the host's socket drops, when it closes the room (`leave`), when another
+  socket reclaims the room (the new socket sends it again), and when the room is removed.
+
 ### Guest
 
 ```
@@ -145,7 +176,7 @@ Host receives:
 ```
 
 - No such room, or its host is away: `{"t":"error","why":"no_room"}`, close.
-- Room has 8 guests: `{"t":"error","why":"room_full"}`, close.
+- Room has 24 guests (8 before 13.1.12): `{"t":"error","why":"room_full"}`, close.
 - This client already has 3 guests in the room, or its IPv6 /48 has 6 (13.1.10: one person
   can't take all of a room's places): `{"t":"error","why":"too_many_seats"}`, close. A guest that
   leaves frees its place for the same client.
@@ -202,7 +233,7 @@ Forwarded as `{"t":"signal","from":"host"|"<gid>","data":<data unchanged>}`.
 |-------|------|
 | `bad_json` | not JSON, not an object, `t` missing or not a string, a field of the wrong type |
 | `bad_version` | `v` missing on `host`/`join`, or not `1` |
-| `unknown_type` | `t` is not `host`, `join`, `signal`, `leave` |
+| `unknown_type` | `t` is not `host`, `join`, `signal`, `leave` (or, on a lobby socket, `ad`, `unad`, `preview`; from 13.1.13 also `ccode`) |
 | `too_large` | frame over 16 KiB (frames over 32 KiB are cut by the WebSocket layer, code 1009) |
 | `bad_frame` | a binary frame |
 | `bad_room` | `room` not 22 base64url characters |
@@ -212,7 +243,7 @@ Forwarded as `{"t":"signal","from":"host"|"<gid>","data":<data unchanged>}`.
 | `bad_data` | signal `data` missing, not an object, or over 12 KiB |
 | `room_taken` | `host` with the wrong secret (for a bound room id: one it was not made from) |
 | `no_room` | `join` to a room that does not exist or has no host right now |
-| `room_full` | `join` to a room with 8 guests |
+| `room_full` | `join` to a room with 24 guests (8 before 13.1.12) |
 | `too_many_seats` | `join` from a client with 3 guests in that room already, or an IPv6 /48 with 6 (13.1.10) |
 | `rate_limited` | over a per-minute limit (below; a host's signals past its limit are dropped instead) |
 | `server_full` | `host` when the hub has 5,000 rooms |
@@ -280,7 +311,20 @@ is not run on Fly (no UDP there).
 ## Other endpoints
 
 - `GET /health`: `ok`.
-- `GET /rooms`, `/rooms/status`, `/rooms/art`, `/rooms/<id>/preview`: Play Rooms, below.
+- `GET /rooms`, `/rooms/status`, `/rooms/art`, `/rooms/find`, `/rooms/<id>/preview`: Play Rooms,
+  below.
+- `GET /consoles/find?k=<cc>` (13.1.13): the waiting room whose host set this console code
+  fingerprint (`ccode`, above) and the console's key: 200 `{"room":"<room id>","pk":"<pk>"}` and
+  nothing else (never the `cc`, a name or an address). Not found (no room has it, or `k` is not
+  22 base64url characters): 404 `{"why":"no_console"}`. Misses are limited exactly as on
+  `/rooms/find`, in the **same** buckets (per client, per IPv6 /48, the whole hub; a miss on
+  either route counts on both): past one, 429 `{"why":"rate_limited","retry_s":N}` with
+  `Retry-After`, asked before any lookup (a right code waits too). Hits take nothing. The same
+  gate as `/rooms/find`: CORS for our origins only (403 for others), the blocklist, the client
+  gate, and the `/rooms/status` bucket. `max-age=0`. Not switched off with `HUB_ROOMS` (it is
+  not the list). A hub before 13.1.13 answers 404 without JSON (and, to a browser on another
+  origin, without CORS headers); its plain `hosted` has no `caps`, so no console code is set on
+  it.
 - `/ws/` is `/ws`. A request to `/ws` that is not a WebSocket upgrade gets 400, 405 or 426.
 - `GET /robots.txt`: `User-agent: *` / `Disallow: /`.
 - `POST /v`: a website page view (`src/site.rs`). Only from the site's origin
@@ -330,6 +374,14 @@ In plain words, for the people who use it:
   room shows the same locked card to everyone who is not a friend. Signalling messages pass
   through unread; they carry the network addresses the two devices use to connect, and in a
   lobby room they only start after the host lets the guest in.
+- **Console codes (13.1.13).** For the code PS5Upload Play shows on the TV, the hub keeps only
+  its fingerprint and the console's public key, while the waiting room is open, and answers them
+  only with the room id and that key. A 6-character code is quick to work out from its
+  fingerprint (as with room codes), so the fingerprint is never sent, logged or counted by value;
+  what protects a code is that it is used once, changes every 30 minutes and when Play closes,
+  and that wrong guesses are limited (`/consoles/find`). The invite, and a room password with
+  it, goes from the phone to the console sealed to the console's key: the hub passes it on
+  unread and cannot open it.
 - **What it never sees.** Chat, voice, video, game streams, passwords, saves or files. Those go
   between the devices in the room, never through the hub (there is no media relay).
 - **What it keeps, and for how long.** Everything is kept in memory only and nothing is written
@@ -352,7 +404,7 @@ In plain words, for the people who use it:
 
 ```
 host  → {"v":1,"t":"host","room":"R","secret":"S"}
-host  ← {"t":"hosted","room":"R"}
+host  ← {"t":"hosted","room":"R","caps":["ccode"]}
 guest → {"v":1,"t":"join","room":"R"}
 guest ← {"t":"joined","gid":"G"}
 host  ← {"t":"guest","gid":"G"}
@@ -379,13 +431,13 @@ page that never sends the new fields sees no change. A room's own protocol numbe
 
 ```
 → {"v":1,"t":"host","room":"<bound room>","secret":"<secret>","lobby":true}
-← {"t":"hosted","room":"<room>","lobby":true,"caps":["ads","cid","knock","preview","status","sum"],
+← {"t":"hosted","room":"<room>","lobby":true,"caps":["ads","cid","knock","preview","status","sum","v16"],
    "ad_pow":{"n":"<nonce>","bits":18}}
 ```
 
 - `room` must be a bound id (`room_for_secret`, ending in `h`), else `bad_room`. Engines make it
   from a `lobby_secret` kept apart from the invite secret, so a card never carries an invite room.
-- Up to 16 guests at once (invite rooms: 8). The 3-minute guest timeout stays.
+- Up to 24 guests at once, invite rooms too (13.1.12: 3 players and up to 16 viewers; 16 and 8 before). The 3-minute guest timeout stays.
 - The host learns each guest's client id in this room: `← {"t":"guest","gid":"…","cid":"<8 base64url>"}`
   (a keyed hash of the guest's IPv4 or IPv6 /64 and the room, new key on every hub start; other
   rooms see another `cid`; never the address). Use it for password lockouts and room blocks.
@@ -425,7 +477,7 @@ page that never sends the new fields sees no change. A room's own protocol numbe
  "game": {"title": "It Takes Two", "id": "PPSA01234"},
  "proto": 2, "ver": "13.0.0", "caps": ["web", "ps5app", "preview", "chat", "voice"],
  "slots": [1, 4], "viewers": [0, 2], "pw": true, "lang": "en", "region": "eu-west",
- "pk": "<base64url>", "art": "<blur code>", "net": "o"}
+ "pk": "<base64url>", "art": "<blur code>", "net": "o", "codec": "hevc"}
 ```
 
 | Field | Rule |
@@ -440,13 +492,14 @@ page that never sends the new fields sees no change. A room's own protocol numbe
 | `ver` | `N.N.N` |
 | `caps` | up to 16 strings `[a-z0-9_]{1,16}` |
 | `slots` | `[in, max]`, max 1–8, in ≤ max (full rooms stay listed) |
-| `viewers` | optional (13.0.8): `[in, max]`, the people who watch without a player's place; max 0–8, in ≤ max, both whole numbers. Absent or `null`: the room takes no viewers (what every engine before 13.0.8 sends). Anything else: `ad_refused` `bad`, as for a wrong `slots`. The players' `slots` and the `viewers` never count against each other: `"slots": [4, 4], "viewers": [1, 2]` is a full room that one more person may watch |
+| `viewers` | optional (13.0.8): `[in, max]`, the people who watch without a player's place; max 0–16 (0–8 on a hub before 13.1.12, which has no `v16` in its `caps`), in ≤ max, both whole numbers. Absent or `null`: the room takes no viewers (what every engine before 13.0.8 sends). Anything else: `ad_refused` `bad`, as for a wrong `slots`. The players' `slots` and the `viewers` never count against each other: `"slots": [4, 4], "viewers": [1, 2]` is a full room that one more person may watch |
 | `pw` | a password is set (the password itself never reaches the hub) |
 | `lang` | one of the 21 app languages (`en`, `pt-BR`, `zh-CN` …) |
 | `region` | one of `na-west na-east central-am south-am eu-west eu-east middle-east africa asia-south asia-east asia-se oceania`; `"auto"` or absent: from the connection's country only; `"hidden"`: none shown |
 | `pk` | the room key (P-256 public key, base64url, 40–100 characters), for sealing knock secrets |
 | `art` | optional (13.0.8): the game's cover as a blur code, 1–48 base64url characters. Not one of those, or no `game`: the field is dropped and the card is taken as if it had none (never `ad_refused`) |
 | `net` | optional (13.0.8): how reachable the host's network is, one letter: `o` open (a port is open to the internet), `m` moderate (hole punching works with most guests), `s` strict (only a guest with an open side gets in). Anything else: the field is dropped and the card is taken as if it had none (never `ad_refused`) |
+| `codec` | optional (13.1.11): the stream's video codec, `"h264"` or `"hevc"` (HDR is `hevc`), whatever the host's preview switches. PS5Upload Play on a PS4 shows H.264 only and marks the other rooms. Absent: not said (an older engine, or no stream yet). Anything else: the field is dropped and the card is taken as if it had none (never `ad_refused`). On a Private room's summary it is kept only with a `ck`, for `/rooms/find` |
 | `sum` | optional (13.0.19): `true` on a Friends card (`listed: false`): the room also shows in the list as a locked summary (below). `"only"`: a Private room's summary, the whole card (below). Absent or `false`: no summary. Anything else: `ad_refused` `bad`. Ignored on a Public card (it shows in full) |
 | `up_s` | optional (13.0.19): how long the room has been open, in seconds, 0 to 604800 (a week). Sent with a create; an update without it keeps the start the hub worked out. Anything else: `ad_refused` `bad` |
 | `ck` | optional (13.1.10): the fingerprint of the room's invite code, exactly 22 base64url characters (below, "Room codes"). On every kind of card (Public, Friends, a Private room's summary). Anything else: the field is dropped and the card is taken as if it had none (never `ad_refused`) |
@@ -482,7 +535,7 @@ region refines it within the same continent (a US host in Pacific time shows `na
 another continent keeps the country's region: that is where the traffic goes.
 
 Viewers (`viewers`, 13.0.8): engines send it only for a room that takes viewers (their limit is
-0–4 today; the hub's bound of 8 leaves room), with the capability `"viewers"` in `caps`. A page
+0–16 from 13.1.12, 0–4 before; a hub with `v16` in its `hosted` caps takes up to 16, an older one 8, and engines say at most 8 to it), with the capability `"viewers"` in `caps`. A page
 or app offers "Watch" only for a card that has both: `caps` with `"viewers"` (the host engine
 can admit one) and `viewers[1] > 0` (the host allows any); `viewers[0] < viewers[1]` says a
 place is free. To watch, the guest's knock carries `"role": "viewer"` (the knock is opaque to
@@ -611,7 +664,7 @@ No cookies.
               "game": {"title": "It Takes Two", "id": "PPSA01234"}, "proto": 2, "ver": "13.0.0",
               "caps": ["web", "viewers"], "slots": [1, 4], "viewers": [0, 2], "pw": true,
               "lang": "en", "region": "eu-west", "est_ms": 30, "age_s": 120, "art": "<art id>",
-              "net": "o"}],
+              "net": "o", "codec": "hevc"}],
    "next": 8}
   ```
 
@@ -630,7 +683,8 @@ No cookies.
     key) only for a room that takes viewers (max above 0); none means nobody may watch. `free`
     and the sorts still look at the players' `slots` only.
     `net` (one letter, 10 bytes with its key) only
-    when the card said one.
+    when the card said one. `codec` (13.1.11, `"h264"` or `"hevc"`) only when the card said one;
+    never on a locked summary's row.
   - Cached for 5 s per query shape and viewer region (30 s in cut-back mode), shared by everyone.
   - Not listed: Friends cards, locked rooms, cards below `min_proto`, blocked tags.
   - `locked=1` (13.0.19): the list also carries the locked summaries of Private and Friends rooms
@@ -650,8 +704,9 @@ No cookies.
   - Switched off: `{"off":true,"proto":{…},"rooms":[],"next":null}` (200).
 - `GET /rooms/status?r=<id>,<id>…` (at most 16 ids; more are ignored): only the ids with a card
   (listed or not), never addresses:
-  `{"every_s":60,"rooms":{"<id>":{"listed":false,"locked":false,"slots":[1,4],"viewers":[0,2],"pw":true,"proto":2,"game":{…},"pk":"…"}}}`
-  (`viewers` only for a room that takes any, as in the list). A Friends room that shows a locked
+  `{"every_s":60,"rooms":{"<id>":{"listed":false,"locked":false,"slots":[1,4],"viewers":[0,2],"pw":true,"proto":2,"game":{…},"pk":"…","codec":"h264"}}}`
+  (`viewers` only for a room that takes any, as in the list; `codec`, 13.1.11, only when the card
+  said one). A Friends room that shows a locked
   summary also carries its `"lid"` (13.0.19), so a friend's app shows the room in full and leaves
   its summary out of the list. A Private room's summary is never answered here, and a listing id
   is not a room id (nothing for it).
@@ -707,10 +762,10 @@ hour; a blocked client gets an empty 429 and the connection closed.
 | Request | Burst | Then |
 |---|---|---|
 | `GET /rooms` | 30 | 1 a second |
-| `GET /rooms/status`, `GET /rooms/art` and `GET /rooms/find` (one bucket) | 20 | 1 every 3 s |
-| `GET /rooms/find` misses, per client (13.1.10; 429 `rate_limited`, never a block) | 10 | 1 a minute |
-| `GET /rooms/find` misses, per IPv6 /48 | 30 | 3 a minute |
-| `GET /rooms/find` misses, the whole hub | 120 | 1 a second |
+| `GET /rooms/status`, `GET /rooms/art`, `GET /rooms/find` and `GET /consoles/find` (one bucket) | 20 | 1 every 3 s |
+| `GET /rooms/find` and `GET /consoles/find` misses together, per client (13.1.10, consoles 13.1.13; 429 `rate_limited`, never a block) | 10 | 1 a minute |
+| `GET /rooms/find` and `GET /consoles/find` misses together, per IPv6 /48 | 30 | 3 a minute |
+| `GET /rooms/find` and `GET /consoles/find` misses together, the whole hub | 120 | 1 a second |
 | `GET /rooms/<id>/preview` | 10 | 1 every 6 s |
 | knocks, all rooms | 10 | 1 a minute |
 | knocks, one room | 5 | 1 every 2 minutes |
@@ -740,6 +795,7 @@ hour; a blocked client gets an empty 429 and the connection closed.
   `hub_ads_total{kind}`, `hub_ads_removed_total{why}`, `hub_ads_refused_total{why}`,
   `hub_rooms_list_total{result}`, `hub_rooms_status_total{result}`, `hub_rooms_art_total{result}`,
   `hub_rooms_find_total{result}` (`found`, `missed`, `limited`, `off`, `blocked`, `update`),
+  `hub_consoles_find_total{result}` (13.1.13: `found`, `missed`, `limited`, `blocked`, `update`),
   `hub_previews_total{result}`,
   `hub_knocks_total{result}`, `hub_out_bytes_total{class}`, `hub_out_projected_bytes_month`,
   `hub_throttled_total{class}`, `hub_clients_blocked`, `hub_temp_blocks_total`, `hub_cutback`,
@@ -747,4 +803,5 @@ hour; a blocked client gets an empty 429 and the connection closed.
   `hub_blocklist_ips`.
 - Privacy: no response holds an address (tests check every one); cards hold only the fields above;
   logs hold event names and counts (`control`, `cutback`, `geo_file_unreadable`), never a name,
-  tag, room id, code fingerprint or address. Client keys and countries live in memory only.
+  tag, room id, code fingerprint (room or console) or address. `hub_out_bytes_total` has a
+  `console` class for `/consoles/find` answers. Client keys and countries live in memory only.

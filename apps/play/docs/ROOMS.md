@@ -10,7 +10,7 @@ departs from the designs (the Play Rooms design, 2026-11-28, and the integration
 
 - **Home** (role-aware): the best next step first — back to a game this PS5 was in (kept 5 minutes,
   `resume.txt`), a friend's room open (the hub's `/rooms/status`, at its `every_s` pace), a pushed
-  invite, a game nearby, Play again — then Join a friend's game, Host from this PS5, Settings,
+  invite, a game nearby, Play again — then Join a room, Host from this PS5, Settings,
   Thanks & Support, Close. Footer: the PS5Upload this PS5 knows and the version.
 - **Join** (the Join list, laid out as the website's Rooms page): two tabs beside the title,
   Public and Private (L2/R2; the one last on show is kept in the settings, `rooms_tab=private`;
@@ -50,13 +50,17 @@ departs from the designs (the Play Rooms design, 2026-11-28, and the integration
   another name. Wrong password: "Wrong password. N tries left." and ✕ types it again.
 - **In game**: chat lines bottom-left (the last 3, fading after 6 s, links spelled with "·", rude
   words hidden in quick-only rooms by default), unread count and the mic's state top-right, who is
-  talking top-left. **Room menu**: hold OPTIONS + TOUCHPAD, then △ (△ never reaches the game, and
-  no PS press follows): your ping and the host's PS5 link, 16 quick messages, Type a message, My
+  talking top-left. **Chat**: TOUCHPAD + △ opens it over the game (the last lines, scrolling back
+  through the engine's 50, a row of quick messages, the keyboard: ✕ types, R2 sends, ○ closes; the
+  game gets nothing while it is open). **Mic**: TOUCHPAD + L1 on/off; hold TOUCHPAD + R1 to talk.
+  How I talk: "Mic on/off" (speech only goes, through the voice gate: never silence) or "Push to
+  talk". **Room menu**: TOUCHPAD + □, or hold OPTIONS + TOUCHPAD, then △ (none of a shortcut's
+  buttons reach the game, and no PS press follows): your ping and the host's PS5 link, 16 quick messages, Type a message, My
   mic, How I talk, game sound while others talk, Show chat, each person (←/→ volume, □ mute for
   you, △ Tell the host), Rules & responsibility, Leave room. While it is open the game gets
   "nothing pressed".
 - **Host** (L1/R1 tabs): My room (the room's line and listing, your PS5 link, asks with source,
-  tag, password ✓ and the round trip, players with bars, room settings: who can see it,
+  tag, password ✓ and the round trip, players with bars, **Chat** (the room's chat as its host, from the doc's `room.chat_log`: read, quick messages, type), room settings: who can see it,
   password, size, approvals, chat, voice, new players muted, mute all, lock, blocked, name; New
   invite code; Close room), Remote Play, This PS5. Rows are kept by identity, so a new ask never
   moves the cursor. Ending or loosening actions (close, wider visibility, removing the password,
@@ -106,6 +110,18 @@ departs from the designs (the Play Rooms design, 2026-11-28, and the integration
 - Playback: each speaker (by `sid`) through its own jitter buffer (40–100 ms) and Opus decoder at
   48 kHz, mixed into the game's sound, which dips by "a little" (−6 dB) or "more" (−12 dB) while
   someone talks (50 ms down, 400 ms back). Volume 0–200 % and mute per person, this PS5 only.
+- **The host's own voice on the TV** (13.1.13, `room_overlay.cpp` `host_voice_frame`): on a hosting
+  screen of an open room whose voice is on, with a PS5Upload whose doc says
+  `remote_play.host_voice`, the companion socket asks `{"voice_link": {"on": true, "notice"}}`
+  and from then on carries what a host page's Remote Play socket does: the room's bundles in
+  (played over the menu's sound: `sound::voices_alone`), `voice`/`comms`/`muted`/`comms_refused`
+  (read with `rooms::parse_room_push`), `{"room_mic": …}` and the mic's frames out (voice_io's
+  `set_host`: the same capture thread, gate and rules as a guest's). My room has **My mic**,
+  **How I talk** and a row per person (←/→ volume, □ mute for this TV); TOUCHPAD + L1 and hold
+  TOUCHPAD + R1 work on the host screens. One host voice at a time: the engine hears the last of
+  the host's devices to turn the mic on (`mic_from`); when PS5Upload on the computer takes it, the
+  TV's mic goes off with a note. A game started on this PS5 closes the app (docs/PHASE0.md), and
+  the voice with it: this is for the time Play is open. Not tested on a PS5 yet.
 
 ## Wire (as the engines merged into play-13 speak it)
 
@@ -175,7 +191,16 @@ room's card.
    "started", "user"}`, then `{"hosting": {"req", "stage": "passcode" | "room" | "open" |
    "failed", "error"?}}` (`error`: the start's end code such as `asleep`, `rp_off`, `in_use`, or
    `timeout`, `old_helper`, `unreachable`). The doc's `remote_play` has `users: [{name, chosen}]`
-   and `host: true`.
+   and `host: true`. **Giving a player a PS5 user** (13.1.11; picking on the TV is off): a
+   waiting player's row in My room offers "Choose a user" (✕), a list with the desktop's rules
+   (`assign_list.hpp`: never the host's own user, in use shown with who has it, signed out
+   greyed, last time's user first, nothing given before ✕; no free user: "Move to viewers" when
+   they may watch). `{"users": {}}` has the PS5's users read again; `{"assign": {"id", "user"}}`
+   gives one, with `POST /api/join/assign`'s checks and refusals (`signed_out`, `in_use`,
+   `host_user`, `host_unknown`, `not_waiting`). The doc's `together.ps5_users` (`{users: [{id,
+   name, signed_in, foreground}], host: {id, name, chosen}}`, null before read; absent from an
+   older PS5Upload, which is sent neither intent) and each player's `user`, `wait_profile`,
+   `wait_why`, `user_gone`, `last_user`, `stream_seat`.
 5. **Many controllers**: a seat's hello has `"media": false` and `"group": "<first player's
    token>"`; `{"release": 1}` frees the first player's place while the others play on.
 6. **Discovery** answers `you: {known, streaming, paired, name}`; `joined` names the host's
@@ -194,7 +219,7 @@ room's card.
   taken, chat before/after the notice, history, ids, voice up/down, groups, the hub list with a
   429, friends' rooms, Details with a measured round trip, room controls from the TV, helper
   grants and intent, Host a room (one `host` intent with the other paired user, its progress, a
-  refusal).
+  refusal), Choose a user (the users read, the list, `assign` by id, a refusal).
 - `make -C apps/play shots`: every new screen (`rooms`, `rooms-card`, `rooms-locked`,
   `rooms-empty`, `rooms-reopened`, `rooms-details`, `rooms-filter`, `rooms-filter-close`,
   `ps5-public-sorted`, `ps5-tab-switch`, `ps5-private`, `ps5-private-empty`, `ps5-private-totals`,

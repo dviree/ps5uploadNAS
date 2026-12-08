@@ -2,7 +2,10 @@
 //   play-cli discover
 //   play-cli join ADDR PORT [CODE] [--seconds N] [--dump FILE] [--leave-after N]
 //   play-cli companion ADDR PORT [TOKEN] [--pair] [--seconds N] [--invite] [--allow-first]
+//                     [--host-voice N] (the host's voice on the TV: N frames sent, the room's heard)
 //                     [--host-room]   (Host a room: Remote Play and the room in one go)
+//                     [--assign-first] (the first player waiting for a PS5 user gets one: first the
+//                                       user they are refused, then the list's preselected one)
 //   play-cli room HUB_URL SECRET_FILE [--seconds N] [--invites N]
 //   play-cli handoff HUB_URL SECRET_FILE [--own PORT] [--hub URL] [--seconds N]   (an invite from the phone, played)
 //   play-cli again ADDR PORT PASS [--link ROOM,FP,KEY] [--own PORT] [--hub URL] [--no-direct] [--seconds N]
@@ -17,6 +20,7 @@
 // The same guest and companion code as the console's; pictures and sound are counted (and the
 // pictures optionally written out as an Annex-B file to check with ffmpeg).
 // SPDX-License-Identifier: GPL-3.0-or-later
+#include "../src/app/assign_list.hpp"
 #include "../src/app/companion.hpp"
 #include "../src/app/guest.hpp"
 #include "../src/app/helper.hpp"
@@ -27,6 +31,7 @@
 #include "../src/core/proto.hpp"
 #include "../src/app/waiting_room.hpp"
 
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -424,12 +429,20 @@ void on_token(const char *addr, std::uint16_t port, const char *token, void *)
         }
 }
 
+std::atomic<unsigned> host_heard{0}, host_speakers{0};
+void count_host_voice(std::uint8_t speaker, std::uint16_t, const std::uint8_t *, std::size_t) noexcept
+{
+    host_heard.fetch_add(1);
+    host_speakers.fetch_or(1u << (speaker & 31));
+}
+
 int companion(int argc, char **argv)
 {
     if (argc < 4)
         return 2;
     const char *token = argc > 4 && argv[4][0] != '-' ? argv[4] : "";
     static Companion c(big, sizeof big);
+    c.set_voice_out(count_host_voice);
     c.set_hello(arg_str(argc, argv, "--grant") ? arg_str(argc, argv, "--grant") : "",
                 arg_str(argc, argv, "--app-id") ? arg_str(argc, argv, "--app-id") : "");
     c.start(argv[2], static_cast<std::uint16_t>(std::atoi(argv[3])), token, "13.0.0", on_token, nullptr);
@@ -445,6 +458,17 @@ int companion(int argc, char **argv)
     // "Host a room" (13.0.10): friends, 2 playing, 1 watching, a password, as the second user
     const bool host_room = has(argc, argv, "--host-room");
     bool sent_host = false;
+    // Choose a user (13.1.11): the users read, then the host's own (refused), then the list's own
+    const bool assign_first = has(argc, argv, "--assign-first");
+    int assign_step = 0;
+    // Quick Play (13.1.12): each player's pick said; then take back the chooser's controller, give
+    // the stopped one's back, a new turn for one that ran out, and every controller back at once
+    const bool quick_play = has(argc, argv, "--quick-play");
+    int qp_step = 0;
+    // The host's voice on the TV (13.1.13): the voice link with the notice, the mic on, N frames.
+    int host_voice = arg_int(argc, argv, "--host-voice", 0);
+    bool voice_asked = false, voice_mic = false;
+    std::uint16_t hv_seq = 0;
     char host_stage[48] = {};
     bool sent_ready = false;
     bool sent_room = false;
@@ -469,6 +493,24 @@ int companion(int argc, char **argv)
             c.unblock("9C11");
             c.allow_group(7);
             c.chat_quick(5, 1);
+        }
+        if (host_voice > 0 && v.phase == CompanionView::paired && v.doc.host_voice)
+        {
+            if (!voice_asked)
+                voice_asked = c.voice_link(true, 1);
+            else if (!voice_mic)
+                voice_mic = c.room_mic("on");
+            else if (std::strcmp(c.talk().mic_from, "tv") == 0)
+            {
+                // a 20 ms frame of stand-in Opus (the engine forwards bytes, it never decodes)
+                std::uint8_t op[32];
+                for (int i = 0; i < 32; ++i)
+                    op[i] = static_cast<std::uint8_t>(hv_seq + i);
+                if (c.send_voice(hv_seq, 170, op, sizeof op))
+                    ++hv_seq;
+                if (--host_voice == 0)
+                    std::printf("host_voice sent=%u\n", static_cast<unsigned>(hv_seq));
+            }
         }
         if (host_room && !sent_host && v.phase == CompanionView::paired && v.doc.can_host)
         {
@@ -559,10 +601,67 @@ int companion(int argc, char **argv)
                 c.its_me(d.asks[0].id);
             if (ready && !sent_ready && d.n_guests > 0)
                 sent_ready = c.ready_check();
+            for (int i = 0; quick_play && i < d.n_guests; ++i)
+                std::printf("pick player=%d id=%lld pick=%s queue=%d quick=%d user=%s host_picks=%d\n", d.guests[i].player,
+                            d.guests[i].id, d.guests[i].pick[0] ? d.guests[i].pick : "-", d.guests[i].queue_pos,
+                            d.guests[i].picked_quick, d.guests[i].picked_name[0] ? d.guests[i].picked_name : "-",
+                            d.guests[i].host_picks);
+            if (quick_play && d.host_fix)
+                std::printf("host_fix user=%s\n", d.host_fix_user[0] ? d.host_fix_user : "-");
+            static std::uint32_t qp_rev = 0;
+            if (quick_play && d.n_guests && qp_step < 4 && d.rev != qp_rev)
+            {
+                qp_rev = d.rev;
+                // one intent per status: the answer and the new picks come back before the next
+                const long long take = d.guests[0].id;
+                long long other = 0;
+                for (int i = 0; i < d.n_guests; ++i)
+                    if (!std::strcmp(d.guests[i].pick, "stopped") || !std::strcmp(d.guests[i].pick, "timed_out"))
+                        other = d.guests[i].id;
+                const bool sent = qp_step == 0   ? c.take_back(take)
+                                  : qp_step == 1 ? c.give_back(other)
+                                  : qp_step == 2 ? c.retry_pick(other)
+                                                 : c.take_back_all();
+                if (sent)
+                    ++qp_step;
+            }
+            for (int i = 0; assign_first && i < d.n_guests; ++i)
+            {
+                const auto &g = d.guests[i];
+                const assign::Need need = assign::need(d, g);
+                if (need != assign::Need::none)
+                    std::printf("assign_need player=%d need=%d users=%d\n", g.player, static_cast<int>(need), d.n_users);
+                else if (g.user)
+                    std::printf("assign_plays_as player=%d user=%s\n", g.player, g.user_name);
+                if (need != assign::Need::choose)
+                    continue;
+                if (assign_step == 0)
+                    assign_step = c.read_users() ? 1 : 0;
+                else if (assign_step == 1 && d.n_users >= 0)
+                {
+                    assign::Option o[16];
+                    const int n = assign::options(d, g, o, 16);
+                    const int at = assign::preselect(o, n, g);
+                    for (int k = 0; k < n; ++k)
+                        std::printf("assign_option %s why=%d%s\n", o[k].name, static_cast<int>(o[k].why), k == at ? " first" : "");
+                    // the host's own user is not in the list; asked anyway, PS5Upload refuses it
+                    c.assign(g.id, d.host_user);
+                    if (at >= 0)
+                        c.assign(g.id, o[at].id);
+                    assign_step = 2;
+                }
+                break;
+            }
         }
         if (v.phase == CompanionView::failed)
             break;
         net::sleep_ms(50);
+    }
+    if (voice_asked)
+    {
+        const Companion::Talk t = c.talk();
+        std::printf("host_talk link=1 mic_from=%s people=%d out=%u heard=%u speakers=%x\n", t.mic_from[0] ? t.mic_from : "-",
+                    t.st.n_people, t.frames_out, host_heard.load(), host_speakers.load());
     }
     c.stop_and_wait(); // "app closed" goes out before the process ends
     return 0;
@@ -640,6 +739,7 @@ int room(int argc, char **argv)
     int invites = 0;
     const std::uint64_t t0 = net::now_us();
     int state = -1;
+    char code[8] = {};
     while (net::now_us() - t0 < static_cast<std::uint64_t>(seconds) * 1000000 && (!want || invites < want))
     {
         const auto v = r.view();
@@ -650,6 +750,13 @@ int room(int argc, char **argv)
             std::fflush(stdout);
             state = v.state;
         }
+        // the console code on the TV (13.1.13): each new one the hub took
+        if (std::strcmp(v.code, code))
+        {
+            std::memcpy(code, v.code, sizeof code);
+            std::printf("code %s show=%s\n", code[0] ? code : "-", v.code_show[0] ? v.code_show : "-");
+            std::fflush(stdout);
+        }
         invite::Invite inv;
         while (r.take(inv))
         {
@@ -657,8 +764,9 @@ int room(int argc, char **argv)
             if (inv.n_routes)
                 std::printf(" route=%s:%u path=%s", inv.routes[0].dial_addr, inv.routes[0].dial_port,
                             inv.routes[0].path);
-            std::printf(" from_tv=%d internet=%d viewer=%d watch_ok=%d\n", inv.nonce[0] != 0, inv.internet, inv.viewer,
-                        inv.watch_ok);
+            std::printf(" from_tv=%d internet=%d viewer=%d watch_ok=%d code=%s pw=%d lobby=%s\n", inv.nonce[0] != 0,
+                        inv.internet, inv.viewer, inv.watch_ok, inv.code[0] ? inv.code : "-", inv.password[0] != 0,
+                        inv.lobby[0] ? inv.lobby : "-");
             std::fflush(stdout);
             ++invites;
         }

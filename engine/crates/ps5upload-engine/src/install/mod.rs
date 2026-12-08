@@ -362,6 +362,15 @@ pub const PLAIN_PATH_CONTENT_WAIT: std::time::Duration = std::time::Duration::fr
 pub const PLAIN_PATH_NO_CONTENT_HINT: &str = "The PS5 accepted the package by file path, but no game content appeared on any drive, so it is not installed. If a tile for it shows on the home screen, delete it there. The package was kept: let the PS5 reach this computer and use Stream & install, or install it on the console from Settings > System > Debug Settings > Game > Package Installer.";
 
 /// What the user reads when the last resort was refused too.
+/// A streamed link whose server stopped answering or refused a part (`at`, a byte offset): the
+/// PS5 only saw a response cut short and stopped with `code` (#1154).
+pub fn link_source_failed_hint(at: u64, code: u32) -> String {
+    format!(
+        "The download link's server stopped answering at {:.1} GB (it refused that part of the file), so the PS5 stopped (0x{code:08X}). Nothing on the PS5 changed. Try again later, or send the link straight to the PS5 instead of streaming it through this computer.",
+        at as f64 / 1e9
+    )
+}
+
 pub fn path_fallback_refused_hint(code: u32) -> String {
     format!(
         "The PS5 could not reach this computer to fetch the package, and it also refused the copy on its own storage by file path (0x{code:08X}). Nothing was changed and the package was kept. Either let the PS5 reach this computer (allow ps5upload through the firewall, same network, Proxy Server set to Do Not Use) and use Stream & install, or install it on the console from Settings > System > Debug Settings > Game > Package Installer."
@@ -1599,6 +1608,15 @@ pub async fn install_handler(
                 .into_response();
         }
     }
+    // A home-screen restore finishes (uninstall, put-back) after its install slot is free: no
+    // other install starts on the console until it has ended.
+    if crate::title_restore_api::console_busy(&req.ps5_addr) {
+        return (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({"ok":false,"error":"busy","reason":"restore_running"})),
+        )
+            .into_response();
+    }
     let job = match state.jobs.begin(&req.ps5_addr) {
         Ok(j) => j,
         Err(active) => {
@@ -1707,14 +1725,22 @@ async fn unless_stopped<T>(
 
 /// One call to the installer daemon, which may take as long as its 15-minute timeout to answer.
 /// The user stopping the job answers it with an error at once; `ended_by_stop` then ends the job.
+/// Sony's call keeps running on the PS5 after a stop, so it is followed to its end
+/// (`follow_abandoned`, as `hand_over_url` does): the console's next install waits for it
+/// instead of queueing silently behind it on the daemon.
 async fn install_call(
     state: &PkgInstallStateHandle,
     job: &str,
+    ip: &str,
     call: impl FnOnce() -> Result<ic::InstallReply, String> + Send + 'static,
 ) -> Result<ic::InstallReply, String> {
-    match unless_stopped(state, job, tokio::task::spawn_blocking(call)).await {
+    let mut handle = tokio::task::spawn_blocking(call);
+    match unless_stopped(state, job, &mut handle).await {
         Some(r) => r.unwrap_or_else(|e| Err(format!("install task failed: {e}"))),
-        None => Err("stopped by the user".into()),
+        None => {
+            follow_abandoned(state, ip, handle);
+            Err("stopped by the user".into())
+        }
     }
 }
 
@@ -2193,7 +2219,7 @@ async fn run_install(state: PkgInstallStateHandle, job: String, mut req: Install
                         hint: None,
                     })
                 } else {
-                    install_call(&state, &job, move || ic::install_path(&i, &p, &h)).await
+                    install_call(&state, &job, &ip, move || ic::install_path(&i, &p, &h)).await
                 };
                 // The console refused its own copy (see STAGED_ROUTE_REFUSALS;
                 // not expected on FW 13.60 since daemon 1.3.9). Try once more
@@ -2298,7 +2324,10 @@ async fn run_install(state: PkgInstallStateHandle, job: String, mut req: Install
                         hint: None,
                     })
                 } else {
-                    install_call(&state, &job, move || ic::install_url(&i, &final_url, &h)).await
+                    install_call(&state, &job, &ip, move || {
+                        ic::install_url(&i, &final_url, &h)
+                    })
+                    .await
                 };
                 // The console refused the link as its own server serves it
                 // (once put down to a missing Last-Modified; on FW 13.60 the
@@ -2492,7 +2521,10 @@ async fn run_install(state: PkgInstallStateHandle, job: String, mut req: Install
                 crate::pkg_install::release_serve_session(&state.sessions, &sid);
             }
             let (i, p, h) = (ip.clone(), path.clone(), hint_name.clone());
-            reply = install_call(&state, &job, move || ic::install_path_plain(&i, &p, &h)).await;
+            reply = install_call(&state, &job, &ip, move || {
+                ic::install_path_plain(&i, &p, &h)
+            })
+            .await;
             if ended_by_stop(&state, &job, &req, started, None).await {
                 return;
             }
@@ -2534,6 +2566,20 @@ async fn run_install(state: PkgInstallStateHandle, job: String, mut req: Install
         "install",
         "{tag}: the installer daemon answered after {deliver_ms} ms on route {route:?} (plain path {via_plain_path}): {reply:?}"
     );
+    // How long the PS5 prepared a streamed package and where that time went (#1098), at info so
+    // a bug report always has it.
+    if let (Ok(ic::InstallReply::Accepted { .. }), Some(sid)) = (&reply, &session_id) {
+        crate::log_at!(
+            Info,
+            "install",
+            "{tag}: {}",
+            serve_log::prepare_line(
+                deliver_started,
+                std::time::Instant::now(),
+                state.serve_log.pace(sid),
+            )
+        );
+    }
     let (accepted, code, hint) = match &reply {
         Ok(ic::InstallReply::Accepted { .. }) => (true, 0u32, None),
         Ok(ic::InstallReply::Busy { job: j }) => (
@@ -2590,6 +2636,11 @@ async fn run_install(state: PkgInstallStateHandle, job: String, mut req: Install
             let s = state.sessions.lock().unwrap_or_else(|e| e.into_inner());
             s.get(sid).map(|x| (x.bytes_served, x.total_size))
         });
+        // A read from the link failed before the refusal: its server is why (#1154).
+        let source_failed = session_id.as_ref().and_then(|sid| {
+            let s = state.sessions.lock().unwrap_or_else(|e| e.into_inner());
+            s.get(sid).and_then(|x| x.source_failed_at)
+        });
         let never_fetched = fetched.is_some_and(|(served, _)| served == 0);
         let net_diag = if never_fetched && is_network_class(code) {
             match served_from.as_deref() {
@@ -2599,7 +2650,9 @@ async fn run_install(state: PkgInstallStateHandle, job: String, mut req: Install
         } else {
             None
         };
-        let hint = if via_plain_path {
+        let hint = if let Some(at) = source_failed {
+            Some(link_source_failed_hint(at, code))
+        } else if via_plain_path {
             Some(path_fallback_refused_hint(code))
         } else if never_fetched && is_network_class(code) {
             Some(stream_unreachable_hint(
@@ -2889,8 +2942,10 @@ async fn run_install(state: PkgInstallStateHandle, job: String, mut req: Install
                     crate::pkg_install::release_serve_session(&state.sessions, sid);
                 }
                 let (i, p, h) = (ip.clone(), path.clone(), hint_name.clone());
-                let r =
-                    install_call(&state, &job, move || ic::install_path_plain(&i, &p, &h)).await;
+                let r = install_call(&state, &job, &ip, move || {
+                    ic::install_path_plain(&i, &p, &h)
+                })
+                .await;
                 if ended_by_stop(&state, &job, &req, started, None).await {
                     return;
                 }
@@ -4031,7 +4086,7 @@ mod tests {
     #[test]
     fn a_link_in_stream_mode_goes_through_this_engine() {
         let mut req: InstallRequest = serde_json::from_str(
-            r#"{"addr":"192.168.86.99","source":{"url":"https://example.invalid/releases/download/v13.0.21/PS5Upload-Play-FAKE99261-13.0.21.pkg"},"mode":"stream","display_name":"PS5Upload Play 13.0.21"}"#,
+            r#"{"addr":"192.168.86.99","source":{"url":"https://example.invalid/releases/download/v13.0.21/PS5Upload-Play-PS5-FAKE99261-13.0.21.pkg"},"mode":"stream","display_name":"PS5Upload Play 13.0.21"}"#,
         )
         .expect("parse");
         assert!(!req.options.proxy_link);
@@ -5236,6 +5291,14 @@ mod tests {
     }
 
     #[test]
+    fn a_link_that_stopped_answering_is_named_with_where() {
+        let h = link_source_failed_hint(216_162_500_608, 0x80B2_2500);
+        assert!(h.contains("216.2 GB"), "{h}");
+        assert!(h.contains("0x80B22500"), "{h}");
+        assert!(h.contains("send the link straight to the PS5"), "{h}");
+    }
+
+    #[test]
     fn the_unverified_hint_says_which_of_the_two_it_is() {
         assert!(unverified_hint(true, 300_000).contains("after 300 s"));
         assert!(unverified_hint(false, 0).contains("Downloads"));
@@ -5278,7 +5341,7 @@ mod tests {
         let call = {
             let (state, job) = (state.clone(), job.clone());
             tokio::spawn(async move {
-                install_call(&state, &job, move || {
+                install_call(&state, &job, "10.0.0.3", move || {
                     let _ = gate.recv();
                     Ok(ic::InstallReply::BadPath)
                 })
@@ -5292,7 +5355,16 @@ mod tests {
             .expect("the stop ends the wait")
             .unwrap();
         assert!(answer.unwrap_err().contains("stopped"));
+        // Sony's call is still running on the PS5: the console's next install waits for it.
+        assert!(state.abandoned.pending("10.0.0.3"));
         let _ = release.send(());
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            state.abandoned.settled("10.0.0.3"),
+        )
+        .await
+        .expect("followed to its end once the call returns");
+        assert!(!state.abandoned.pending("10.0.0.3"));
     }
 
     #[tokio::test]

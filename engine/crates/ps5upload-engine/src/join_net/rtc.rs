@@ -1014,9 +1014,26 @@ pub(crate) fn local_ips() -> Vec<IpAddr> {
         .into_iter()
         .map(IpAddr::V6),
     );
-    v.sort_by_key(|ip| (reach_rank(*ip), ip.is_ipv6(), *ip));
-    v.dedup();
+    order_ips(&mut v, default_v4());
     v
+}
+
+/// The IPv4 address this computer sends from to reach the internet (the default route's), when
+/// it has one. A UDP connect sends nothing; it only picks the route.
+fn default_v4() -> Option<IpAddr> {
+    let s = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok()?;
+    s.connect((Ipv4Addr::new(1, 1, 1, 1), 53)).ok()?;
+    let ip = s.local_addr().ok()?.ip();
+    (!ip.is_unspecified()).then_some(ip)
+}
+
+/// Best first ([`reach_rank`]), and within the home network the default route's address before
+/// the others: a computer with a virtual adapter (WSL, Hyper-V, Docker, a VM) has more private
+/// addresses, and one that sorts before the real network card (172.x before 192.168.x) sent the
+/// connection check's STUN and router requests where nothing answers (#1146).
+pub(crate) fn order_ips(v: &mut Vec<IpAddr>, default_v4: Option<IpAddr>) {
+    v.sort_by_key(|ip| (reach_rank(*ip), ip.is_ipv6(), Some(*ip) != default_v4, *ip));
+    v.dedup();
 }
 
 /// The most IPv6 addresses taken from one interface (a computer keeps several temporary ones while
@@ -1712,7 +1729,10 @@ impl Driver {
             }
             Cmd::Video(id, b) => {
                 if let Some(p) = self.peers.iter_mut().find(|p| p.id == id) {
-                    to_track(p, &b, Instant::now());
+                    p.flow.media.fetch_sub(b.len(), Ordering::Relaxed);
+                    if past_video_gap(p, &b) {
+                        to_track(p, &b, Instant::now());
+                    }
                 }
             }
             Cmd::AudioOn(id) => {
@@ -1727,11 +1747,13 @@ impl Driver {
             }
             Cmd::Audio(id, b) => {
                 if let Some(p) = self.peers.iter_mut().find(|p| p.id == id) {
+                    p.flow.media.fetch_sub(b.len(), Ordering::Relaxed);
                     to_audio(p, &b, Instant::now());
                 }
             }
             Cmd::Voice(id, b) => {
                 if let Some(p) = self.peers.iter_mut().find(|p| p.id == id) {
+                    p.flow.media.fetch_sub(b.len(), Ordering::Relaxed);
                     to_voice(p, &b);
                 }
             }
@@ -2618,6 +2640,31 @@ fn to_track(p: &mut Peer, b: &[u8], now: Instant) {
     }
 }
 
+/// Whether a video message goes on to the track after pictures were dropped at the media queue's
+/// cap ([`super::MEDIA_QUEUE_MAX`]): none is, until a keyframe; the keyframe is asked for once.
+fn past_video_gap(p: &mut Peer, b: &[u8]) -> bool {
+    let gap = p.flow.video_gap.load(Ordering::Relaxed);
+    if gap == 0 || b.first() != Some(&1) {
+        return true;
+    }
+    let hevc = p.video.as_ref().is_some_and(|v| v.hevc);
+    if crate::rp_stream_api::is_keyframe(&b[1..], hevc) {
+        // A drop after this keyframe was queued sets the gap again, and is not lost here.
+        let _ = p
+            .flow
+            .video_gap
+            .compare_exchange(gap, 0, Ordering::Relaxed, Ordering::Relaxed);
+        return true;
+    }
+    if gap == 1 {
+        p.flow.video_gap.store(2, Ordering::Relaxed);
+        if let Some(tx) = &p.to_session {
+            let _ = tx.try_send(Message::Text(r#"{"keyframe":true}"#.into()));
+        }
+    }
+    false
+}
+
 /// The track's queue into str0m's as it takes them ([`Catchup::pump`]): the counts, the log line
 /// when the guest fell behind, and the keyframe ask.
 fn pump_track(p: &mut Peer, now: Instant) {
@@ -2667,7 +2714,7 @@ fn pump_track(p: &mut Peer, now: Instant) {
 
 /// One of the session's sound messages onto the audio track: the header sets the frame length,
 /// a frame goes out at its own index's time (a lost one leaves its gap, which the browser
-/// conceals).
+/// conceals; a late one is dropped).
 fn to_audio(p: &mut Peer, b: &[u8], now: Instant) {
     let Some(a) = p.audio.as_mut().filter(|a| a.on) else {
         return;
@@ -2680,11 +2727,10 @@ fn to_audio(p: &mut Peer, b: &[u8], now: Instant) {
         }
         Some(4) if b.len() > 3 => {
             let idx = u16::from_be_bytes([b[1], b[2]]);
-            a.count = match a.last {
-                None => 0,
-                // Forward by the wrapped difference (a late one far behind starts over there).
-                Some(l) => a.count.wrapping_add(idx.wrapping_sub(l) as u64),
+            let Some(count) = audio_count(a.last, a.count, idx) else {
+                return;
             };
+            a.count = count;
             a.last = Some(idx);
             let t = MediaTime::new(a.count.wrapping_mul(a.ticks), Frequency::FORTY_EIGHT_KHZ);
             let (mid, pt) = (a.mid, a.pt);
@@ -2693,6 +2739,25 @@ fn to_audio(p: &mut Peer, b: &[u8], now: Instant) {
             }
         }
         _ => {}
+    }
+}
+
+/// The frame count a sound frame with index `idx` goes out at, after the last one sent (`last`,
+/// at `count`), or `None` to drop it. A frame at or behind the last one (wrap-aware: up to half
+/// the u16 range back) is late, such as one recovered by FEC after a newer frame went out or one
+/// that arrived out of order. Its time has passed, so it is dropped; counting it forward by the
+/// wrapped difference jumped the clock about 65535 frames (~11 minutes) for every loss.
+fn audio_count(last: Option<u16>, count: u64, idx: u16) -> Option<u64> {
+    match last {
+        None => Some(0),
+        Some(l) => {
+            let d = idx.wrapping_sub(l);
+            if d == 0 || d >= 0x8000 {
+                None
+            } else {
+                Some(count.wrapping_add(d as u64))
+            }
+        }
     }
 }
 
@@ -2892,6 +2957,27 @@ pub(crate) use track_bench::{hold_room, release_room};
 #[cfg(test)]
 mod track_tests {
     use super::*;
+
+    #[test]
+    fn the_default_route_address_comes_first_on_the_home_network() {
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        // Ethernet, WSL's virtual adapter, Tailscale: the WSL one sorted first by address (#1146).
+        let mut v = vec![ip("192.168.1.20"), ip("172.24.16.1"), ip("100.101.1.2")];
+        order_ips(&mut v, Some(ip("192.168.1.20")));
+        assert_eq!(
+            v,
+            vec![ip("192.168.1.20"), ip("172.24.16.1"), ip("100.101.1.2")]
+        );
+        // No default route known: by address, as before.
+        order_ips(&mut v, None);
+        assert_eq!(
+            v,
+            vec![ip("172.24.16.1"), ip("192.168.1.20"), ip("100.101.1.2")]
+        );
+        // A tailnet default route (an exit node) does not put the tailnet first.
+        order_ips(&mut v, Some(ip("100.101.1.2")));
+        assert_eq!(v[2], ip("100.101.1.2"));
+    }
 
     /// A guest that pings and never reads: one pong waits, the latest ping's, behind what was
     /// there already.
@@ -3191,6 +3277,23 @@ mod track_tests {
         t.on = false;
         t.estimate(1_000, t0);
         assert!(!t.slow(t0 + Duration::from_secs(20)), "not on the track");
+    }
+
+    #[test]
+    fn a_late_sound_frame_is_dropped_and_does_not_leap_the_clock() {
+        // The first frame starts the count at 0.
+        assert_eq!(super::audio_count(None, 0, 100), Some(0));
+        // The next frame steps by one; a gap steps over the lost frames.
+        assert_eq!(super::audio_count(Some(100), 0, 101), Some(1));
+        assert_eq!(super::audio_count(Some(101), 1, 104), Some(4));
+        // A frame recovered by FEC after a newer one went out is late: dropped, not 65535 ahead.
+        assert_eq!(super::audio_count(Some(101), 1, 100), None);
+        // A repeat of the last frame is dropped too.
+        assert_eq!(super::audio_count(Some(101), 1, 101), None);
+        // The index wraps: 65535 then 0 is one step forward.
+        assert_eq!(super::audio_count(Some(65535), 7, 0), Some(8));
+        // Late across the wrap: 0 sent, then 65535 arrives.
+        assert_eq!(super::audio_count(Some(0), 8, 65535), None);
     }
 
     #[test]

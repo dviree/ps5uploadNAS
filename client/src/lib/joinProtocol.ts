@@ -121,6 +121,35 @@ export function netFailure(e: { code?: number; reason?: string } | null | undefi
   return NET_WHYS.includes(w) ? w : null;
 }
 
+/** Where a guest is with their controller (engine `pick`). */
+export type GuestPick =
+  | "picking"
+  | "queued"
+  | "playing"
+  | "user"
+  | "waiting_user"
+  | "host_pick"
+  | "taken_user"
+  | "stopped"
+  | "taken_back"
+  | "timed_out"
+  | "stream_seat"
+  | null;
+
+const GUEST_PICKS: ReadonlySet<string> = new Set([
+  "picking",
+  "queued",
+  "playing",
+  "user",
+  "waiting_user",
+  "host_pick",
+  "taken_user",
+  "stopped",
+  "taken_back",
+  "timed_out",
+  "stream_seat",
+]);
+
 /** What a guest is doing on the host's console, as the host's engine sees it. */
 export type GuestState = "asking" | "picking_user" | "playing" | "reconnecting" | "left";
 
@@ -149,9 +178,26 @@ export interface JoinStatus {
   tookHost: boolean;
   /** The PS5 keeps refusing their controller (#1079): nothing they press reaches the TV. */
   padRefused: boolean;
+  /** Where they are with their controller (the engine's `pick`, the host card's words); null from
+   *  an engine before Quick Play rooms. */
+  pick: GuestPick;
+  /** Their turn to pick, when they wait in line (1: next). */
+  queuePos: number | null;
+  /** They just picked the host's profile: their controller was put back. */
+  hostPick: boolean;
+  /** A free Quick Play guest on the PS5 they may choose (its name), while they pick. */
+  freeGuest: string | null;
   /** Viewers (13.0.8): what this guest is now, when the engine says (null: an older engine). */
   role: "player" | "viewer" | null;
   viewer: ViewerInfo | null;
+  /** This player's PS5 picker ("Who's using this controller?") may be up now; null from an engine
+   *  that doesn't say (the older hints then). */
+  picker: boolean | null;
+  /** The picker's guard: the cursor is on the host's profile (`onHost`), a ✕ there was just held
+   *  back (`blocked`), and the host's name. */
+  pickGuard: { onHost: boolean; blocked: boolean; host: string | null } | null;
+  /** The engine gave them a free PS5 user by itself (no picker). */
+  autoGiven: boolean;
 }
 
 /** A viewer's own state (engine join.rs "Viewers"): watching and hearing with no seat. */
@@ -163,6 +209,13 @@ export interface ViewerInfo {
   talk: boolean;
   /** Their ask for a seat still shows to the host. */
   askedSeat: boolean;
+}
+
+/** `pick_guard` as the engine sends it; null when absent. */
+export function readPickGuard(v: unknown): JoinStatus["pickGuard"] {
+  if (!v || typeof v !== "object") return null;
+  const o = v as Record<string, unknown>;
+  return { onHost: o.on_host === true, blocked: o.blocked === true, host: typeof o.host === "string" && o.host ? o.host.slice(0, 64) : null };
 }
 
 /** `{"viewer": …}` as the engine sends it (a missing or odd one reads as plain watching). */
@@ -257,6 +310,9 @@ export interface VoiceStateMsg {
   frameMs: number;
   speaking: number[];
   people: VoicePerson[];
+  /** The host's own state only: which of the host's devices has the mic (one at a time): this
+   *  computer's host page, PS5Upload Play on the TV, or none. */
+  micFrom: "page" | "tv" | null;
 }
 
 /** `{"comms_refused": …}`. */
@@ -506,6 +562,7 @@ function readValue(v: Record<string, unknown>): ServerMessage | null {
         stepped: o.stepped === true,
         kbps: numOr(o.kbps) ?? 24,
         frameMs: numOr(o.frame_ms) ?? 20,
+        micFrom: o.mic_from === "tv" || o.mic_from === "page" ? o.mic_from : null,
         speaking: Array.isArray(o.speaking) ? o.speaking.filter((x): x is number => typeof x === "number") : [],
         people: (Array.isArray(o.people) ? o.people : [])
           .filter((p): p is Record<string, unknown> => !!p && typeof p === "object" && typeof p.sid === "number")
@@ -552,8 +609,15 @@ function readValue(v: Record<string, unknown>): ServerMessage | null {
         hostUser: typeof s.host_user === "string" && s.host_user ? s.host_user : null,
         tookHost: s.took_host === true,
         padRefused: s.pad_refused === true,
+        pick: typeof s.pick === "string" && GUEST_PICKS.has(s.pick) ? (s.pick as GuestPick) : null,
+        queuePos: typeof s.queue_pos === "number" ? s.queue_pos : null,
+        hostPick: s.host_pick === true,
+        freeGuest: typeof s.free_guest === "string" && s.free_guest ? s.free_guest : null,
         role: s.role === "viewer" || s.role === "player" ? s.role : null,
         viewer: s.role === "viewer" ? readViewer(s.viewer) : null,
+        picker: typeof s.picker === "boolean" ? s.picker : null,
+        pickGuard: readPickGuard(s.pick_guard),
+        autoGiven: s.auto_given === true,
       },
     };
   }
@@ -664,11 +728,15 @@ export function parseInternetFragment(hash: string): InternetInvite | null {
  *  its hub room, the nonce the TV shows and the hub. */
 export interface Ps5Target {
   room: string;
+  /** The QR code's nonce (the phone in front of this TV); "" for a console found by its code. */
   t: string;
   hub: string;
+  /** The console's key (13.1.13): what the phone seals the hand-off to, so the hub can't read it.
+   *  Absent: an older PS5Upload Play (sent as before). */
+  k?: string;
 }
 
-/** The PS5 in a QR code's fragment (`#ps5=<room>&t=<nonce>&hub=<host[:port]>`), or null. */
+/** The PS5 in a QR code's fragment (`#ps5=<room>&t=<nonce>&hub=<host[:port]>[&k=<key>]`), or null. */
 export function parsePs5Fragment(hash: string): Ps5Target | null {
   const p = new URLSearchParams(hash.replace(/^#/, ""));
   const room = p.get("ps5") ?? "";
@@ -677,7 +745,8 @@ export function parsePs5Fragment(hash: string): Ps5Target | null {
   if (!/^[A-Za-z0-9_-]{22}$/.test(room) || !/^[A-Za-z0-9_-]{8,32}$/.test(t)) return null;
   // The hub as parseInternetFragment takes it.
   if (!/^([A-Za-z0-9.-]{1,253}|\[[0-9A-Fa-f:.]{2,45}\])(:\d{1,5})?$/.test(hub)) return null;
-  return { room, t, hub };
+  const k = p.get("k") ?? "";
+  return { room, t, hub, ...(/^[A-Za-z0-9_-]{40,100}$/.test(k) ? { k } : {}) };
 }
 
 /** A Play Together link a friend shared: `http://<computer>:<port>/join#i=<key>[&n=<name>]`, or

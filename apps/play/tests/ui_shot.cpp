@@ -103,6 +103,8 @@ MicState mic_state() noexcept
 void voice_volume(int, int, bool) noexcept {}
 void voice_duck(int) noexcept {}
 std::uint32_t voice_speaking() noexcept { return 0; }
+void host_voice(Companion *) noexcept {}
+void voice_packet(std::uint8_t, std::uint16_t, const std::uint8_t *, std::size_t) noexcept {}
 int local_pads(LocalPad *out) noexcept
 {
     for (int i = 0; i < kLocalPads; ++i)
@@ -217,7 +219,7 @@ int main(int argc, char **argv)
     f.on = true;
     shot("home", App::Screen::home, f);
     {
-        // "N public rooms open now" under "Join a friend's game" (the hub's list, once a minute)
+        // "N public rooms open now" under "Join a room" (the hub's list, once a minute)
         App::Fake o = f;
         o.rooms.open_now = 5;
         shot("home-rooms-open", App::Screen::home, o);
@@ -225,7 +227,7 @@ int main(int argc, char **argv)
         shot("home-rooms-open-one", App::Screen::home, o);
     }
     {
-        // Back from hosting: on "Host from this PS5" again, not on "Join a friend's game". (No
+        // Back from hosting: on "Host from this PS5" again, not on "Join a room". (No
         // helper and no computer found here: Host opens the computer's list first.)
         std::uint64_t t = 1000000;
         app.fake(App::Screen::home, f);
@@ -249,7 +251,11 @@ int main(int argc, char **argv)
         e.answers[0].info.together = 1;
         e.room.state = WaitingRoom::View::ready;
         std::snprintf(e.room.qr, sizeof e.room.qr, "%s",
-                      "https://ps5upload.phantomptr.com/join/#ps5=QmC7v41CxdU7YX73vWnXjh&t=F3wc41E7TkEaYdwc&hub=hub.phantomptr.com");
+                      "https://ps5upload.phantomptr.com/join/#ps5=QmC7v41CxdU7YX73vWnXjh&t=F3wc41E7TkEaYdwc&hub=hub.phantomptr.com"
+                      "&k=BHuX3LwYrjvLs6Kk3gJ0c0SuhLz9tV7ka6Qe1-lO5pYw3nC9mXfKk8aT2bRq4uVyZx7wE1sDgH0jL5nPq9rStUv");
+        // the console code (13.1.13)
+        std::snprintf(e.room.code, sizeof e.room.code, "%s", "7KM29P");
+        std::snprintf(e.room.code_show, sizeof e.room.code_show, "%s", "7KM-29P");
         shot("home-easy", App::Screen::home, e);
         e.room = WaitingRoom::View{};
         e.room.expired = true;
@@ -304,6 +310,41 @@ int main(int argc, char **argv)
     f.guest.route_changed_us = 0;
     shot("playing-poor", App::Screen::playing, f);
     f.guest.route = -1;
+    // Quick Play (13.1.12): the first time the PS5's picker is theirs, the big "To press PS" card;
+    // after that the reminder with the buttons; a free guest to choose; waiting their turn; the
+    // host's profile picked; the controller taken back; "Your controller here"
+    {
+        App::Fake q = f;
+        std::snprintf(q.guest.pick, sizeof q.guest.pick, "picking");
+        shot("playing-pick-card", App::Screen::playing, q);
+        q.ps_card_done = true;
+        shot("playing-pick-reminder", App::Screen::playing, q);
+        std::snprintf(q.guest.free_guest, sizeof q.guest.free_guest, "Guest 2");
+        shot("playing-pick-free-guest", App::Screen::playing, q);
+        q.guest.free_guest[0] = 0;
+        std::snprintf(q.guest.pick, sizeof q.guest.pick, "queued");
+        q.guest.queue_pos = 2;
+        shot("playing-queued", App::Screen::playing, q);
+        std::snprintf(q.guest.pick, sizeof q.guest.pick, "host_pick");
+        shot("playing-host-pick", App::Screen::playing, q);
+        std::snprintf(q.guest.pick, sizeof q.guest.pick, "taken_back");
+        shot("playing-taken-back", App::Screen::playing, q);
+        q.guest.pick[0] = 0;
+        q.pad_help = true;
+        shot("playing-pad-help", App::Screen::playing, q);
+        // 13.1.13: the PS5's picker may be up: the sheet and the big card give way, the top says
+        // never the host's profile; a ✕ held back there; no name known
+        App::Fake g = f;
+        std::snprintf(g.guest.pick, sizeof g.guest.pick, "picking");
+        g.guest.picker = true;
+        g.pad_help = true;
+        std::snprintf(g.guest.host_user, sizeof g.guest.host_user, "Yun");
+        shot("playing-picker-guard", App::Screen::playing, g);
+        g.guest.guard_blocked = g.guest.guard_on_host = true;
+        shot("playing-picker-blocked", App::Screen::playing, g);
+        g.guest.host_user[0] = 0;
+        shot("playing-picker-blocked-plain", App::Screen::playing, g);
+    }
     f.host.phase = CompanionView::pairing;
     std::snprintf(f.host.pair_display, sizeof f.host.pair_display, "PQR-STU");
     f.host.pair_left_s = 251;
@@ -595,7 +636,7 @@ int main(int argc, char **argv)
         if (app.fake_screen() != App::Screen::rooms || std::strcmp(was, now) != 0 || std::strncmp(was, "card|lobby", 10) != 0)
             return fail("back from Filter: not on the room it was on");
         snap("rooms-back-from-filter");
-        // Back from "Enter a code" (the computer's list, then the code): on "Enter a code" again,
+        // Back from "Enter a code" (the code keyboard): on "Enter a code" again,
         // never on the first public room, where ✕ asks a stranger to join.
         app.fake(App::Screen::rooms, r);
         app.fake_press(proto::pad::kDown, t += 200000); // the first room
@@ -604,8 +645,9 @@ int main(int argc, char **argv)
         if (code_row != 0)
             return fail("↑ from the first room: not on Enter a code");
         app.fake_press(proto::pad::kCross, t += 200000);
-        if (app.fake_screen() != App::Screen::pick)
-            return fail("Enter a code did not open the computer's list");
+        // (straight to the code keyboard since 13.1.10: the hub finds the room from any network)
+        if (app.fake_screen() != App::Screen::code)
+            return fail("Enter a code did not open the code keyboard");
         app.fake_press(proto::pad::kCircle, t += 200000);
         if (app.fake_screen() != App::Screen::rooms || app.fake_sel() != code_row)
             return fail("back from Enter a code: not on Enter a code");
@@ -673,6 +715,11 @@ int main(int argc, char **argv)
     r.overlay = true;
     shot("playing-room-menu", App::Screen::playing, r);
     r.overlay = false;
+    // chat over the game (TOUCHPAD + △), and the host's Chat on the TV
+    r.chat_open = true;
+    shot("playing-chat-open", App::Screen::playing, r);
+    r.chat_open = false;
+    shot("host-chat", App::Screen::host_chat, r);
     // the host's ready check: the banner over the game, then "I'm ready" first in the Room menu
     rs.ready_left_s = 24, rs.ready_asked = true, rs.ready_rev = 1;
     shot("playing-ready", App::Screen::playing, r);
@@ -766,6 +813,49 @@ int main(int argc, char **argv)
         app.fake(App::Screen::menu, m);
         app.fake_player_menu(4);
         shot("host-player-menu", App::Screen::menu, m);
+    }
+    // "Choose a user" (13.1.11): Lee waits for a PS5 user; one in use, one signed out
+    {
+        App::Fake m = h;
+        CompanionDoc &md = m.host.doc;
+        md.assign_known = true;
+        md.host_user = 0x1000;
+        const struct
+        {
+            std::uint32_t id;
+            const char *name;
+            bool in;
+        } us[] = {{0x1000, "Me", true}, {0x2000, "User2", true}, {0x3000, "Cy", true}, {0x4000, "Dee", false}};
+        md.n_users = 4;
+        for (int i = 0; i < 4; ++i)
+        {
+            md.users[i].id = us[i].id;
+            std::snprintf(md.users[i].name, sizeof md.users[i].name, "%s", us[i].name);
+            md.users[i].signed_in = us[i].in;
+        }
+        md.guests[0].user = 0x2000;
+        std::snprintf(md.guests[0].user_name, sizeof md.guests[0].user_name, "User2");
+        // Quick Play (13.1.12): Lee chooses on the PS5's picker, then plays as a Quick Play guest,
+        // then picked the host's profile 3 times (controller off, the host's own may need fixing)
+        std::snprintf(md.guests[0].pick, sizeof md.guests[0].pick, "user");
+        std::snprintf(md.guests[1].pick, sizeof md.guests[1].pick, "picking");
+        shot("host-room-picking", App::Screen::host, m);
+        std::snprintf(md.guests[1].pick, sizeof md.guests[1].pick, "playing");
+        md.guests[1].picked_quick = true;
+        shot("host-room-quick-play", App::Screen::host, m);
+        std::snprintf(md.guests[1].pick, sizeof md.guests[1].pick, "stopped");
+        md.guests[1].host_picks = 3;
+        md.host_fix = true;
+        std::snprintf(md.host_fix_user, sizeof md.host_fix_user, "Sam");
+        shot("host-room-controller-off", App::Screen::host, m);
+        app.fake(App::Screen::menu, m);
+        app.fake_player_menu(4);
+        shot("host-player-menu-pad", App::Screen::menu, m);
+        md.host_fix = false;
+        std::snprintf(md.guests[1].pick, sizeof md.guests[1].pick, "picking");
+        app.fake(App::Screen::assign, m);
+        app.fake_assign(4);
+        shot("host-assign", App::Screen::assign, m);
     }
     // viewers on the host's TV: an ask to watch, who watches apart from the players, a viewer's menu
     {

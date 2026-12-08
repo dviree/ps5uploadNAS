@@ -1,5 +1,7 @@
 // PS5Upload Play - host unit tests for the portable core (make -C apps/play test).
 // SPDX-License-Identifier: GPL-3.0-or-later
+#include "../src/app/stay.hpp"
+#include "../src/core/bands.hpp"
 #include "../src/core/chord.hpp"
 #include "../src/core/friends.hpp"
 #include "../src/core/hdr.hpp"
@@ -277,6 +279,16 @@ void test_guest_messages()
     CHECK(proto::parse_guest(wp, std::strlen(wp), e) && e.type == proto::GuestEvent::status && e.wait_profile);
     const char *wn = R"({"status":{"player":2,"wait_profile":"yes"}})";
     CHECK(proto::parse_guest(wn, std::strlen(wn), e) && !e.wait_profile);
+    // 13.1.13: the PS5's picker may be up; the guard on the host's profile; a user given by itself
+    CHECK(!e.picker && !e.guard_on_host && !e.guard_blocked && !e.auto_given && !e.guard_host[0]);
+    const char *pk = R"({"status":{"player":2,"pick":"picking","picker":true,"pick_guard":{"on_host":true,"blocked":true,"host":"Yun"},"auto_given":false}})";
+    CHECK(proto::parse_guest(pk, std::strlen(pk), e) && e.picker && e.guard_on_host && e.guard_blocked &&
+          !std::strcmp(e.guard_host, "Yun") && !e.auto_given);
+    const char *pn = R"({"status":{"player":2,"picker":true,"pick_guard":{"on_host":true,"blocked":false,"host":null}}})";
+    CHECK(proto::parse_guest(pn, std::strlen(pn), e) && e.picker && e.guard_on_host && !e.guard_blocked && !e.guard_host[0]);
+    const char *ag = R"({"status":{"player":3,"picker":false,"pick_guard":null,"auto_given":true,"plays_as":"Guest 2"}})";
+    CHECK(proto::parse_guest(ag, std::strlen(ag), e) && !e.picker && !e.guard_on_host && e.auto_given &&
+          !std::strcmp(e.plays_as, "Guest 2"));
     const char *ru = R"({"rumble":[255,10]})";
     CHECK(proto::parse_guest(ru, std::strlen(ru), e) && e.has_rumble && e.rumble_lr[0] == 255 && e.rumble_lr[1] == 10);
     const char *li = R"({"light":[1,2,300]})";
@@ -406,11 +418,134 @@ void test_chords()
     // leave: all four for 1 s, no PS on the way
     const std::uint32_t all = Chords::kLeave;
     o = c.update(all, 2000000);
-    CHECK(o.leave_progress == 0 && o.buttons == (all & ~base));
+    CHECK(o.leave_progress == 0 && o.buttons == 0); // L1 and R1 are the chord's too
     o = c.update(all, 3100000);
     CHECK(o.leave && !o.ps_sent && !(o.buttons & proto::pad::kPs));
     o = c.update(all, 3200000);
     CHECK(!o.leave);
+}
+
+// Every shortcut is TOUCHPAD + one button; TOUCHPAD alone reaches the game 100 ms late.
+void test_touchpad_chords()
+{
+    namespace pb = proto::pad;
+    const std::uint64_t w = Chords::kWindowUs;
+    {
+        // TOUCHPAD alone: kept back for the wait, then the game's while held
+        Chords c;
+        auto o = c.update(pb::kTouchpad, 1000);
+        CHECK(o.buttons == 0 && c.waiting());
+        o = c.update(pb::kTouchpad, 1000 + w / 2);
+        CHECK(o.buttons == 0);
+        o = c.update(pb::kTouchpad, 1000 + w);
+        CHECK(o.buttons == pb::kTouchpad && !c.waiting());
+        // L1 after the wait is the game's (no shortcut)
+        o = c.update(pb::kTouchpad | pb::kL1, 2000 + w);
+        CHECK(o.buttons == (pb::kTouchpad | pb::kL1));
+        o = c.update(0, 3000 + w);
+        CHECK(!o.mic_toggle && o.buttons == 0);
+    }
+    {
+        // a short tap reaches the game late, as a short press
+        Chords c;
+        auto o = c.update(pb::kTouchpad, 1000);
+        CHECK(o.buttons == 0);
+        o = c.update(0, 30000);
+        CHECK(o.buttons == pb::kTouchpad);
+        o = c.update(0, 30000 + Chords::kTapUs / 2);
+        CHECK(o.buttons == pb::kTouchpad);
+        o = c.update(0, 30000 + Chords::kTapUs);
+        CHECK(o.buttons == 0);
+    }
+    {
+        // TOUCHPAD + △: chat, once; neither button reaches the game, not even after
+        Chords c;
+        auto o = c.update(pb::kTouchpad | pb::kCross, 1000);
+        CHECK(o.buttons == pb::kCross);
+        o = c.update(pb::kTouchpad | pb::kTriangle | pb::kCross, 1000 + w / 2);
+        CHECK(o.chat && o.buttons == pb::kCross && !o.room_menu);
+        o = c.update(pb::kTouchpad | pb::kTriangle, 1000 + 3 * w);
+        CHECK(!o.chat && o.buttons == 0);
+        o = c.update(pb::kTriangle, 1000 + 4 * w); // TOUCHPAD up first: △ still kept back
+        CHECK(o.buttons == 0);
+        o = c.update(0, 1000 + 5 * w);
+        CHECK(o.buttons == 0);
+        o = c.update(pb::kTriangle, 1000 + 6 * w); // a plain △ is the game's again
+        CHECK(o.buttons == pb::kTriangle && !o.chat);
+    }
+    {
+        // △ a moment before TOUCHPAD counts too (pressed together)
+        Chords c;
+        auto o = c.update(pb::kTriangle, 1000);
+        o = c.update(pb::kTriangle | pb::kTouchpad, 1000 + w / 2);
+        CHECK(o.chat && o.buttons == 0);
+        // but a △ held long before is the game's, and TOUCHPAD waits as usual
+        Chords d;
+        o = d.update(pb::kTriangle, 1000);
+        o = d.update(pb::kTriangle | pb::kTouchpad, 1000 + 3 * w);
+        CHECK(!o.chat && o.buttons == pb::kTriangle);
+    }
+    {
+        // TOUCHPAD + □: the Room menu
+        Chords c;
+        c.update(pb::kTouchpad, 1000);
+        auto o = c.update(pb::kTouchpad | pb::kSquare, 1000 + w / 4);
+        CHECK(o.room_menu && o.buttons == 0 && !o.chat);
+    }
+    {
+        // TOUCHPAD + L1: the mic switch, when L1 is let go
+        Chords c;
+        c.update(pb::kTouchpad, 1000);
+        auto o = c.update(pb::kTouchpad | pb::kL1, 1000 + w / 2);
+        CHECK(!o.mic_toggle && o.buttons == 0);
+        o = c.update(pb::kTouchpad, 1000 + w);
+        CHECK(o.mic_toggle && o.buttons == 0);
+        o = c.update(0, 1000 + 2 * w);
+        CHECK(!o.mic_toggle && o.buttons == 0);
+    }
+    {
+        // hold TOUCHPAD + R1: talking while R1 is held; R1 never reaches the game
+        Chords c;
+        c.update(pb::kTouchpad, 1000);
+        auto o = c.update(pb::kTouchpad | pb::kR1, 1000 + w / 2);
+        CHECK(o.talk && o.buttons == 0);
+        o = c.update(pb::kR1, 1000 + 10 * w); // TOUCHPAD up: still talking
+        CHECK(o.talk && o.buttons == 0);
+        o = c.update(0, 1000 + 11 * w);
+        CHECK(!o.talk);
+    }
+    {
+        // on the way to the leave chord (TOUCHPAD, L1, R1, OPTIONS): no mic switch, no talking
+        Chords c;
+        c.update(pb::kTouchpad, 1000);
+        c.update(pb::kTouchpad | pb::kL1, 2000);
+        c.update(pb::kTouchpad | pb::kL1 | pb::kR1, 3000);
+        auto o = c.update(Chords::kLeave, 4000);
+        CHECK(!o.talk && o.buttons == 0);
+        o = c.update(Chords::kLeave, 4000 + Chords::kHoldUs);
+        CHECK(o.leave && !o.ps_sent);
+        o = c.update(0, 5000 + Chords::kHoldUs);
+        CHECK(!o.mic_toggle && !o.talk);
+    }
+    {
+        // TOUCHPAD going to the game, then OPTIONS: the PS chord (as always)
+        Chords c;
+        c.update(pb::kTouchpad, 1000);
+        auto o = c.update(pb::kTouchpad, 1000 + 2 * w);
+        CHECK(o.buttons == pb::kTouchpad);
+        o = c.update(Chords::kBase, 1000 + 3 * w);
+        CHECK(o.buttons == 0);
+        o = c.update(Chords::kBase, 1000 + 3 * w + Chords::kHoldUs);
+        CHECK(o.ps_sent && o.buttons == pb::kPs);
+    }
+    {
+        // a menu closed with ✕: the ✕ still held is never the game's
+        Swallow s;
+        CHECK(s.update(pb::kCross, true) == 0);
+        CHECK(s.update(pb::kCross | pb::kR2, false) == pb::kR2);
+        CHECK(s.update(0, false) == 0);
+        CHECK(s.update(pb::kCross, false) == pb::kCross);
+    }
 }
 
 void test_settings()
@@ -428,6 +563,16 @@ void test_settings()
     Settings t;
     t.parse(text, std::strlen(text));
     CHECK(!t.music && t.music_volume == 40);
+    CHECK(!t.voice_ptt); // voice: "Mic on/off" (speech only) unless push to talk was chosen
+    {
+        Settings v;
+        v.voice_ptt = true;
+        char vt[2048];
+        v.write(vt, sizeof vt);
+        Settings w;
+        w.parse(vt, std::strlen(vt));
+        CHECK(w.voice_ptt);
+    }
     const Host *list[8];
     CHECK(t.recent(list, 8) == 2);
     CHECK(!std::strcmp(list[0]->addr, "10.0.0.9") && list[0]->port == 9000 && !std::strcmp(list[0]->name, "Laptop"));
@@ -589,6 +734,102 @@ void test_handoff()
     std::memset(big, ' ', sizeof big);
     std::memcpy(big, ok, std::strlen(ok));
     CHECK(!invite::parse_handoff(big, sizeof big, inv));
+
+    // 13.1.13: a room code from the phone (the code as people type it; a password or none)
+    const char *code = R"({"code":{"code":"k7m-2qx","password":"sesame","t":"nonce123"}})";
+    CHECK(invite::parse_handoff(code, std::strlen(code), inv) && !std::strcmp(inv.code, "K7M2QX") &&
+          !std::strcmp(inv.password, "sesame") && !std::strcmp(inv.nonce, "nonce123") && !inv.key[0] && !inv.lobby[0] &&
+          inv.n_routes == 0);
+    const char *code2 = R"({"code":{"code":"K7M2QX","password":""}})";
+    CHECK(invite::parse_handoff(code2, std::strlen(code2), inv) && !std::strcmp(inv.code, "K7M2QX") && !inv.password[0] &&
+          !inv.nonce[0]);
+    const char *code3 = R"({"code":{"code":"K7M2QX"}})";
+    CHECK(invite::parse_handoff(code3, std::strlen(code3), inv) && !inv.password[0]);
+    const char *bad_codes[] = {
+        R"({"code":{"code":"K7M2Q"}})",      // too short
+        R"({"code":{"code":"K7M2QXZ"}})",    // too long
+        R"({"code":{"code":"K7M2Q0"}})",     // 0 is not in the alphabet
+        R"({"code":{"password":"x"}})",      // no code
+        R"({"code":"K7M2QX"})",              // not an object
+        R"({"code":{"code":"K7M2QX","password":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}})",
+    };
+    for (const char *b : bad_codes)
+        CHECK(!invite::parse_handoff(b, std::strlen(b), inv) && !inv.code[0]);
+    // an invite stays an invite (no code)
+    CHECK(invite::parse_handoff(ok, std::strlen(ok), inv) && !inv.code[0] && !inv.password[0] && !inv.cc[0]);
+
+    // 13.1.13: the console code ("cc", as typed) beside an invite or a room code
+    const char *cc1 = R"({"invite":{"link":"http://192.168.1.20:19113/join#i=abcdefgh123"},"cc":"7km-29p"})";
+    CHECK(invite::parse_handoff(cc1, std::strlen(cc1), inv) && !std::strcmp(inv.cc, "7KM29P") && inv.key[0]);
+    const char *cc2 = R"({"code":{"code":"K7M2QX"},"cc":"7KM29P"})";
+    CHECK(invite::parse_handoff(cc2, std::strlen(cc2), inv) && !std::strcmp(inv.cc, "7KM29P") &&
+          !std::strcmp(inv.code, "K7M2QX"));
+    // a "cc" that is not a code is kept as one that matches nothing
+    const char *cc3 = R"({"invite":{"link":"http://192.168.1.20:19113/join#i=abcdefgh123"},"cc":"7KM29"})";
+    CHECK(invite::parse_handoff(cc3, std::strlen(cc3), inv) && !std::strcmp(inv.cc, "-"));
+    const char *cc4 = R"({"invite":{"link":"http://192.168.1.20:19113/join#i=abcdefgh123"},"cc":7})";
+    CHECK(invite::parse_handoff(cc4, std::strlen(cc4), inv) && !std::strcmp(inv.cc, "-"));
+    // a Play Room link with the password typed on the phone
+    const char *lp = R"({"invite":{"link":"https://ps5upload.phantomptr.com/join/#lobby=BBBBBBBBBBBBBBBBBBBBBB&pw=1&n=Sam","password":"sesame"},"cc":"7KM29P"})";
+    CHECK(invite::parse_handoff(lp, std::strlen(lp), inv) && !std::strcmp(inv.lobby, "BBBBBBBBBBBBBBBBBBBBBB") && inv.pw &&
+          !std::strcmp(inv.password, "sesame") && !std::strcmp(inv.cc, "7KM29P"));
+    // an old phone: no password
+    const char *lp2 = R"({"invite":{"link":"https://ps5upload.phantomptr.com/join/#lobby=BBBBBBBBBBBBBBBBBBBBBB&pw=1"}})";
+    CHECK(invite::parse_handoff(lp2, std::strlen(lp2), inv) && inv.pw && !inv.password[0]);
+    // a password longer than 64: the whole hand-off is refused, nothing kept
+    const char *lp3 = R"({"invite":{"link":"https://ps5upload.phantomptr.com/join/#lobby=BBBBBBBBBBBBBBBBBBBBBB&pw=1","password":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}})";
+    CHECK(!invite::parse_handoff(lp3, std::strlen(lp3), inv) && !inv.password[0] && !inv.lobby[0]);
+    // 64 is still one
+    const char *lp4 = R"({"invite":{"link":"https://ps5upload.phantomptr.com/join/#lobby=BBBBBBBBBBBBBBBBBBBBBB&pw=1","password":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}})";
+    CHECK(invite::parse_handoff(lp4, std::strlen(lp4), inv) && std::strlen(inv.password) == 64);
+}
+
+// The console code (13.1.13): its fingerprint for the hub, made without bias, checked in constant
+// time, rotated every 30 minutes.
+void test_console_code()
+{
+    char ck[23];
+    // Python: base64.urlsafe_b64encode(hashlib.sha256(b"ps5upload-console-code/1:7KM29P").digest()[:16])
+    CHECK(invite::console_code_key("7KM29P", ck) && !std::strcmp(ck, "ao25WCUFi40DNwhIhiTpDg"));
+    CHECK(invite::console_code_key("7km-29p", ck) && !std::strcmp(ck, "ao25WCUFi40DNwhIhiTpDg"));
+    CHECK(invite::console_code_key("K7M2QX", ck) && !std::strcmp(ck, "RHdYNcgawjseUGQ7HpQjqA"));
+    CHECK(invite::console_code_key("ABCDEF", ck) && !std::strcmp(ck, "fVeeybySXtpyrs_aJrIxYA"));
+    // not the room code's fingerprint (another domain)
+    char rk[23];
+    CHECK(invite::code_key("K7M2QX", rk) && std::strcmp(ck, rk));
+    CHECK(!invite::console_code_key("7KM29", ck) && !ck[0]);
+    CHECK(!invite::console_code_key("7KM290", ck));
+
+    invite::ConsoleCode c;
+    CHECK(c.due(0) && !c.matches("7KM29P"));
+    // bytes of 248 and more are passed over; the rest are taken mod 31
+    const std::uint8_t r[] = {0, 248, 255, 30, 31, 61, 247, 100, 1};
+    CHECK(c.make(r, sizeof r, 1000));
+    // 0 -> A, 30 -> 9, 31 -> A, 61 -> 9 (61 % 31 = 30), 247 -> 247 % 31 = 30 -> 9, 100 % 31 = 7 -> H
+    CHECK(!std::strcmp(c.code, "A9A99H") && c.made_us == 1000);
+    char k[8];
+    CHECK(proto::normalize_code(c.code, k)); // always a code
+    CHECK(c.matches("A9A99H") && !c.matches("A9A99J") && !c.matches("A9A99") && !c.matches("A9A99HH") && !c.matches("-") &&
+          !c.matches(""));
+    CHECK(!c.due(1000 + invite::ConsoleCode::kRotateUs - 1) && c.due(1000 + invite::ConsoleCode::kRotateUs));
+    CHECK(invite::ConsoleCode::kRotateUs == 30ull * 60 * 1000000);
+    // too few usable bytes: no code
+    const std::uint8_t few[] = {1, 2, 250, 251, 3, 4, 252};
+    CHECK(!c.make(few, sizeof few, 5) && !c.code[0] && c.due(5));
+    // every character of the alphabet can come, each from the same number of byte values (8)
+    int hits[31] = {};
+    for (int b = 0; b < 256; ++b)
+    {
+        std::uint8_t six[6] = {static_cast<std::uint8_t>(b), 0, 0, 0, 0, 0};
+        if (c.make(six, 6, 0))
+            ++hits[std::strchr(proto::kCodeAlphabet, c.code[0]) - proto::kCodeAlphabet];
+    }
+    bool even = true;
+    for (int h : hits)
+        even = even && h == 8;
+    CHECK(even);
+    c.clear();
+    CHECK(!c.code[0] && !c.matches(""));
 }
 
 void test_waiting_room_ids()
@@ -603,6 +844,20 @@ void test_waiting_room_ids()
     char qr[200];
     CHECK(invite::qr_link(qr, sizeof qr, "https://p/join/", room, "nn", "hub.example") > 0);
     CHECK(!std::strcmp(qr, "https://p/join/#ps5=QmC7v41CxdU7YX73vWnXjh&t=nn&hub=hub.example"));
+    // with the console key (13.1.13); "" or null leaves it out
+    CHECK(invite::qr_link(qr, sizeof qr, "https://p/join/", room, "nn", "hub.example", "PK-_9") > 0);
+    CHECK(!std::strcmp(qr, "https://p/join/#ps5=QmC7v41CxdU7YX73vWnXjh&t=nn&hub=hub.example&k=PK-_9"));
+    CHECK(invite::qr_link(qr, sizeof qr, "https://p/join/", room, "nn", "hub.example", "") > 0 && !std::strstr(qr, "&k="));
+    // the real sizes fit the view's buffer and a QR code the home screen draws (version <= 20)
+    char real[260]; // WaitingRoom::View::qr
+    char pk[88];
+    std::memset(pk, 'A', 87);
+    pk[87] = 0;
+    const std::size_t n = invite::qr_link(real, sizeof real, "https://ps5upload.phantomptr.com/join/", room,
+                                          "F3wc41E7TkEaYdwc", "hub.phantomptr.com", pk);
+    CHECK(n > 190 && n < 213); // byte mode, ECC M: version 10 holds 213
+    // too small a buffer: nothing
+    CHECK(invite::qr_link(qr, 40, "https://p/join/", room, "nn", "hub.example", "PK") == 0);
     char host[64];
     CHECK(invite::hub_host("wss://hub.phantomptr.com/ws", host, sizeof host) && !std::strcmp(host, "hub.phantomptr.com"));
     CHECK(invite::hub_host("ws://127.0.0.1:8787/ws", host, sizeof host) && !std::strcmp(host, "127.0.0.1:8787"));
@@ -890,11 +1145,45 @@ void test_room_codes()
     CHECK(rooms::parse_find(200, "{\"off\":true}", 12, k, &retry) == rooms::Find::failed);
 }
 
+void test_overlay_bands()
+{
+    // The Room menu asks for the whole screen: none of it is cut at the middle.
+    int top = 1080, bottom = 280;
+    bands::clamp(top, bottom, 1080);
+    CHECK(top == 1080 && bottom == 0);
+    // Playing: the two bands as asked.
+    top = 170, bottom = 280;
+    bands::clamp(top, bottom, 1080);
+    CHECK(top == 170 && bottom == 280);
+    // Too much of both: the top wins, the bottom takes what is left.
+    top = 900, bottom = 400;
+    bands::clamp(top, bottom, 1080);
+    CHECK(top == 900 && bottom == 180);
+    top = -5, bottom = 2000;
+    bands::clamp(top, bottom, 1080);
+    CHECK(top == 0 && bottom == 1080);
+}
+
+void test_room_menu_last_row()
+{
+    // The Room menu: 2 people, then Controls, Rules, Leave room. The cursor on Leave room stays
+    // there (it was clamped to Rules while the tail was counted as 2).
+    const int ids[2] = {7, 9}, base = 30;
+    const int leave = base + 2 + 2;
+    const stay::Cursor c = stay::mark(leave, base, ids, 2, 0);
+    bool lost = false;
+    CHECK(stay::resolve(c, leave, base, ids, 2, 3, 0, &lost) == leave && !lost);
+    CHECK(stay::resolve(c, leave, base, ids, 2, 2, 0, &lost) == leave - 1); // the old count
+}
+
 int main()
 {
+    test_room_menu_last_row();
+    test_overlay_bands();
     test_room_codes();
     test_invite_links();
     test_handoff();
+    test_console_code();
     test_waiting_room_ids();
     test_friends_and_hello();
     test_sha1_base64();
@@ -907,6 +1196,7 @@ int main()
     test_keyframes();
     test_jitter();
     test_chords();
+    test_touchpad_chords();
     test_settings();
     test_i18n();
     test_hdr();

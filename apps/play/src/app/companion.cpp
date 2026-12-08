@@ -4,6 +4,7 @@
 
 #include "../core/chat.hpp"
 #include "../core/json.hpp"
+#include "../core/voice.hpp"
 #include "log.hpp"
 
 #include <cstdio>
@@ -13,7 +14,8 @@ namespace play
 {
 namespace
 {
-constexpr std::size_t kTokens = 1800; // four players, four viewers, four asks, the room
+// four players, 16 viewers, four asks, the room with its 50 chat lines, 16 users
+constexpr std::size_t kTokens = 3600;
 
 void copy(char *dst, std::size_t cap, const char *src) noexcept
 {
@@ -38,8 +40,10 @@ void jname(const json::Doc &d, int i, char *out, std::size_t cap) noexcept
 }
 } // namespace
 
-bool parse_companion_doc(const char *text, std::size_t len, CompanionDoc &doc) noexcept
+bool parse_companion_doc(const char *text, std::size_t len, CompanionDoc &doc, Companion::ChatLines *chat) noexcept
 {
+    if (chat)
+        chat->present = false;
     static json::Token toks[kTokens]; // one parser at a time: the companion thread's
     json::Doc d(toks, kTokens);
     if (!d.parse(text, len))
@@ -133,6 +137,64 @@ bool parse_companion_doc(const char *text, std::size_t len, CompanionDoc &doc) n
         x.group = d.integer(d.get(g, "group"));
         // whether they may be moved to watching; a PS5Upload that does not say: as before (true)
         x.can_watch = d.boolean(d.get(g, "can_watch"), true);
+        // the PS5 user the host gave them (13.1.11)
+        const int u = d.get(g, "user");
+        if (d.type(u) == json::Type::object)
+        {
+            x.user = static_cast<std::uint32_t>(d.integer(d.get(u, "id")));
+            jname(d, d.get(u, "name"), x.user_name, sizeof x.user_name);
+        }
+        x.wait_profile = d.boolean(d.get(g, "wait_profile"));
+        x.seating = x.wait_profile && d.str_is(d.get(g, "wait_why"), "not_seated");
+        x.user_gone = d.boolean(d.get(g, "user_gone"));
+        x.stream_seat = d.boolean(d.get(g, "stream_seat"));
+        const int lu = d.get(g, "last_user");
+        if (d.type(lu) == json::Type::object)
+            x.last_user = static_cast<std::uint32_t>(d.integer(d.get(lu, "id")));
+        // Quick Play (13.1.12): where they are in choosing who they are on the PS5's picker
+        jstr(d, d.get(g, "pick"), x.pick, sizeof x.pick);
+        const int qp = d.get(g, "queue_pos");
+        x.queue_pos = d.type(qp) == json::Type::number ? static_cast<int>(d.integer(qp)) : 0;
+        const int pu = d.get(g, "picked_user");
+        if (d.type(pu) == json::Type::object)
+        {
+            x.picked_id = static_cast<std::uint32_t>(d.integer(d.get(pu, "id")));
+            jname(d, d.get(pu, "name"), x.picked_name, sizeof x.picked_name);
+            x.picked_quick = !x.picked_name[0];
+        }
+        x.leftover = d.boolean(d.get(g, "leftover"));
+        const int hp = d.get(g, "host_picks");
+        x.host_picks = d.type(hp) == json::Type::number ? static_cast<int>(d.integer(hp)) : 0;
+    }
+    const int hf = d.get(tog, "host_fix");
+    if (d.type(hf) == json::Type::object)
+    {
+        doc.host_fix = true;
+        jname(d, d.get(hf, "user"), doc.host_fix_user, sizeof doc.host_fix_user);
+    }
+    doc.users_full = d.boolean(d.get(tog, "users_full"));
+    // The PS5's users (13.1.11): the key is there (null before they were read) where PS5Upload
+    // takes the assign intent.
+    const int pu = d.get(tog, "ps5_users");
+    doc.assign_known = pu >= 0;
+    if (d.type(pu) == json::Type::object)
+    {
+        doc.n_users = 0;
+        const int ul = d.get(pu, "users");
+        for (std::uint32_t i = 0; d.type(ul) == json::Type::array && i < d.count(ul) && doc.n_users < 16; ++i)
+        {
+            const int u = d.item(ul, i);
+            auto &x = doc.users[doc.n_users];
+            x.id = static_cast<std::uint32_t>(d.integer(d.get(u, "id")));
+            jname(d, d.get(u, "name"), x.name, sizeof x.name);
+            x.signed_in = d.boolean(d.get(u, "signed_in"));
+            x.foreground = d.boolean(d.get(u, "foreground"));
+            if (x.id)
+                ++doc.n_users;
+        }
+        const int hu = d.get(pu, "host");
+        if (d.type(hu) == json::Type::object)
+            doc.host_user = static_cast<std::uint32_t>(d.integer(d.get(hu, "id")));
     }
     // Viewers (13.0.8): their own list, and how many may watch. Neither key: a PS5Upload from
     // before viewers.
@@ -140,7 +202,7 @@ bool parse_companion_doc(const char *text, std::size_t len, CompanionDoc &doc) n
     if (d.type(vmax) == json::Type::number)
         doc.viewers_max = static_cast<int>(d.integer(vmax));
     const int vs = d.get(tog, "viewers");
-    for (std::uint32_t i = 0; d.type(vs) == json::Type::array && i < d.count(vs) && doc.n_viewers < 4; ++i)
+    for (std::uint32_t i = 0; d.type(vs) == json::Type::array && i < d.count(vs) && doc.n_viewers < 16; ++i)
     {
         const int g = d.item(vs, i);
         if (d.type(g) != json::Type::object)
@@ -229,6 +291,37 @@ bool parse_companion_doc(const char *text, std::size_t len, CompanionDoc &doc) n
                     if (doc.guests[k].id == d.integer(d.item(ids, i)))
                         doc.guests[k].ready = true;
         }
+        // The room's chat (the host's own view: a PS5Upload that sends it, 13.1.12)
+        const int cl = d.get(rm, "chat_log");
+        r.chat_log = d.type(cl) == json::Type::array;
+        if (chat && r.chat_log)
+        {
+            chat->present = true;
+            chat->n = 0;
+            for (std::uint32_t i = 0; i < d.count(cl) && chat->n < chat::Log::kLines; ++i)
+            {
+                const int c = d.item(cl, i);
+                chat::Incoming &in = chat->line[chat->n];
+                in = chat::Incoming{};
+                jname(d, d.get(c, "from"), in.from, sizeof in.from);
+                in.id = d.integer(d.get(c, "id"), -1);
+                in.sid = static_cast<int>(d.integer(d.get(c, "sid"), -1));
+                in.x = static_cast<int>(d.integer(d.get(c, "x"), 1));
+                const int q = d.get(c, "quick");
+                if (d.type(q) == json::Type::number)
+                    in.quick = d.integer(q) >= 1 && d.integer(q) <= chat::kQuick ? static_cast<int>(d.integer(q)) : 0;
+                else
+                {
+                    char raw[4 * chat::kTextMax + 64];
+                    if (d.str(d.get(c, "text"), raw, sizeof raw))
+                        chat::clean_text(raw, in.text, sizeof in.text, false);
+                }
+                if (in.id < 0 || (!in.quick && !in.text[0]))
+                    continue;
+                chat->host[chat->n] = d.boolean(d.get(c, "host"));
+                ++chat->n;
+            }
+        }
     }
     jstr(d, d.get(ses, "user"), doc.stream_user, sizeof doc.stream_user);
     jstr(d, d.get(con, "owner"), doc.console_owner, sizeof doc.console_owner);
@@ -243,6 +336,7 @@ bool parse_companion_doc(const char *text, std::size_t len, CompanionDoc &doc) n
     doc.rp_paired = d.boolean(d.path(root, kRp, 2));
     const int rp = d.get(root, "remote_play");
     doc.can_host = d.boolean(d.get(rp, "host"));
+    doc.host_voice = d.boolean(d.get(rp, "host_voice"));
     const int us = d.get(rp, "users");
     for (std::uint32_t i = 0; i < d.count(us) && doc.n_rp_users < 4; ++i)
     {
@@ -391,6 +485,8 @@ void Companion::run() noexcept
         ws_.send_text(hello);
         send_app_state(true, cur_.version);
         open_gen_.store(my_gen_); // the owner's intents go out from here on
+        if (voice_want_.load())
+            send_voice_link(); // the room's voice again (the mic starts off: the engine's word)
         std::uint64_t last_ping = net::now_us();
         Quiet quiet;
         quiet.start(ws_.bytes_in(), last_ping);
@@ -401,6 +497,8 @@ void Companion::run() noexcept
                 break;
             if (got == net::WsClient::Got::message && ws_.op() == ws::kText)
                 handle(reinterpret_cast<const char *>(ws_.data()), ws_.size());
+            else if (got == net::WsClient::Got::message && ws_.op() == ws::kBinary)
+                voice_bundle(ws_.data(), ws_.size());
             const std::uint64_t now = net::now_us();
             if (quiet.gone(ws_.bytes_in(), now, quiet_ms_.load() * 1000ull))
             {
@@ -419,6 +517,13 @@ void Companion::run() noexcept
             }
         }
         open_gen_.store(0); // no intent of a newer session goes down this socket
+        if (lock_mine())
+        {
+            // The socket went: the room's voice state with it (the mic is off on the engine's side).
+            talk_ = Talk{};
+            talk_rev_.fetch_add(1);
+        }
+        pthread_mutex_unlock(&lock_);
         if (!live())
         {
             // Stopped (or replaced): PS5Upload hears that the app left from this thread, on its
@@ -448,7 +553,7 @@ void Companion::handle(const char *t, std::size_t n) noexcept
         pthread_mutex_lock(&lock_);
         doc.rev = view_.doc.rev;
         pthread_mutex_unlock(&lock_);
-        if (!parse_companion_doc(t, n, doc))
+        if (!parse_companion_doc(t, n, doc, &lines_))
         {
             log("companion: unread doc (%zu bytes): %.*s", n, static_cast<int>(n > 160 ? 160 : n), t);
             return;
@@ -456,10 +561,32 @@ void Companion::handle(const char *t, std::size_t n) noexcept
         if (lock_mine())
         {
             view_.doc = doc;
+            if (lines_.present && merge_chat(lines_, chat_, &chat_last_id_, &chat_primed_, net::now_us()))
+                chat_rev_.fetch_add(1);
             if (doc.paired)
                 view_.phase = CompanionView::paired;
             else if (view_.phase != CompanionView::pairing)
                 view_.phase = CompanionView::unpaired;
+        }
+        pthread_mutex_unlock(&lock_);
+        return;
+    }
+    // The room's voice, for the host's TV (voice_link): its state, refusals and mutes.
+    if (n > 8 && (std::strncmp(t, "{\"voice\"", 8) == 0 || std::strncmp(t, "{\"comms", 7) == 0 ||
+                  std::strncmp(t, "{\"muted\"", 8) == 0))
+    {
+        if (lock_mine())
+        {
+            if (rooms::parse_room_push(t, n, talk_.st))
+            {
+                // which of the host's devices has the mic (one host voice at a time)
+                json::Token vt[200];
+                json::Doc vd(vt, 200);
+                const int vv = vd.parse(t, n) ? vd.get(0, "voice") : -1;
+                if (vv >= 0 && vd.get(vv, "people") >= 0)
+                    jstr(vd, vd.get(vv, "mic_from"), talk_.mic_from, sizeof talk_.mic_from);
+                talk_rev_.fetch_add(1);
+            }
         }
         pthread_mutex_unlock(&lock_);
         return;
@@ -585,7 +712,7 @@ bool Companion::intent(const char *body) noexcept
 
 bool Companion::send_intent(const char *body, std::uint32_t req) noexcept
 {
-    char m[512];
+    char m[1600]; // a typed chat line (140 characters, escaped) fits
     const int n = std::snprintf(m, sizeof m, "{%s,\"req\":%u}", body, req ? req : req_.fetch_add(1));
     return n > 0 && static_cast<std::size_t>(n) < sizeof m && ws_.send_text(m);
 }
@@ -786,6 +913,16 @@ std::size_t seat_ask_no(char *out, std::size_t cap, long long viewer) noexcept
     return fit(std::snprintf(out, cap, "\"viewer\":{\"id\":%lld,\"seat_ask\":false}", viewer), cap);
 }
 
+std::size_t assign(char *out, std::size_t cap, long long guest, std::uint32_t user) noexcept
+{
+    return fit(std::snprintf(out, cap, "\"assign\":{\"id\":%lld,\"user\":%u}", guest, static_cast<unsigned>(user)), cap);
+}
+
+std::size_t by_id(char *out, std::size_t cap, const char *kind, long long guest) noexcept
+{
+    return fit(std::snprintf(out, cap, "\"%s\":{\"id\":%lld}", kind, guest), cap);
+}
+
 std::size_t mute_id(char *out, std::size_t cap, long long viewer, bool voice, bool chat) noexcept
 {
     return fit(std::snprintf(out, cap, "\"mute\":{\"id\":%lld,\"voice\":%s,\"chat\":%s}", viewer, voice ? "true" : "false",
@@ -851,6 +988,48 @@ bool Companion::seat_ask_no(long long viewer) noexcept
     return viewer_intent(b, intents::seat_ask_no(b, sizeof b, viewer));
 }
 
+// Sent only where PS5Upload takes them (the doc's `ps5_users`): an older one is sent nothing.
+bool Companion::assign(long long guest, std::uint32_t user) noexcept
+{
+    pthread_mutex_lock(&lock_);
+    const bool known = view_.doc.assign_known;
+    pthread_mutex_unlock(&lock_);
+    char b[96];
+    const std::size_t n = intents::assign(b, sizeof b, guest, user);
+    return known && n && user && intent(b);
+}
+
+bool Companion::read_users() noexcept
+{
+    pthread_mutex_lock(&lock_);
+    const bool known = view_.doc.assign_known;
+    pthread_mutex_unlock(&lock_);
+    return known && intent("\"users\":{}");
+}
+
+bool Companion::take_back(long long guest) noexcept
+{
+    char b[64];
+    return intents::by_id(b, sizeof b, "take_back", guest) && intent(b);
+}
+
+bool Companion::give_back(long long guest) noexcept
+{
+    char b[64];
+    return intents::by_id(b, sizeof b, "give_back", guest) && intent(b);
+}
+
+bool Companion::retry_pick(long long guest) noexcept
+{
+    char b[64];
+    return intents::by_id(b, sizeof b, "retry_pick", guest) && intent(b);
+}
+
+bool Companion::take_back_all() noexcept
+{
+    return intent("\"take_back_all\":{}");
+}
+
 bool Companion::ready_check() noexcept
 {
     return intent("\"ready\":{\"start\":true}");
@@ -868,11 +1047,171 @@ bool Companion::chat_quick(int id, int notice) noexcept
     return intent(b);
 }
 
+bool Companion::chat_text(const char *text, int notice) noexcept
+{
+    char clean[4 * chat::kTextMax + 1];
+    if (!chat::clean_text(text, clean, sizeof clean, false))
+        return false;
+    char b[4 * chat::kTextMax * 2 + 96];
+    json::Writer w(b, sizeof b);
+    w.raw("\"chat\":{\"text\":");
+    w.str(clean);
+    if (notice > 0)
+    {
+        char nb[32];
+        std::snprintf(nb, sizeof nb, ",\"notice\":%d", notice);
+        w.raw(nb);
+    }
+    w.raw("}");
+    return w.ok() && intent(b);
+}
+
+void Companion::chat_copy(chat::Log &out) noexcept
+{
+    pthread_mutex_lock(&lock_);
+    out = chat_;
+    pthread_mutex_unlock(&lock_);
+}
+
+void Companion::chat_read() noexcept
+{
+    pthread_mutex_lock(&lock_);
+    const bool had = chat_.unread() > 0;
+    chat_.read_all();
+    pthread_mutex_unlock(&lock_);
+    if (had)
+        chat_rev_.fetch_add(1);
+}
+
+bool Companion::merge_chat(const ChatLines &in, chat::Log &log, long long *last_id, bool *primed,
+                           std::uint64_t now) noexcept
+{
+    bool changed = false;
+    // a new room: its line ids start again
+    if (in.n && in.line[in.n - 1].id < *last_id)
+    {
+        log.clear();
+        *last_id = -1;
+        changed = true;
+    }
+    const bool history = !*primed;
+    for (int i = 0; i < in.n; ++i)
+    {
+        const chat::Incoming &l = in.line[i];
+        if (l.id > *last_id)
+        {
+            // what was there before this TV looked is history: no toasts, not unread
+            log.add_line(l, history && now > chat::kFadeUs ? now - chat::kFadeUs : now, in.host[i]);
+            *last_id = l.id;
+            changed = true;
+            continue;
+        }
+        // the same line again ("×3"): its count
+        for (int k = log.size() - 1; k >= 0; --k)
+            if (log.at(k).id == l.id)
+            {
+                if (l.x > log.at(k).times)
+                {
+                    log.add_line(l, now, in.host[i]);
+                    changed = true;
+                }
+                break;
+            }
+    }
+    if (history)
+        log.read_all();
+    *primed = true;
+    return changed;
+}
+
 bool Companion::keep_awake(const char *mode) noexcept
 {
     char b[80];
     std::snprintf(b, sizeof b, "\"keep_awake\":{\"mode\":\"%s\"}", mode);
     return intent(b);
+}
+
+// ---- the host's room voice on the TV ----
+bool Companion::voice_link(bool on, int notice) noexcept
+{
+    pthread_mutex_lock(&lock_);
+    const bool known = view_.doc.host_voice;
+    pthread_mutex_unlock(&lock_);
+    if (on && !known)
+        return false;
+    const bool was = voice_want_.exchange(on);
+    voice_notice_.store(notice);
+    if (!on)
+    {
+        pthread_mutex_lock(&lock_);
+        talk_ = Talk{};
+        pthread_mutex_unlock(&lock_);
+        talk_rev_.fetch_add(1);
+        return was ? intent("\"voice_link\":{\"on\":false}") : true;
+    }
+    if (!work_.wanted() || open_gen_.load() != gen_.load() || !ws_.is_open())
+        return false; // sent when the socket comes up
+    return send_voice_link();
+}
+
+bool Companion::send_voice_link() noexcept
+{
+    char b[80];
+    const int notice = voice_notice_.load();
+    if (notice > 0)
+        std::snprintf(b, sizeof b, "\"voice_link\":{\"on\":true,\"notice\":%d}", notice);
+    else
+        std::snprintf(b, sizeof b, "\"voice_link\":{\"on\":true}");
+    return ws_.is_open() && send_intent(b);
+}
+
+bool Companion::room_mic(const char *word) noexcept
+{
+    if (!voice_want_.load() || !work_.wanted() || open_gen_.load() != gen_.load() || !ws_.is_open())
+        return false;
+    char m[48];
+    std::snprintf(m, sizeof m, "{\"room_mic\":\"%s\"}", word);
+    return ws_.send_text(m);
+}
+
+bool Companion::send_voice(std::uint16_t seq, std::uint8_t level, const std::uint8_t *opus, std::size_t len) noexcept
+{
+    if (!voice_want_.load() || !work_.wanted() || open_gen_.load() != gen_.load() || !ws_.is_open())
+        return false;
+    std::uint8_t f[4 + voice::kMaxOpus];
+    const std::size_t n = voice::up_frame(f, sizeof f, seq, level, opus, len);
+    if (!n || !ws_.send(ws::kBinary, f, n))
+        return false;
+    pthread_mutex_lock(&lock_);
+    ++talk_.frames_out;
+    pthread_mutex_unlock(&lock_);
+    return true;
+}
+
+void Companion::voice_bundle(const std::uint8_t *d, std::size_t n) noexcept
+{
+    if (!n || d[0] != voice::kDown || !voice_want_.load())
+        return;
+    voice::Item it[voice::kMaxSpeakers + 1];
+    const int k = voice::parse_down(d, n, it, voice::kMaxSpeakers + 1);
+    const VoiceFn fn = voice_fn_.load();
+    for (int i = 0; i < k; ++i)
+        if (fn)
+            fn(it[i].speaker, it[i].seq, it[i].opus, it[i].len);
+    if (k > 0)
+    {
+        pthread_mutex_lock(&lock_);
+        talk_.frames_in += static_cast<unsigned>(k);
+        pthread_mutex_unlock(&lock_);
+    }
+}
+
+Companion::Talk Companion::talk() noexcept
+{
+    pthread_mutex_lock(&lock_);
+    Talk t = talk_;
+    pthread_mutex_unlock(&lock_);
+    return t;
 }
 
 bool Companion::app_state(bool foreground) noexcept

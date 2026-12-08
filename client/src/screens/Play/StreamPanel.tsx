@@ -56,12 +56,14 @@ import {
   type StreamStats,
 } from "../../lib/remotePlayStream";
 import { pttKeyInUse } from "../../lib/room/voice";
+import { HostRoomOverlay } from "./PlayRoom/HostRoomOverlay";
 import {
   fetchRunningSession,
   rpInput,
   soundToggle,
   useRemotePlayStore,
   type RpPrefs,
+  type SessionQuality,
 } from "../../state/remotePlay";
 import { SAFE_MIDDLE, TouchControls, useTouchFirst, type TouchLayout } from "./TouchControls";
 import {
@@ -93,6 +95,10 @@ import { PadAsks, PhonePadsPanel, usePadLink } from "./PhonePads";
 import { JoinAsks, PlayTogetherPanel, RoomClosedCard } from "./PlayTogether";
 import { PlayTogetherStart, togetherStartKind } from "./PlayTogetherStart";
 import { clearPendingRoom, friendsIn, seatAsks, useJoinHost } from "./playTogetherState";
+import { closeEndedRoom, restartRoom, StreamEndedCard } from "./StreamEndedCard";
+
+/** Errors that only say the stream ended: the restart card says it better while a room was open. */
+const STREAM_END_ERRORS: ReadonlySet<string> = new Set(["no_session", "console_ended", "lost"]);
 import { okToStartPlay } from "./JoinAFriend";
 import { useConfirm } from "../../components/ConfirmDialog";
 import { log } from "../../state/logs";
@@ -620,6 +626,19 @@ export function StreamPanel({
   // Play Together on the console streaming (whichever it is): its friends, asks and invite.
   const [joinHost, setJoinHost] = useJoinHost(streaming, target?.host ?? null);
   const friendsPlaying = friendsIn(joinHost).length;
+  // The host's stream ended with a room open (engine `stream_end`, 13.1.13): read while nothing
+  // streams, for the console it streamed (or the one picked here after a reload). Never started
+  // again by itself: the card asks.
+  const endAddr = !streaming ? (target?.host ?? profile?.host ?? null) : null;
+  const [endState, setEndState] = useJoinHost(!!endAddr && !startHeld, endAddr);
+  const streamEnd = !running && !startHeld && endAddr && endAddr === profile?.host ? (endState.streamEnd ?? null) : null;
+  const endAlive = useRef(true);
+  useEffect(() => {
+    endAlive.current = true;
+    return () => {
+      endAlive.current = false;
+    };
+  }, []);
   /** Stopping Play ends Play Together: ask first while friends are in. */
   const okToStop = useCallback(async () => {
     const n = friendsIn(joinHost).length;
@@ -1019,7 +1038,7 @@ export function StreamPanel({
   }, [full, showChrome]);
 
   const start = useCallback(
-    async (attach = false, host?: string) => {
+    async (attach = false, host?: string, quality: SessionQuality | null = null) => {
       const p = host ? profiles.find((x) => x.host === host) : profile;
       if (!p?.wake_regist_key || !p.wake_rp_key) return;
       // One thing at a time: a friend's game this app joined is left first (asked).
@@ -1038,7 +1057,7 @@ export function StreamPanel({
             // The PS5 user it plays as (#1041): the engine compares it with the one in front.
             ...streamUserTarget(p),
           },
-          { attach },
+          { attach, quality },
         );
         if (forTogether) return;
         stage.current?.focus();
@@ -1053,13 +1072,13 @@ export function StreamPanel({
 
   // Another console is streaming: stop it, wait for it to end (the store takes one stream at a
   // time), then start the selected one.
-  const switchHere = useCallback(async () => {
+  const switchHere = useCallback(async (quality: SessionQuality | null = null) => {
     if (!(await okToStop())) return;
     stopStream();
     for (let i = 0; i < 50 && useRemotePlayStore.getState().stream; i++) {
       await new Promise((r) => window.setTimeout(r, 100));
     }
-    if (!useRemotePlayStore.getState().stream) await start();
+    if (!useRemotePlayStore.getState().stream) await start(false, undefined, quality);
   }, [start, stopStream, okToStop]);
 
   // Home's Play card asks for the stream here, so it starts behind the same guards as Start.
@@ -1405,6 +1424,8 @@ export function StreamPanel({
           <RpBlockerPhase host={profile?.host ?? null} />
           <DropZone active={dropZone.active} />
           <DropChoice consoleName={target?.name ?? ""} />
+          {/* The host's Play Room over their full-screen game: talking, the mic, chat (Enter). */}
+          {full && running && phase === "playing" && <HostRoomOverlay touch={coarse} />}
           {running && phase !== "playing" && phase !== "moved" && (
             <div className="absolute inset-0 z-10 flex items-center justify-center gap-2 bg-black/40 text-sm text-white/85">
               <Spinner size={16} tone="inherit" />
@@ -1885,16 +1906,25 @@ export function StreamPanel({
               ? tr("pt_switch_invite", undefined, "Stop the other stream, start and invite")
               : togetherStart === "attach"
                 ? tr("pt_show_invite", undefined, "Show it here and invite")
-                : tr("room_create", undefined, "Create a Play Room")
+                : tr("room_open_go", undefined, "Open room")
           }
-          // Play my PS5's Start (or its Show it here / switch), the same code path.
-          onStart={() =>
+          // Play my PS5's Start (or its Show it here / switch), the same code path; the room's
+          // video format is for this stream alone.
+          onStart={(quality) =>
             void (togetherStart === "switch"
-              ? switchHere()
+              ? switchHere(quality)
               : togetherStart === "attach"
                 ? start(true, elsewhere ?? undefined)
-                : start())
+                : start(false, undefined, quality))
           }
+          // Remote Play on this PS5 that this page doesn't show: the room's first stage offers to
+          // stop it (users can't be switched or added during Remote Play).
+          streamingHere={togetherStart === "attach"}
+          onStop={() => {
+            if (!elsewhere) return;
+            stopEngineSession(elsewhere);
+            setElsewhere(null);
+          }}
           playAs={
             <>
               {profile && rpUsers.length > 1 && (
@@ -2153,7 +2183,32 @@ export function StreamPanel({
         </Callout>
       )}
 
-      {errorHere && (
+      {streamEnd && endAddr && (
+        <StreamEndedCard
+          end={streamEnd}
+          onRestart={async () => {
+            // Same console, user and video format as the last start; then the room again (the
+            // engine kept its settings and code) and its panel, so players reconnect.
+            const quality = useRemotePlayStore.getState().lastQuality;
+            const r = await restartRoom(endAddr, {
+              attach: () => start(true, endAddr),
+              start: () => start(false, endAddr, quality),
+              alive: () => endAlive.current && !!useRemotePlayStore.getState().stream,
+            });
+            if (r.state) {
+              setJoinHost(r.state);
+              setRoomClosed(false);
+              setTogetherOpen(true);
+            }
+            return r.error;
+          }}
+          onCloseRoom={async () => {
+            const s = await closeEndedRoom(endAddr);
+            setEndState(s ?? { ...endState, open: false, streamEnd: null });
+          }}
+        />
+      )}
+      {errorHere && !(streamEnd && STREAM_END_ERRORS.has(errorHere.code)) && (
         <Callout
           tone="error"
           title={

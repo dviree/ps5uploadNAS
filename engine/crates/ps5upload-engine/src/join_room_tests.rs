@@ -955,6 +955,8 @@ async fn a_pad_the_ps5_refuses_never_picks_and_is_told() {
     assert!(line.as_str().unwrap().contains("took none of their input"), "{line}");
     let (playing, strip) = with_party(&host_key(console), |p| {
         let playing = p.guests.iter().find(|g| g.id == id).unwrap().playing;
+        // PS (pressed now) still brings the picker up: it was not spent on a pick.
+        p.saw_input(id, vpad::button::PS, t);
         (playing, p.strip_mask(id).unwrap().1)
     })
     .unwrap();
@@ -1297,6 +1299,87 @@ async fn the_lobby_lists_the_room_and_runs_a_sealed_knock() {
     fresh_settings();
 }
 
+/// The console lookup by code (13.1.13) through this engine's proxy: the hub's answers passed
+/// on as they are (`{"room","pk"}`, 404 `no_console`), 400 for anything that is not a
+/// fingerprint.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_consoles_find_proxy_passes_the_hubs_answers_on() {
+    use futures_util::{SinkExt, StreamExt};
+    let _turn = PARTY_TESTS.lock().await;
+    let hub = ps5upload_hub::Hub::start(
+        ps5upload_hub::Config {
+            http_listen: "127.0.0.1:0".parse().unwrap(),
+            stun_listen: Vec::new(),
+            ..ps5upload_hub::Config::default()
+        },
+        std::sync::Arc::new(|_: &str| {}),
+    )
+    .await
+    .unwrap();
+    let hub_ws = format!("ws://{}/ws", hub.http_addr);
+    *SETTINGS.lock().unwrap_or_else(|e| e.into_inner()) = Some(Settings {
+        hub_url: hub_ws.clone(),
+        stun: Vec::new(),
+        upnp: false,
+        ..Settings::default()
+    });
+    // A PS5Upload Play waiting room (a plain room) that shows a console code.
+    let secret = "s".repeat(43);
+    let room = ps5upload_hub::hub::room_for_secret(&secret);
+    let (mut ws, _) = tokio_tungstenite::connect_async(hub_ws.as_str())
+        .await
+        .unwrap();
+    let send = |v: serde_json::Value| TMsg::Text(v.to_string().into());
+    ws.send(send(
+        serde_json::json!({"v": 1, "t": "host", "room": room, "secret": secret}),
+    ))
+    .await
+    .unwrap();
+    let pk = format!("B{}", "A".repeat(86));
+    let cc = ps5upload_hub::rooms::console_code_key("7KM-29P");
+    ws.send(send(
+        serde_json::json!({"v": 1, "t": "ccode", "cc": cc, "pk": pk}),
+    ))
+    .await
+    .unwrap();
+    let mut got = Vec::new();
+    while got.len() < 2 {
+        let m = tokio::time::timeout(Duration::from_secs(10), ws.next())
+            .await
+            .expect("the hub answers")
+            .unwrap()
+            .unwrap();
+        if let TMsg::Text(t) = m {
+            got.push(serde_json::from_str::<serde_json::Value>(t.as_str()).unwrap());
+        }
+    }
+    assert_eq!(
+        got[0],
+        serde_json::json!({"t": "hosted", "room": room, "caps": ["ccode"]})
+    );
+    assert_eq!(got[1], serde_json::json!({"t": "ccode", "ok": true}));
+
+    let (st, b) = crate::join::room_api::consoles_find_proxy_for_test(&cc).await;
+    assert_eq!(st, 200, "{b}");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&b).unwrap(),
+        serde_json::json!({"room": room, "pk": pk})
+    );
+    let (st, b) = crate::join::room_api::consoles_find_proxy_for_test(
+        &ps5upload_hub::rooms::console_code_key("NOPE22"),
+    )
+    .await;
+    assert_eq!((st, b.as_str()), (404, "{\"why\":\"no_console\"}"));
+    assert_eq!(
+        crate::join::room_api::consoles_find_proxy_for_test("not-a-cc")
+            .await
+            .0,
+        400
+    );
+    drop(ws);
+    fresh_settings();
+}
+
 /// Join any room by its code (13.1.10, apps/play/docs/ROOM_CODES.md): a Private room's card
 /// carries its code's fingerprint, the hub finds the room by it, and a knock that seals the code
 /// gets in only with the right code, then the password and the host's answer as always. The
@@ -1579,13 +1662,11 @@ async fn a_private_room_is_found_by_its_code_and_the_code_is_checked() {
     fresh_settings();
 }
 
-/// M2 (13.1.10): a stranger never picks a profile on the TV ("Who's using this controller?"
-/// offers the host's own user, and picking it ends the host's stream). With no profile chosen
-/// for their player they get no pad and wait (`wait_profile`), nothing they press goes anywhere;
-/// a profile the host marked as their own is never used for them; once the host chooses one, the
-/// pad is made seated in it. An invited friend still gets a pad the TV asks about, as before.
+/// Quick Play (13.1.12): someone from Rooms and an invited friend alike get a pad with nobody on
+/// it at once and pick on the TV (only what chooses goes through); giving them a user (`POST
+/// /api/join/assign`) stays possible and makes the pad again, seated in it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_stranger_plays_only_in_a_profile_the_host_chose() {
+async fn everyone_picks_quick_play_and_a_user_can_still_be_given() {
     let _turn = PARTY_TESTS.lock().await;
     fresh_settings();
     let console = "10.77.0.51";
@@ -1593,16 +1674,7 @@ async fn a_stranger_plays_only_in_a_profile_the_host_chose() {
     set_helper(console, f.clone());
     let url = serve().await;
     set_live(console, 1);
-    // Only the host's own profile is chosen: never for a stranger.
-    set_seat_profiles(
-        console,
-        vec![SeatProfile {
-            player: 2,
-            user: 0x1000,
-            name: "Host".into(),
-            owner: true,
-        }],
-    );
+    set_host_user(console, None);
     let s = open_room(console).await;
     let (code, v) = set_room(console, serde_json::json!({"visibility": "public"})).await;
     assert_eq!(code, StatusCode::OK, "{v}");
@@ -1628,40 +1700,35 @@ async fn a_stranger_plays_only_in_a_profile_the_host_chose() {
         .unwrap()
     };
     let (waits, open, plays, id) = state();
-    assert!(waits && !open && plays.is_none());
-    assert!(
-        !f.log().contains(&"open2".to_string()),
-        "no pad: {:?}",
-        f.log()
-    );
-    assert!(f.binds.lock().unwrap().is_empty(), "the host's own profile is never asked for");
+    assert!(!waits && open && plays.is_none());
+    assert!(f.log().contains(&"open2".to_string()), "a pad: {:?}", f.log());
+    assert!(f.binds.lock().unwrap().iter().all(Option::is_none), "the host's own profile is never asked for");
     let st = with_party(&host_key(console), |p| p.guest_status(id)).flatten().unwrap();
-    assert_eq!(st["status"]["wait_profile"], true, "{st}");
-    let snap = with_party(&host_key(console), |p| p.snapshot(Instant::now(), serde_json::Value::Null)).unwrap();
-    assert_eq!(snap["guests"][0]["wait_profile"], true, "the host sees them wait: {snap}");
     assert_eq!(
-        with_party(&host_key(console), |p| p.strip_mask(id)).flatten(),
-        None,
-        "nothing they press goes anywhere"
+        (&st["status"]["wait_profile"], &st["status"]["pick"]),
+        (&false.into(), &"picking".into()),
+        "{st}"
     );
-    // The host chooses a guest profile: the pad is made, seated in it.
-    set_seat_profiles(
-        console,
-        vec![SeatProfile {
-            player: 2,
-            user: 0x2000,
-            name: "Guest 1".into(),
-            owner: false,
-        }],
+    let snap = with_party(&host_key(console), |p| p.snapshot(Instant::now(), serde_json::Value::Null)).unwrap();
+    assert_eq!(snap["guests"][0]["pick"], "picking", "the host sees them pick: {snap}");
+    let strip = with_party(&host_key(console), |p| p.strip_mask(id)).flatten().unwrap().1;
+    for b in [vpad::button::OPTIONS, vpad::button::TRIANGLE, vpad::button::L1, vpad::button::PS] {
+        assert_ne!(strip & b, 0, "only what chooses goes through ({b:#x})");
+    }
+    for b in [vpad::button::UP, vpad::button::CIRCLE] {
+        assert_eq!(strip & b, 0, "what chooses goes through ({b:#x})");
+    }
+    // The host gives Jo a user: the pad is made, seated in it.
+    assert_eq!(
+        room_api::assign_sel(console, room_api::Sel::Id(id), 0x2000).await,
+        Ok((2, true))
     );
-    seat_waiting(console).await;
     let (waits, open, plays, _) = state();
     assert!(!waits && open, "seated");
     assert_eq!(plays.map(|p| p.0), Some(0x2000));
-    assert_eq!(f.binds.lock().unwrap().clone(), vec![bind(0x2000, false)]);
+    assert_eq!(f.binds.lock().unwrap().iter().filter(|b| b.is_some()).cloned().collect::<Vec<_>>(), vec![bind(0x2000, false)]);
 
-    // An invited friend with no profile for their player: a pad the TV asks about, as before.
-    set_seat_profiles(console, Vec::new());
+    // An invited friend picks the same way: a pad the TV asks about.
     let key = s["invite"]["key"].as_str().unwrap().to_string();
     let mut mia = guest(
         &url,
@@ -1675,15 +1742,79 @@ async fn a_stranger_plays_only_in_a_profile_the_host_chose() {
     let p3 = j["player"].as_u64().unwrap();
     assert!(f.log().contains(&format!("open{p3}")), "{:?}", f.log());
     let mia_waits = with_party(&host_key(console), |p| {
-        p.guests.iter().find(|g| g.name == "Mia").map(|g| g.awaits_seat)
+        p.guests.iter().find(|g| g.name == "Mia").map(|g| (g.awaits_seat, g.slot_open))
     })
     .flatten();
-    assert_eq!(mia_waits, Some(false));
+    assert_eq!(mia_waits, Some((false, true)));
 
     drop((jo, mia));
     test_close_party(console);
     crate::join_net::lobby::changed();
-    set_seat_profiles(console, Vec::new());
+    set_live(console, 0);
+    fresh_settings();
+}
+
+
+/// 1c (13.1.11): a profile chosen while the helper's pad-binding companion is still starting
+/// can't be given then. Nothing is tried while it starts (no pad made and closed again), and the
+/// waiting stranger is seated the moment it runs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_waiting_stranger_is_seated_when_the_companion_runs() {
+    let _turn = PARTY_TESTS.lock().await;
+    fresh_settings();
+    let console = "10.77.0.53";
+    let f = seat_helper(&[0x2000, 0x1000], 0x1000);
+    set_helper(console, f.clone());
+    let url = serve().await;
+    set_live(console, 1);
+    let _s = open_room(console).await;
+    let (code, v) = set_room(console, serde_json::json!({"visibility": "public"})).await;
+    assert_eq!(code, StatusCode::OK, "{v}");
+    let mut jo = guest(
+        &url,
+        serde_json::json!({"hello": {"name": "Jo", "knock": {"via": "rooms"}, "proto": 2}}),
+    )
+    .await;
+    assert_eq!(next(&mut jo).await["stage"], "asking");
+    allow_next(console, true).await;
+    assert_eq!(next(&mut jo).await["stage"], "joined");
+    let waits = || {
+        with_party(&host_key(console), |p| {
+            p.guests.iter().find(|g| g.name == "Jo").map(|g| (g.awaits_seat, g.slot_open))
+        })
+        .flatten()
+        .unwrap()
+    };
+    // Quick Play: a pad at once, Jo picks on the TV.
+    assert_eq!(waits(), (false, true));
+    let key = host_key(console);
+    // The host gives Jo User1 anyway while the companion is starting: the pad goes, nothing
+    // is tried yet.
+    with_party(&key, |p| p.companion = Some("starting".into()));
+    let id = with_party(&key, |p| p.guests.iter().find(|g| g.name == "Jo").map(|g| g.id))
+        .flatten()
+        .unwrap();
+    let opens = || f.log().iter().filter(|l| l.starts_with("open")).count();
+    let before = opens();
+    assert_eq!(
+        room_api::assign_sel(console, room_api::Sel::Id(id), 0x2000).await,
+        Ok((2, false))
+    );
+    assert_eq!(waits(), (true, false), "still waiting while it starts");
+    assert_eq!(opens(), before, "no pad made to go again");
+    let snap = with_party(&key, |p| p.snapshot(Instant::now(), serde_json::Value::Null)).unwrap();
+    assert_eq!(snap["guests"][0]["wait_why"], "not_seated", "{snap}");
+    // Still starting: no change, nothing tried.
+    companion_seen(&key, console, "starting".into()).await;
+    assert_eq!(waits(), (true, false));
+    // It runs: Jo is seated in Guest 1.
+    companion_seen(&key, console, "running".into()).await;
+    assert_eq!(waits(), (false, true), "seated once the companion runs");
+    assert_eq!(f.binds.lock().unwrap().iter().filter(|b| b.is_some()).cloned().collect::<Vec<_>>(), vec![bind(0x2000, false)]);
+
+    drop(jo);
+    test_close_party(console);
+    crate::join_net::lobby::changed();
     set_live(console, 0);
     fresh_settings();
 }

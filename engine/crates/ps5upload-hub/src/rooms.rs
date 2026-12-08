@@ -37,7 +37,7 @@ use crate::throttle::{Bucket, Class, Throttle, Verdict};
 use crate::{Field, Shared};
 
 /// What a lobby host is told the hub can do (`hosted.caps`).
-pub const HUB_CAPS: [&str; 6] = ["ads", "cid", "knock", "preview", "status", "sum"];
+pub const HUB_CAPS: [&str; 7] = ["ads", "cid", "knock", "preview", "status", "sum", "v16"];
 
 /// What the proof of work hashes before the nonce and the answer.
 const POW_DOMAIN: &[u8] = b"ps5upload-hub ad\0";
@@ -118,9 +118,12 @@ pub struct RoomMetrics {
     pub art: Counters<5>,
     /// `/rooms/find` (13.1.10): found, missed, limited (too many misses), and the gate's words.
     pub find: Counters<6>,
+    /// `/consoles/find` (13.1.13): found, missed, limited (too many misses, shared with
+    /// `/rooms/find`), and the gate's words.
+    pub consoles_find: Counters<5>,
     pub previews: Counters<9>,
     pub knocks: Counters<7>,
-    pub out_bytes: Counters<8>,
+    pub out_bytes: Counters<9>,
     pub throttled: Counters<6>,
     /// Test hook: a resident size to use instead of the real one (0: the real one).
     mem_override: AtomicU64,
@@ -143,6 +146,7 @@ impl Default for RoomMetrics {
             status: Counters::new(["ok", "limited", "off", "blocked", "update"]),
             art: Counters::new(["ok", "limited", "off", "blocked", "update"]),
             find: Counters::new(["found", "missed", "limited", "off", "blocked", "update"]),
+            consoles_find: Counters::new(["found", "missed", "limited", "blocked", "update"]),
             previews: Counters::new([
                 "relayed", "answered", "cached", "timeout", "off", "limited", "none", "refused",
                 "update",
@@ -157,7 +161,7 @@ impl Default for RoomMetrics {
                 "bad",
             ]),
             out_bytes: Counters::new([
-                "list", "status", "preview", "ws", "admin", "refused", "art", "find",
+                "list", "status", "preview", "ws", "admin", "refused", "art", "find", "console",
             ]),
             throttled: Counters::new(["list", "status", "preview", "knock", "connect", "socket"]),
             mem_override: AtomicU64::new(0),
@@ -454,6 +458,18 @@ pub struct Card {
     /// characters, never the code. `/rooms/find` answers this card for it, whatever its
     /// visibility. None: not said, or not a fingerprint (dropped, never a reason to refuse).
     pub ck: Option<String>,
+    /// The stream's codec (`codec`, 13.1.11): "h264" or "hevc". An app that shows H.264 only
+    /// (PS5Upload Play on a PS4) marks the other rooms. None: not said (an older engine, or no
+    /// stream yet); anything else is dropped, never a reason to refuse.
+    pub codec: Option<&'static str>,
+}
+
+/// The stream codecs a card may say ([`Card::codec`]).
+pub const CODECS: [&str; 2] = ["h264", "hevc"];
+
+/// A card's `codec`: one of [`CODECS`], else none.
+pub fn valid_codec(s: &str) -> Option<&'static str> {
+    CODECS.iter().find(|c| **c == s).copied()
 }
 
 /// The length of a room code's fingerprint (`ck`): base64url of 16 bytes, no padding.
@@ -473,6 +489,39 @@ pub fn code_key(code: &str) -> String {
     let mut h = Sha256::new();
     h.update(CK_DOMAIN.as_bytes());
     h.update(code.to_ascii_uppercase().as_bytes());
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&h.finalize()[..16])
+}
+
+/// The length of a console code's fingerprint (`cc`, 13.1.13): base64url of 16 bytes.
+pub const CC_LEN: usize = 22;
+/// What a console code's fingerprint hashes before the code.
+pub const CC_DOMAIN: &str = "ps5upload-console-code/1:";
+/// The length of a console's key (`pk` of `ccode`): base64url of a 65-byte P-256 point.
+pub const CONSOLE_PK_LEN: usize = 87;
+
+/// A `ccode`'s `cc`: exactly [`CC_LEN`] base64url characters.
+pub fn valid_cc(s: &str) -> bool {
+    is_b64url(s, CC_LEN)
+}
+
+/// A `ccode`'s `pk`: exactly [`CONSOLE_PK_LEN`] base64url characters.
+pub fn valid_console_pk(s: &str) -> bool {
+    is_b64url(s, CONSOLE_PK_LEN)
+}
+
+/// The fingerprint of a console code (PS5Upload Play's home screen, `XXX-XXX`), as Play sends it
+/// in `ccode` and phones ask `/consoles/find` with it:
+/// base64url(SHA-256(`CC_DOMAIN` + the 6 characters upper case)[..16]). Dashes and spaces are
+/// left out. The hub itself never computes one (it never sees a code); apps and tests do.
+pub fn console_code_key(code: &str) -> String {
+    let code: String = code
+        .chars()
+        .filter(|c| !matches!(c, '-' | ' '))
+        .map(|c| c.to_ascii_uppercase())
+        .collect();
+    let mut h = Sha256::new();
+    h.update(CC_DOMAIN.as_bytes());
+    h.update(code.as_bytes());
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&h.finalize()[..16])
 }
 
@@ -513,8 +562,9 @@ pub struct Art {
     pub id: String,
 }
 
-/// The most viewers a card may say a room takes (engines allow 4 today).
-pub const VIEWERS_MAX: u8 = 8;
+/// The most viewers a card may say a room takes (engines allow 16 from 13.1.12; `v16` in
+/// [`HUB_CAPS`] tells them this hub takes it).
+pub const VIEWERS_MAX: u8 = 16;
 
 /// The longest blur code a card may carry (base64url characters).
 pub const ART_MAX_LEN: usize = 48;
@@ -737,6 +787,8 @@ pub fn parse_card(v: &Value, words: &[String]) -> Result<Card, &'static str> {
     let net = text("net").and_then(valid_net);
     // The code's fingerprint as well: anything but one is dropped.
     let ck = text("ck").filter(|c| valid_ck(c)).map(str::to_string);
+    // The stream's codec too: anything but "h264" or "hevc" is dropped.
+    let codec = text("codec").and_then(valid_codec);
     Ok(Card {
         listed,
         locked,
@@ -758,6 +810,7 @@ pub fn parse_card(v: &Value, words: &[String]) -> Result<Card, &'static str> {
         sum,
         up_s,
         ck,
+        codec,
     })
 }
 
@@ -862,6 +915,12 @@ fn parse_summary(o: &Map<String, Value>, up_s: Option<u32>) -> Result<Card, &'st
         sum: Summary::Only,
         up_s,
         ck,
+        // For `/rooms/find` only, as the rest of what a knock needs.
+        codec: o
+            .get("codec")
+            .and_then(Value::as_str)
+            .filter(|_| found)
+            .and_then(valid_codec),
     })
 }
 
@@ -1254,6 +1313,61 @@ impl RoomsState {
 
     pub(crate) fn conn_closed(&mut self, conn: u64) {
         self.conn_rate.remove(&conn);
+    }
+
+    /// How long a lookup by code (`/rooms/find`, `/consoles/find`: one set of buckets) from `ip`
+    /// (in IPv6 /48 `site`) must wait for a miss: the longest of its client's, its site's and
+    /// the hub's (None: it may look).
+    fn miss_wait(
+        &mut self,
+        cfg: &RoomsConfig,
+        ip: IpKey,
+        site: Option<u64>,
+        now: Instant,
+    ) -> Option<std::time::Duration> {
+        let cap = self.max_tracked;
+        let all = cfg.find_misses_all;
+        [
+            bucket_wait(&mut self.find_misses, ip, cfg.find_misses, cap, now),
+            site.and_then(|s| {
+                bucket_wait(
+                    &mut self.find_misses_site,
+                    s,
+                    cfg.find_misses_v6_site,
+                    cap,
+                    now,
+                )
+            }),
+            self.find_misses_all
+                .get_or_insert_with(|| Bucket::full(all, now))
+                .wait(all, now),
+        ]
+        .into_iter()
+        .flatten()
+        .max()
+    }
+
+    /// One miss of a lookup by code: a token from the client's, its site's and the hub's bucket.
+    fn take_miss(&mut self, cfg: &RoomsConfig, ip: IpKey, site: Option<u64>, now: Instant) {
+        let rule = cfg.find_misses;
+        let _ = self
+            .find_misses
+            .entry(ip)
+            .or_insert_with(|| Bucket::full(rule, now))
+            .take(rule, now);
+        if let Some(s) = site {
+            let rule = cfg.find_misses_v6_site;
+            let _ = self
+                .find_misses_site
+                .entry(s)
+                .or_insert_with(|| Bucket::full(rule, now))
+                .take(rule, now);
+        }
+        let all = cfg.find_misses_all;
+        let _ = self
+            .find_misses_all
+            .get_or_insert_with(|| Bucket::full(all, now))
+            .take(all, now);
     }
 
     /// Moves `room` from the art index entry of `old` to that of `new` (either may be none).
@@ -1866,6 +1980,8 @@ pub enum Ask {
     Art,
     Preview,
     Find,
+    /// `/consoles/find` (13.1.13).
+    Console,
 }
 
 impl Ask {
@@ -1874,7 +1990,7 @@ impl Ask {
             Ask::List => Class::List,
             // The cover lookup shares the friends lookup's bucket: both are small asks by id.
             // So does the lookup by code: a small ask, made once per code typed.
-            Ask::Status | Ask::Art | Ask::Find => Class::Status,
+            Ask::Status | Ask::Art | Ask::Find | Ask::Console => Class::Status,
             Ask::Preview => Class::Preview,
         }
     }
@@ -1936,6 +2052,7 @@ pub fn update_answer(ask: Ask, policy: &crate::client::Policy, app_latest: Optio
         Ask::Art => json!({"art": {}}),
         // No app that does not name itself asks by code (13.1.10 and newer do): found nothing.
         Ask::Find => json!({"why": "no_room"}),
+        Ask::Console => json!({"why": "no_console"}),
         // Details of the card (any id: this app only knows the card's): the same words.
         Ask::Preview => json!({
             "proto": UPDATE_CARD_PROTO,
@@ -2356,6 +2473,10 @@ fn build_list(
         if let Some(n) = k.net {
             e.insert("net".into(), json!(n));
         }
+        // The stream's codec ("h264" | "hevc"), when its engine said one.
+        if let Some(c) = k.codec {
+            e.insert("codec".into(), json!(c));
+        }
         e.insert(
             "age_s".into(),
             json!(now.duration_since(a.created).as_secs()),
@@ -2516,6 +2637,9 @@ fn status_entry(a: &Ad) -> Map<String, Value> {
     if let Some(pk) = &k.pk {
         e.insert("pk".into(), json!(pk));
     }
+    if let Some(c) = k.codec {
+        e.insert("codec".into(), json!(c));
+    }
     e
 }
 
@@ -2608,12 +2732,10 @@ pub(crate) async fn find_handler(
             return *r;
         }
     };
-    let rule = sh.config.rooms.find_misses;
-    let site_rule = sh.config.rooms.find_misses_v6_site;
-    let all_rule = sh.config.rooms.find_misses_all;
     let now = Instant::now();
     let q = q.unwrap_or_default();
     let k = parse_find_query(&q);
+    let site = crate::limits::v6_site(client_ip(&sh.config, peer.ip(), &headers));
     let mut st = sh.state.lock().unwrap_or_else(|e| e.into_inner());
     let lobby = &mut st.lobby;
     if !lobby.control.rooms {
@@ -2623,23 +2745,10 @@ pub(crate) async fn find_handler(
     }
     // Out of misses (this client's, its IPv6 /48's or the hub's): refused before looking, so a
     // guesser learns nothing more until it waits.
-    let site = crate::limits::v6_site(client_ip(&sh.config, peer.ip(), &headers));
-    let cap = lobby.max_tracked;
-    let wait = [
-        bucket_wait(&mut lobby.find_misses, ip, rule, cap, now),
-        site.and_then(|s| bucket_wait(&mut lobby.find_misses_site, s, site_rule, cap, now)),
-        lobby
-            .find_misses_all
-            .get_or_insert_with(|| Bucket::full(all_rule, now))
-            .wait(all_rule, now),
-    ]
-    .into_iter()
-    .flatten()
-    .max();
-    if let Some(w) = wait {
+    if let Some(w) = lobby.miss_wait(&sh.config.rooms, ip, site, now) {
         drop(st);
         m.find.inc("limited");
-        return rate_limited(w.as_secs_f64().ceil().max(1.0) as u64, origin.as_ref());
+        return rate_limited(w, origin.as_ref());
     }
     let found = k
         .and_then(|k| lobby.ck_rooms.get(k))
@@ -2657,25 +2766,71 @@ pub(crate) async fn find_handler(
             json_response(StatusCode::OK, body, origin.as_ref(), 0)
         }
         None => {
-            let _ = lobby
-                .find_misses
-                .entry(ip)
-                .or_insert_with(|| Bucket::full(rule, now))
-                .take(rule, now);
-            if let Some(s) = site {
-                let _ = lobby
-                    .find_misses_site
-                    .entry(s)
-                    .or_insert_with(|| Bucket::full(site_rule, now))
-                    .take(site_rule, now);
-            }
-            if let Some(b) = lobby.find_misses_all.as_mut() {
-                let _ = b.take(all_rule, now);
-            }
+            lobby.take_miss(&sh.config.rooms, ip, site, now);
             drop(st);
             m.find.inc("missed");
             let body = "{\"why\":\"no_room\"}";
             m.out("find", body.len());
+            json_response(StatusCode::NOT_FOUND, body.into(), origin.as_ref(), 0)
+        }
+    }
+}
+
+/// The fingerprint a `/consoles/find` query asks for (`k=`), when it is one.
+pub fn parse_console_query(q: &str) -> Option<&str> {
+    if q.len() > 256 {
+        return None;
+    }
+    q.split('&')
+        .find_map(|kv| kv.strip_prefix("k="))
+        .filter(|k| valid_cc(k))
+}
+
+/// `GET /consoles/find?k=<cc>` (13.1.13): the plain room whose host said this console code
+/// fingerprint (`ccode`) and that console's key, `{"room","pk"}` and nothing else. Misses are
+/// limited exactly as on `/rooms/find`, in the same buckets (a miss on either counts on both);
+/// hits take nothing. The fingerprint is never logged or kept.
+pub(crate) async fn console_find_handler(
+    AxState(sh): AxState<Arc<Shared>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    RawQuery(q): RawQuery,
+) -> Response {
+    let m = &sh.rooms;
+    let (ip, origin) = match gate(&sh, peer, &headers, Ask::Console) {
+        Ok(x) => x,
+        Err(r) => {
+            m.consoles_find.inc(gate_label(&r));
+            return *r;
+        }
+    };
+    let now = Instant::now();
+    let q = q.unwrap_or_default();
+    let k = parse_console_query(&q);
+    let site = crate::limits::v6_site(client_ip(&sh.config, peer.ip(), &headers));
+    let mut guard = sh.state.lock().unwrap_or_else(|e| e.into_inner());
+    let st = &mut *guard;
+    if let Some(w) = st.lobby.miss_wait(&sh.config.rooms, ip, site, now) {
+        drop(guard);
+        m.consoles_find.inc("limited");
+        return rate_limited(w, origin.as_ref());
+    }
+    let found = k
+        .and_then(|k| st.find_console(k))
+        .map(|(room, pk)| json!({"room": room, "pk": pk}).to_string());
+    match found {
+        Some(body) => {
+            drop(guard);
+            m.consoles_find.inc("found");
+            m.out("console", body.len());
+            json_response(StatusCode::OK, body, origin.as_ref(), 0)
+        }
+        None => {
+            st.lobby.take_miss(&sh.config.rooms, ip, site, now);
+            drop(guard);
+            m.consoles_find.inc("missed");
+            let body = "{\"why\":\"no_console\"}";
+            m.out("console", body.len());
             json_response(StatusCode::NOT_FOUND, body.into(), origin.as_ref(), 0)
         }
     }
@@ -2701,8 +2856,9 @@ fn bucket_wait<K: std::hash::Hash + Eq>(
     }
 }
 
-/// `429 {"why":"rate_limited","retry_s":N}` with `Retry-After`.
-fn rate_limited(retry: u64, origin: Option<&HeaderValue>) -> Response {
+/// `429 {"why":"rate_limited","retry_s":N}` with `Retry-After` (`wait` rounded up, at least 1 s).
+fn rate_limited(wait: std::time::Duration, origin: Option<&HeaderValue>) -> Response {
+    let retry = wait.as_secs_f64().ceil().max(1.0) as u64;
     let mut r = json_response(
         StatusCode::TOO_MANY_REQUESTS,
         json!({"why": "rate_limited", "retry_s": retry}).to_string(),
@@ -3137,6 +3293,12 @@ pub(crate) fn render(sh: &Shared) -> String {
         "result",
         "Room lookups by code fingerprint.",
     );
+    m.consoles_find.render(
+        &mut s,
+        "hub_consoles_find_total",
+        "result",
+        "Console lookups by console code fingerprint.",
+    );
     m.previews
         .render(&mut s, "hub_previews_total", "result", "Relayed previews.");
     m.knocks.render(
@@ -3293,6 +3455,30 @@ mod tests {
     /// A code's fingerprint: the same on every engine and app (the vector is Python's
     /// `base64.urlsafe_b64encode(sha256(b"ps5upload-room-code/1:K7M2QX").digest()[:16])`), the
     /// code's case does not matter, and a card takes one or drops what is not one.
+    /// A console code's fingerprint (13.1.13): its own domain, fixed (Python's
+    /// `base64.urlsafe_b64encode(sha256(b"ps5upload-console-code/1:7KM29P").digest()[:16])`),
+    /// case, dashes and spaces left out.
+    #[test]
+    fn a_console_code_fingerprint_is_fixed() {
+        assert_eq!(console_code_key("7KM29P"), "ao25WCUFi40DNwhIhiTpDg");
+        assert_eq!(console_code_key("7km-29p"), console_code_key("7KM29P"));
+        assert_eq!(console_code_key(" 7KM 29P "), console_code_key("7KM29P"));
+        assert_ne!(console_code_key("7KM29P"), code_key("7KM29P"));
+        assert!(valid_cc(&console_code_key("7KM29P")));
+        assert!(!valid_cc("7KM29P"));
+        assert!(valid_console_pk(&"B".repeat(CONSOLE_PK_LEN)));
+        assert!(!valid_console_pk(&"B".repeat(CONSOLE_PK_LEN - 1)));
+        assert!(!valid_console_pk(&format!(
+            "{}+",
+            "B".repeat(CONSOLE_PK_LEN - 1)
+        )));
+        assert_eq!(
+            parse_console_query(&format!("x=1&k={}", console_code_key("7KM29P"))),
+            Some(console_code_key("7KM29P").as_str())
+        );
+        assert_eq!(parse_console_query("k=short"), None);
+    }
+
     #[test]
     fn a_code_fingerprint_is_fixed_and_a_card_drops_a_bad_one() {
         assert_eq!(code_key("K7M2QX"), "MIR1CYPYcDD89kfjB2Bl9w");
@@ -3555,7 +3741,7 @@ mod tests {
             ("slots", json!([1, 9]), "bad"),
             ("slots", json!([1]), "bad"),
             ("viewers", json!([3, 2]), "bad"),
-            ("viewers", json!([0, 9]), "bad"),
+            ("viewers", json!([0, 17]), "bad"),
             ("viewers", json!([1]), "bad"),
             ("viewers", json!([0, 2, 1]), "bad"),
             ("viewers", json!([-1, 2]), "bad"),

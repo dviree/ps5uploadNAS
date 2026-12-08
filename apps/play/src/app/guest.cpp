@@ -343,7 +343,10 @@ void Guest::run() noexcept
                     ws_.send_text("{\"leave\":1}");
                 net::sleep_ms(50);
                 ws_.close();
-                joined_ = false;
+                // The stream's sinks end here too: the decoder went back, and the menu's sound
+                // came back, only when the host ended the room, never on Leave.
+                if (joined_.exchange(false))
+                    sinks_.end();
                 set_phase(GuestView::ended, "left");
                 final_state = true;
                 break;
@@ -782,6 +785,16 @@ void Guest::handle_text(const char *t, std::size_t n) noexcept
         view_.move_first = e.move_first;
         view_.took_host = e.took_host;
         view_.wait_profile = e.wait_profile;
+        copy(view_.pick, sizeof view_.pick, e.pick);
+        view_.queue_pos = e.queue_pos;
+        view_.host_pick = e.host_pick;
+        copy(view_.free_guest, sizeof view_.free_guest, e.free_guest);
+        view_.picker = e.picker;
+        view_.guard_on_host = e.guard_on_host;
+        view_.guard_blocked = e.guard_blocked;
+        view_.auto_given = e.auto_given;
+        copy(view_.guard_host, sizeof view_.guard_host, e.guard_host);
+        ++view_.statuses;
         pthread_mutex_unlock(&lock_);
         break;
     case proto::GuestEvent::rumble_light:

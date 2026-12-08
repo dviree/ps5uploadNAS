@@ -1,6 +1,6 @@
 import { readFile } from "node:fs/promises";
 import { expect, test, type Page, type WebSocketRoute } from "@playwright/test";
-import { routeEngine } from "./fixtures/engine";
+import { routeEngine, toRoomCheck } from "./fixtures/engine";
 
 // Play Together (#641): friends play the host's PS5 as Player 2–4. The host opens it from the
 // stream bar (QR, Allow, Remove); a friend's browser opens /join (the engine's join_page.html,
@@ -232,6 +232,7 @@ test("Play together and Play my PS5 are one stream: switching pages never restar
   await page.getByRole("radio", { name: "Play Room" }).click({ timeout: 30_000 });
   await expect(page.getByTestId("pt-start")).toContainText("Play your PS5 games with friends");
   await expect(page.getByTestId("rp-start")).toHaveCount(0);
+  await toRoomCheck(page);
   await page.getByTestId("pt-start-invite").click();
 
   // Start and invite: the stream, then Play Together opened with its invite.
@@ -276,6 +277,7 @@ test("Play together with no console set up says so, and Start and invite waits",
   await routeEngine(page, (path) => (path === "/api/version" ? { version: "10.8.0", caps: {} } : path === "/api/ps5/rp/session" ? { host: null } : {}));
   await page.goto("/play", { waitUntil: "domcontentloaded" });
   await page.getByRole("radio", { name: "Play Room" }).click({ timeout: 30_000 });
+  await toRoomCheck(page);
   await expect(page.getByTestId("pt-start-invite")).toBeDisabled();
   await expect(page.getByTestId("play-open-setup")).toBeVisible();
 });
@@ -312,7 +314,7 @@ test("an old helper is pointed at the update", async ({ page }) => {
 });
 
 /** The guest page as the engine serves it. Unless `ask`, this browser already chose to stay in
- *  the browser (the "Open in the PS5Upload app?" question, OpenInAppGate). */
+ *  the browser (remembered on "How do you want to play?", JoinChooser). */
 async function serveJoinPage(page: Page, { ask = false }: { ask?: boolean } = {}) {
   const html = await readFile(new URL("../../engine/crates/ps5upload-engine/src/join_page.html", import.meta.url), "utf8");
   await page.route("**/join", (route) => route.fulfill({ contentType: "text/html", body: html }));
@@ -325,10 +327,15 @@ async function serveJoinPage(page: Page, { ask = false }: { ask?: boolean } = {}
   if (!ask) await page.addInitScript(() => localStorage.setItem("ps5upload.openIn", "browser"));
 }
 
-test("a friend's browser asks first: the PS5Upload app, or carry on in the browser", async ({ page }) => {
+test("a friend's browser asks first: the PS5Upload app, this browser, or their own PS5 / PS4", async ({ page }) => {
   await serveJoinPage(page, { ask: true });
   await page.goto(`/join#i=${INVITE}&n=Ann`, { waitUntil: "domcontentloaded" });
-  await expect(page.getByTestId("open-in-gate")).toContainText("Open in the PS5Upload app?");
+  await expect(page.getByTestId("join-chooser")).toContainText("How do you want to play?");
+  await expect(page.getByTestId("open-in-app")).toHaveText("Open in the PS5Upload app");
+  await expect(page.getByTestId("choose-download")).toHaveAttribute("href", "https://ps5upload.phantomptr.com/#download");
+  await expect(page.getByTestId("choose-ps5")).toHaveText("Play on my PS5 / PS4");
+  // An invite says nothing about viewers: no Watch.
+  await expect(page.getByTestId("choose-watch")).toHaveCount(0);
   await expect(page.getByTestId("join-name-step")).toHaveCount(0);
   await page.getByTestId("open-in-remember").check();
   await page.getByTestId("open-in-browser").click();
@@ -336,7 +343,7 @@ test("a friend's browser asks first: the PS5Upload app, or carry on in the brows
   // Remembered: the next link goes straight to the page.
   await page.reload({ waitUntil: "domcontentloaded" });
   await expect(page.getByTestId("join-name-step")).toBeVisible();
-  await expect(page.getByTestId("open-in-gate")).toHaveCount(0);
+  await expect(page.getByTestId("join-chooser")).toHaveCount(0);
 });
 
 test("a browser that carried on without remembering isn't asked again on a reload", async ({ page }) => {
@@ -346,7 +353,7 @@ test("a browser that carried on without remembering isn't asked again on a reloa
   await expect(page.getByTestId("join-name-step")).toBeVisible();
   await page.reload({ waitUntil: "domcontentloaded" });
   await expect(page.getByTestId("join-name-step")).toBeVisible();
-  await expect(page.getByTestId("open-in-gate")).toHaveCount(0);
+  await expect(page.getByTestId("join-chooser")).toHaveCount(0);
 });
 
 /** One second of 320x240 H.264 as the engine forwards it (kind 0 header, kind 1 frames). */
@@ -431,7 +438,7 @@ test("a friend's browser joins, plays as Player 2, and survives a dropped connec
 
   allow();
   await expect(page.getByTestId("join-player")).toHaveText("You are Player 2");
-  await expect(page.getByTestId("join-picking")).toHaveText("Press PS, then pick Quick Play on the TV");
+  await expect(page.getByTestId("join-picking")).toHaveText("Press PS and choose Quick Play.");
   await expect(page.getByTestId("join-guide")).toContainText("On your controller, press PS once");
   await expect(page.getByTestId("join-pad")).toHaveText("Your controller is ready");
   await expect.poll(() => page.getByTestId("watch-canvas").evaluate((c) => (c as HTMLCanvasElement).width)).toBe(320);
@@ -613,9 +620,8 @@ test("the host stopping keeps the friend's place until they play again", async (
   await page.getByTestId("join-go").click();
   await expect(page.getByTestId("join-player")).toBeVisible({ timeout: 30_000 });
   bye();
-  await expect(page.getByTestId("join-host-away")).toContainText(
-    /The host stopped playing — waiting for them to start again \(0:[0-5]\d\)/,
-  );
+  await expect(page.getByTestId("join-host-away")).toHaveText("The host's stream stopped. Waiting for the host…");
+  await expect(page.getByTestId("join-host-away-left")).toContainText(/Your place is kept for 0:[0-5]\d\./);
   await expect.poll(() => hellos.length).toBe(2);
   expect(hellos[1].resume).toBe("T");
   back();
@@ -628,6 +634,33 @@ test("the host stopping keeps the friend's place until they play again", async (
   await page.getByTestId("join-reconnecting-leave").click();
   await expect(page.getByTestId("join-reconnecting")).toHaveCount(0);
   await expect(page.getByTestId("join-go")).toBeVisible();
+});
+
+test("while the PS5's picker may be up: one banner at the top, never the host's profile", async ({ page }) => {
+  await serveJoinPage(page);
+  let send: (status: Record<string, unknown>) => void = () => {};
+  await page.routeWebSocket(/\/api\/join\/ws/, (ws) => {
+    ws.onMessage((m) => {
+      if (typeof m !== "string" || !m.includes("hello")) return;
+      ws.send(JSON.stringify({ stage: "joined", player: 2, token: "T", hevc: false }));
+      send = (status) => ws.send(JSON.stringify({ status: { player: 2, state: "picking_user", host: "Ann", pick: "picking", ...status } }));
+      send({ picker: true, pick_guard: { on_host: false, blocked: false, host: "Ann" } });
+    });
+  });
+  await page.goto(`/join#i=${INVITE}&n=Ann`, { waitUntil: "domcontentloaded" });
+  await page.getByTestId("join-name").fill("Ben");
+  await page.getByTestId("join-go").click();
+  const banner = page.getByTestId("join-picker-banner");
+  await expect(banner).toHaveText("Never pick Ann's profile: it ends the game for everyone. Choose Add User › Play quickly.", { timeout: 30_000 });
+  // The older hints and the guide card don't draw over the middle of the picture meanwhile.
+  await expect(page.getByTestId("join-picking")).toHaveCount(0);
+  await expect(page.getByTestId("join-guide")).toHaveCount(0);
+  send({ picker: true, pick_guard: { on_host: true, blocked: true, host: "Ann" } });
+  await expect(banner).toHaveText(
+    "That's Ann's profile: picking it ends the game for everyone. Move to Add User › Play quickly, or another user, then press ✕.",
+  );
+  send({ picker: false, pick: "playing" });
+  await expect(banner).toHaveCount(0);
 });
 
 test("the host ending Play Together tells the friend at once", async ({ page }) => {

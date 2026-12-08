@@ -1,5 +1,5 @@
 import { expect, test, type Page } from "@playwright/test";
-import { routeEngine, seedConsole } from "./fixtures/engine";
+import { routeEngine, seedConsole, toRoomCheck } from "./fixtures/engine";
 
 // Viewers in Play Rooms, the host's side: people who watch and hear with no seat and no
 // controller. The setting (create and live), an ask to watch, the people list in two groups,
@@ -139,7 +139,7 @@ async function setUp(page: Page) {
 
 const last = (posts: Array<{ path: string; body: Record<string, unknown> }>, path: string) => posts.filter((p) => p.path === path).at(-1)?.body;
 
-test("the Viewers setting: Off to 4 when creating a room and live, with the one-time note", async ({ page }) => {
+test("the Viewers setting: Off to 16 when creating a room and live, with the upload line and the one-time note", async ({ page }) => {
   const { room } = await setUp(page);
   room.anywhere = true;
   await page.goto("/play", { waitUntil: "domcontentloaded" });
@@ -148,7 +148,10 @@ test("the Viewers setting: Off to 4 when creating a room and live, with the one-
   // Viewers is one of the few settings shown without opening Advanced.
   // What the engine keeps (2), with what a viewer is and costs.
   const choice = create.getByTestId("room-viewers");
-  await expect(choice.getByRole("radio")).toHaveText(["Off", "1", "2", "3", "4"]);
+  await expect(choice.getByRole("radio")).toHaveText(["Off", ...Array.from({ length: 16 }, (_, i) => String(i + 1))]);
+  // What viewers cost: about the stream's rate each (Auto: up to 15 Mbps).
+  await expect(create.getByTestId("room-viewers-upload")).toHaveText("Each viewer uses about 15 Mbps of your upload (30 Mbps for 2).");
+  await expect(create.getByTestId("room-viewers-golive")).toHaveCount(0);
   await expect(choice.getByTestId("room-viewers-2")).toHaveAttribute("aria-checked", "true");
   await expect(create.getByTestId("room-viewers-hint")).toContainText("Viewers watch without a controller");
   // A Private room: only people the host invited ask, so no note yet.
@@ -159,9 +162,14 @@ test("the Viewers setting: Off to 4 when creating a room and live, with the one-
   await page.getByRole("alertdialog").getByRole("button", { name: "Make public" }).click();
   await expect(create.getByTestId("room-viewers-trust")).toContainText("A viewer sees everything on your PS5's screen");
   expect(await page.evaluate(() => window.localStorage.getItem("ps5upload.rooms.viewersNote"))).toBe("1");
+  // Many viewers: Go live is the way for a bigger audience.
+  await choice.getByTestId("room-viewers-12").click();
+  await expect(create.getByTestId("room-viewers-golive")).toHaveText("For a bigger audience, use Go live.");
   await choice.getByTestId("room-viewers-3").click();
   await expect(choice.getByTestId("room-viewers-3")).toHaveAttribute("aria-checked", "true");
+  await expect(create.getByTestId("room-viewers-golive")).toHaveCount(0);
 
+  await toRoomCheck(page);
   await page.getByTestId("pt-start-invite").click();
   const panel = page.getByTestId("pt-panel");
   await expect(panel.getByTestId("pt-url")).toHaveText(LINK, { timeout: 15_000 });
@@ -182,10 +190,10 @@ test("the Viewers setting: Off to 4 when creating a room and live, with the one-
   await expect.poll(() => last(room.posts, "/api/join/room")).toEqual({ addr: ADDR, viewers: 0 });
   await expect(panel.getByTestId("pt-viewers")).toHaveCount(0);
 
-  // On a phone the five choices and their help stay inside the panel.
+  // On a phone the choices (they wrap) and their help stay inside the panel.
   await live.getByTestId("room-settings-viewers-2").click();
   await page.setViewportSize({ width: 360, height: 800 });
-  for (const n of [0, 1, 2, 3, 4]) {
+  for (const n of [0, 1, 2, 3, 4, 8, 16]) {
     const b = await live.getByTestId(`room-settings-viewers-${n}`).boundingBox();
     expect((b?.x ?? 0) + (b?.width ?? 0)).toBeLessThanOrEqual(360);
     expect(b?.x ?? -1).toBeGreaterThanOrEqual(0);
@@ -197,6 +205,7 @@ test("an ask to watch, players and viewers in two groups, pause and resume, a se
   room.guests.push({ id: 4, name: "Sam", player: 2, state: "playing", role: "player", caps: ["viewers", "ready"], connected: true });
   await page.goto("/play", { waitUntil: "domcontentloaded" });
   await page.getByRole("radio", { name: "Play Room" }).click({ timeout: 30_000 });
+  await toRoomCheck(page);
   await page.getByTestId("pt-start-invite").click();
   const panel = page.getByTestId("pt-panel");
   await expect(panel.getByTestId("pt-url")).toHaveText(LINK, { timeout: 15_000 });
@@ -331,6 +340,7 @@ test("a viewer asks for a seat: on their row, over the picture, away from Play; 
   room.guests.push({ id: 5, name: "Old", player: 3, state: "playing", role: "player", caps: [], can_watch: false, connected: true });
   await page.goto("/play", { waitUntil: "domcontentloaded" });
   await page.getByRole("radio", { name: "Play Room" }).click({ timeout: 30_000 });
+  await toRoomCheck(page);
   await page.getByTestId("pt-start-invite").click();
   const panel = page.getByTestId("pt-panel");
   await expect(panel.getByTestId("pt-url")).toHaveText(LINK, { timeout: 15_000 });
@@ -378,6 +388,7 @@ test("many wrong room codes: the host is told and makes a new code in one press"
   const { room } = await setUp(page);
   await page.goto("/play", { waitUntil: "domcontentloaded" });
   await page.getByRole("radio", { name: "Play Room" }).click({ timeout: 30_000 });
+  await toRoomCheck(page);
   await page.getByTestId("pt-start-invite").click();
   const panel = page.getByTestId("pt-panel");
   await expect(panel.getByTestId("pt-url")).toHaveText(LINK, { timeout: 15_000 });

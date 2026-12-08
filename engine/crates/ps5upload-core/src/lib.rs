@@ -1,4 +1,5 @@
 pub mod activity;
+pub mod addon_uninstall;
 pub mod app_lifecycle;
 pub mod appmeta_heal;
 pub mod archive_extract;
@@ -30,6 +31,7 @@ pub mod home_restart;
 pub mod host_info;
 pub mod host_names;
 pub mod hw;
+pub mod install_cancel;
 pub mod installer_client;
 pub mod kraken;
 pub mod leases;

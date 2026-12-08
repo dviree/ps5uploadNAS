@@ -127,7 +127,7 @@ async fn lobby(t: &T, n: u32, xff: &str) -> (Ws, String, String) {
     assert_eq!(m["lobby"], true);
     assert_eq!(
         m["caps"],
-        json!(["ads", "cid", "knock", "preview", "status", "sum"])
+        json!(["ads", "cid", "knock", "preview", "status", "sum", "v16"])
     );
     let nonce = m["ad_pow"]["n"].as_str().unwrap().to_string();
     assert_eq!(m["ad_pow"]["bits"], 8);
@@ -410,7 +410,10 @@ async fn limits_per_socket_ip_hub_and_creates() {
     let r = room_for_secret(&s);
     let mut plain = ws(&t, &ip(90)).await;
     send(&mut plain, json!({"v":1,"t":"host","room":r,"secret":s})).await;
-    assert_eq!(recv(&mut plain).await, json!({"t":"hosted","room":r}));
+    assert_eq!(
+        recv(&mut plain).await,
+        json!({"t":"hosted","room":r,"caps":["ccode"]})
+    );
     send(
         &mut plain,
         json!({"t":"ad","ad":card("Plain room"),"pow":"0"}),
@@ -2194,4 +2197,338 @@ async fn no_answer_ever_holds_a_cards_code_fingerprint() {
             assert!(!b.contains(&ck(code)), "the {code} fingerprint in: {b}");
         }
     }
+}
+
+// ── The stream's codec (`codec`, 13.1.11) ───────────────────────────────────────────────────────
+
+/// A card may say the stream's codec ("h264" or "hevc"), so PS5Upload Play on a PS4 (H.264 only)
+/// can mark rooms it can't show; the list and the friends lookup pass it on. A card without one,
+/// or with anything else there, is listed as before.
+#[tokio::test]
+async fn the_list_carries_the_streams_codec() {
+    let mut c = cfg();
+    c.rooms.list_cache = Duration::from_millis(50);
+    let t = start(c).await;
+    let with = |name: &str, codec: Value| {
+        let mut c = card(name);
+        c["codec"] = codec;
+        c
+    };
+    let (_h1, h264) = listed(&t, 1, &ip(1), with("H264 room", json!("h264"))).await;
+    let (_h2, hevc) = listed(&t, 2, &ip(2), with("Hevc room", json!("hevc"))).await;
+    let (_h3, old) = listed(&t, 3, &ip(3), card("Older room")).await;
+    let (_h4, odd) = listed(&t, 4, &ip(4), with("Odd room", json!("av1"))).await;
+
+    let l = get(&t, "/rooms", &ip(50)).await;
+    assert_eq!(l.status, 200);
+    let rooms = l.json()["rooms"].as_array().unwrap().clone();
+    assert_eq!(rooms.len(), 4);
+    let of = |r: &str| {
+        rooms
+            .iter()
+            .find(|x| x["room"] == r)
+            .unwrap_or_else(|| panic!("{r} listed"))
+            .clone()
+    };
+    assert_eq!(of(&h264)["codec"], json!("h264"));
+    assert_eq!(of(&hevc)["codec"], json!("hevc"));
+    assert!(of(&old).get("codec").is_none());
+    assert!(of(&odd).get("codec").is_none());
+    let s = get(&t, &format!("/rooms/status?r={h264}"), &ip(50)).await;
+    assert_eq!(
+        s.json()["rooms"][&h264]["codec"],
+        json!("h264"),
+        "{}",
+        s.body
+    );
+}
+
+// ── Console codes (`ccode`, `/consoles/find`, 13.1.13) ──────────────────────────────────────────
+
+use ps5upload_hub::rooms::console_code_key;
+
+fn console_path(code: &str) -> String {
+    format!("/consoles/find?k={}", console_code_key(code))
+}
+
+/// A console key as Play sends it: 87 base64url characters (a 65-byte P-256 point).
+fn console_pk(n: u32) -> String {
+    format!("B{n:A>86}")
+}
+
+/// A plain (invite) room's host: its socket and room id. Its `hosted` says it takes `ccode`.
+async fn plain_host(t: &T, n: u32, xff: &str) -> (Ws, String) {
+    let s = secret(n);
+    let r = room_for_secret(&s);
+    let mut h = ws(t, xff).await;
+    send(&mut h, json!({"v":1,"t":"host","room":r,"secret":s})).await;
+    assert_eq!(
+        recv(&mut h).await,
+        json!({"t":"hosted","room":r,"caps":["ccode"]})
+    );
+    (h, r)
+}
+
+async fn ccode(h: &mut Ws, code: Option<&str>, pk: &str) -> Value {
+    let m = match code {
+        Some(c) => json!({"v":1,"t":"ccode","cc":console_code_key(c),"pk":pk}),
+        None => json!({"v":1,"t":"ccode"}),
+    };
+    send(h, m).await;
+    recv(h).await
+}
+
+/// A console code points to its room and key, exactly `{"room","pk"}`; a new code replaces the
+/// old at once, a clear drops it, and it goes with the host's socket (closed, left or replaced)
+/// and the room. The code's case, dashes and spaces do not matter. Two live rooms with one code:
+/// only the same console key takes it over.
+#[tokio::test]
+async fn a_console_is_found_by_its_code_and_the_code_follows_the_host() {
+    let t = start(cfg()).await;
+    let (mut h, r) = plain_host(&t, 1, &ip(1)).await;
+    let pk = console_pk(1);
+    let ok = json!({"t":"ccode","ok":true});
+    assert_eq!(ccode(&mut h, Some("7KM29P"), &pk).await, ok);
+    let a = get(&t, &console_path("7km-29p"), &ip(9)).await;
+    assert_eq!(a.status, 200, "{}", a.body);
+    assert_eq!(a.json(), json!({"room": r, "pk": pk}));
+    assert_eq!(
+        a.header("cache-control").as_deref(),
+        Some("public, max-age=0")
+    );
+    assert_eq!(
+        a.header("content-type").as_deref(),
+        Some("application/json")
+    );
+    no_address(&a.body);
+    assert!(!a.body.contains(&console_code_key("7KM29P")));
+    assert_eq!(console_code_key("7KM 29P"), console_code_key("7KM29P"));
+
+    // Rotated: the new one replaces the old.
+    assert_eq!(ccode(&mut h, Some("ABC234"), &pk).await, ok);
+    let a = get(&t, &console_path("7KM29P"), &ip(9)).await;
+    assert_eq!(a.status, 404);
+    assert_eq!(a.json(), json!({"why": "no_console"}));
+    assert_eq!(get(&t, &console_path("ABC234"), &ip(9)).await.status, 200);
+    // Cleared.
+    assert_eq!(ccode(&mut h, None, "").await, ok);
+    assert_eq!(get(&t, &console_path("ABC234"), &ip(9)).await.status, 404);
+
+    // Replaced: gone with the old socket; the reclaiming socket sends it again.
+    assert_eq!(ccode(&mut h, Some("DEF567"), &pk).await, ok);
+    let s = secret(1);
+    let mut h2 = ws(&t, &ip(1)).await;
+    send(&mut h2, json!({"v":1,"t":"host","room":r,"secret":s})).await;
+    assert_eq!(
+        recv(&mut h2).await,
+        json!({"t":"hosted","room":r,"caps":["ccode"]})
+    );
+    assert_eq!(recv_close(&mut h).await, Some(4001));
+    assert_eq!(get(&t, &console_path("DEF567"), &ip(9)).await.status, 404);
+    assert_eq!(ccode(&mut h2, Some("DEF567"), &pk).await, ok);
+    assert_eq!(get(&t, &console_path("DEF567"), &ip(9)).await.status, 200);
+    // The host's socket drops: gone.
+    drop(h2);
+    eventually(|| metric(&t.hub.shared.metrics_text(), "hub_rooms_hosted") == 0).await;
+    assert_eq!(get(&t, &console_path("DEF567"), &ip(9)).await.status, 404);
+
+    // A host that leaves (closes the room) takes it too.
+    let (mut h3, _r3) = plain_host(&t, 3, &ip(3)).await;
+    assert_eq!(ccode(&mut h3, Some("GHJ789"), &pk).await, ok);
+    assert_eq!(get(&t, &console_path("GHJ789"), &ip(9)).await.status, 200);
+    send(&mut h3, json!({"v":1,"t":"leave"})).await;
+    let _ = recv_close(&mut h3).await;
+    assert_eq!(get(&t, &console_path("GHJ789"), &ip(9)).await.status, 404);
+
+    // One code, two live rooms: another console key can't take it (someone who saw the code on
+    // the TV would get that console's handoff); the same console's key can, and the older room
+    // clearing does not take it away.
+    let (mut ha, ra) = plain_host(&t, 4, &ip(4)).await;
+    let (mut hb, rb) = plain_host(&t, 5, &ip(5)).await;
+    assert_eq!(ccode(&mut ha, Some("KMN222"), &console_pk(4)).await, ok);
+    assert_eq!(
+        ccode(&mut hb, Some("KMN222"), &console_pk(5)).await,
+        json!({"t":"ccode","ok":false})
+    );
+    let a = get(&t, &console_path("KMN222"), &ip(9)).await;
+    assert_eq!(a.json(), json!({"room": ra, "pk": console_pk(4)}));
+    assert_eq!(ccode(&mut hb, Some("KMN222"), &console_pk(4)).await, ok);
+    assert_eq!(ccode(&mut ha, None, "").await, ok);
+    let a = get(&t, &console_path("KMN222"), &ip(9)).await;
+    assert_eq!(a.json(), json!({"room": rb, "pk": console_pk(4)}));
+
+    let m = t.hub.shared.metrics_text();
+    assert_eq!(metric(&m, "hub_consoles_find_total{result=\"found\"}"), 6);
+    assert!(metric(&m, "hub_out_bytes_total{class=\"console\"}") > 0);
+    // Neither a code nor a fingerprint is in a log line or the metrics.
+    for code in ["7KM29P", "ABC234", "DEF567", "GHJ789", "KMN222"] {
+        assert!(!m.contains(&console_code_key(code)));
+        for l in t.logs.lock().unwrap().iter() {
+            assert!(
+                !l.contains(&console_code_key(code)) && !l.contains(code),
+                "{l}"
+            );
+        }
+    }
+}
+
+/// `ccode` from anyone but a plain room's host, or with a bad fingerprint or key, is answered
+/// `ok:false` and the socket stays open; nothing is stored.
+#[tokio::test]
+async fn a_console_code_is_taken_only_from_a_plain_rooms_host() {
+    let t = start(cfg()).await;
+    let no = json!({"t":"ccode","ok":false});
+    let pk = console_pk(1);
+    // Not hosting yet.
+    let mut none = ws(&t, &ip(1)).await;
+    assert_eq!(ccode(&mut none, Some("AAA222"), &pk).await, no);
+    // A guest.
+    let (mut h, r) = plain_host(&t, 2, &ip(2)).await;
+    let mut g = ws(&t, &ip(3)).await;
+    send(&mut g, json!({"v":1,"t":"join","room":r})).await;
+    assert_eq!(recv(&mut g).await["t"], "joined");
+    assert_eq!(recv(&mut h).await["t"], "guest");
+    assert_eq!(ccode(&mut g, Some("AAA222"), &pk).await, no);
+    assert_eq!(ccode(&mut g, Some("AAA222"), &pk).await, no, "still open");
+    // A lobby's host.
+    let (mut lh, _lr, _n) = lobby(&t, 4, &ip(4)).await;
+    assert_eq!(ccode(&mut lh, Some("AAA222"), &pk).await, no);
+    // Bad fields from the right host.
+    for m in [
+        json!({"v":1,"t":"ccode","cc":"short","pk":pk}),
+        json!({"v":1,"t":"ccode","cc":console_code_key("AAA222"),"pk":"B".repeat(44)}),
+        json!({"v":1,"t":"ccode","cc":console_code_key("AAA222")}),
+        json!({"v":1,"t":"ccode","pk":pk}),
+        json!({"v":1,"t":"ccode","cc":7,"pk":pk}),
+        json!({"v":1,"t":"ccode","cc":null}),
+        json!({"v":1,"t":"ccode","cc":"A".repeat(21) + "=","pk":pk}),
+    ] {
+        send(&mut h, m.clone()).await;
+        assert_eq!(recv(&mut h).await, no, "{m}");
+    }
+    assert_eq!(get(&t, &console_path("AAA222"), &ip(9)).await.status, 404);
+    // And the host can still set one.
+    assert_eq!(
+        ccode(&mut h, Some("AAA222"), &pk).await,
+        json!({"t":"ccode","ok":true})
+    );
+    assert_eq!(get(&t, &console_path("AAA222"), &ip(9)).await.status, 200);
+}
+
+/// Misses on `/consoles/find` and `/rooms/find` come out of the same buckets: ten misses in all
+/// per client, then 429 `rate_limited` on both (even for a code that is there); hits take
+/// nothing; another client is not affected.
+#[tokio::test]
+async fn console_misses_share_the_code_lookup_limits() {
+    let t = start(cfg()).await;
+    let (mut h, r) = plain_host(&t, 1, &ip(1)).await;
+    let pk = console_pk(1);
+    assert_eq!(ccode(&mut h, Some("HIT234"), &pk).await["ok"], true);
+    let guesser = ip(20);
+    for _ in 0..5 {
+        assert_eq!(get(&t, &console_path("HIT234"), &guesser).await.status, 200);
+    }
+    for i in 0..5 {
+        let a = get(&t, &console_path(&format!("ZZZZ{i}2")), &guesser).await;
+        assert_eq!(a.status, 404, "console miss {i}");
+        let a = get(&t, &find_path(&format!("ZZZZ{i}2")), &guesser).await;
+        assert_eq!(a.status, 404, "room miss {i}");
+    }
+    for path in [
+        console_path("HIT234"),
+        find_path("ZZZZZZ"),
+        console_path("NOPE22"),
+    ] {
+        let a = get(&t, &path, &guesser).await;
+        assert_eq!(a.status, 429, "{path}");
+        let v = a.json();
+        assert_eq!(v["why"], "rate_limited");
+        let retry = v["retry_s"].as_u64().unwrap();
+        assert!((1..=60).contains(&retry), "{retry}");
+        assert_eq!(a.header("retry-after"), Some(retry.to_string()));
+        assert!(!a.body.contains(&r) && !a.body.contains(&pk));
+    }
+    assert_eq!(get(&t, &console_path("HIT234"), &ip(21)).await.status, 200);
+    let m = t.hub.shared.metrics_text();
+    assert_eq!(metric(&m, "hub_consoles_find_total{result=\"limited\"}"), 2);
+    assert_eq!(metric(&m, "hub_consoles_find_total{result=\"missed\"}"), 5);
+    assert_eq!(metric(&m, "hub_consoles_find_total{result=\"found\"}"), 6);
+    assert_eq!(metric(&m, "hub_rooms_find_total{result=\"limited\"}"), 1);
+
+    // An IPv6 /48 counts its /64s together here too.
+    let mut limited_at = None;
+    for i in 0..40u32 {
+        let a = get(&t, &console_path("ZZZZZZ"), &format!("2001:db8:7:{i:x}::1")).await;
+        if a.status == 429 {
+            limited_at = Some(i);
+            break;
+        }
+        assert_eq!(a.status, 404);
+    }
+    assert_eq!(limited_at, Some(30));
+}
+
+/// Gated like `/rooms/find`: our origins get CORS headers, others 403, a blocked address gets
+/// nothing. Rooms switched off does not touch it (it is not the list).
+#[tokio::test]
+async fn the_console_lookup_is_gated_like_the_code_lookup() {
+    let mut c = cfg();
+    c.rooms.blocklist = "ip 198.51.100.79/32".into();
+    let t = start(c).await;
+    let (mut h, r) = plain_host(&t, 1, &ip(1)).await;
+    assert_eq!(
+        ccode(&mut h, Some("CORS22"), &console_pk(1)).await["ok"],
+        true
+    );
+    let path = console_path("CORS22");
+    for origin in [SITE, "tauri://localhost", "http://tauri.localhost"] {
+        let a = get_at(
+            t.hub.http_addr,
+            &path,
+            &[("origin", origin), ("x-forwarded-for", &ip(5))],
+        )
+        .await;
+        assert_eq!(a.status, 200, "{origin}");
+        assert_eq!(
+            a.header("access-control-allow-origin").as_deref(),
+            Some(origin)
+        );
+        assert_eq!(
+            a.header("access-control-expose-headers").as_deref(),
+            Some("retry-after")
+        );
+        assert_eq!(a.json()["room"], json!(r));
+    }
+    let a = get_at(
+        t.hub.http_addr,
+        &path,
+        &[
+            ("origin", "https://evil.example"),
+            ("x-forwarded-for", &ip(5)),
+        ],
+    )
+    .await;
+    assert_eq!(a.status, 403);
+    assert!(!a.body.contains(&r));
+    let a = get(&t, &path, "198.51.100.79").await;
+    assert_eq!(a.status, 403);
+    assert!(!a.body.contains(&r));
+    assert_eq!(
+        metric(
+            &t.hub.shared.metrics_text(),
+            "hub_consoles_find_total{result=\"blocked\"}"
+        ),
+        2
+    );
+
+    let mut c = cfg();
+    c.rooms.enabled = false;
+    let t = start(c).await;
+    let (mut h, r) = plain_host(&t, 1, &ip(1)).await;
+    assert_eq!(
+        ccode(&mut h, Some("CORS22"), &console_pk(1)).await["ok"],
+        true
+    );
+    let a = get(&t, &console_path("CORS22"), &ip(5)).await;
+    assert_eq!(a.json(), json!({"room": r, "pk": console_pk(1)}));
 }

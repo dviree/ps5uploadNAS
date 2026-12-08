@@ -136,6 +136,20 @@ struct GuestEvent
     char plays_as[48] = {};
     char host_user[48] = {};
     char state[16] = {};
+    // Quick Play (13.1.12): where this player is in choosing who they are on the PS5's own picker
+    // (`pick`: picking, queued, playing, host_pick, taken_user, timed_out, stopped, taken_back...;
+    // "" from an older engine), their place in line (`queue_pos`, 1 = next, 0 none), how often
+    // they picked the host's profile (`host_pick`), and a free guest user to choose (`free_guest`).
+    char pick[16] = {};
+    int queue_pos = 0;
+    int host_pick = 0;
+    char free_guest[48] = {};
+    // The PS5's "Who's using this controller?" (13.1.13): `picker` this player's picker may be up
+    // now (their controller has no user and it is their turn); `pick_guard` null or {"on_host",
+    // "blocked", "host"}: the cursor is on the host's profile, and `blocked` a ✕ was just held back
+    // there; `auto_given` the engine gave them a free user by itself (no picker; `plays_as` names it).
+    bool picker = false, guard_on_host = false, guard_blocked = false, auto_given = false;
+    char guard_host[48] = {};
     // rumble / light (a message may carry both)
     bool has_rumble = false, has_light = false;
     std::uint8_t rumble_lr[2] = {};

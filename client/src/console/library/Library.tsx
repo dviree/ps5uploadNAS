@@ -12,16 +12,18 @@ import { onNavAction } from "../nav";
 import type { SectionContext } from "../sections";
 import { t } from "../strings";
 import { RateLine } from "../ui/rate";
-import { addToQueue, cancelQueued, fetchQueue, installTaken, itemFor, unfinished, useQueue, type Queue } from "../queue/queue";
+import { addToQueue, cancelQueued, fetchQueue, installTaken, itemFor, stopsOnConsole, unfinished, useQueue, type Queue } from "../queue/queue";
 import { useTitlesReload } from "../sync/titles";
-import { itemLine } from "../queue/QueueList";
+import { ConsoleStopButton, itemLine } from "../queue/QueueList";
 import { Modal } from "../ui/Modal";
 import { useJobs } from "../home/useJobs";
 import { ConfirmDialog } from "../ui/ConfirmDialog";
+import { PkgNameView, usePkgName } from "../files/PkgNameField";
 import {
   ALL_PLACES,
   compareVersions,
   copiesOf,
+  fileLabel,
   entriesIn,
   dlcToInstall,
   gameSize,
@@ -294,7 +296,7 @@ function PartRow({
             ) : null}
           </span>
         ) : null}
-        {item && installTaken(item) && !item.cancel ? (
+        {item && installTaken(item) && !item.cancel && p.queue.consoleStop !== true ? (
           <span className="cw-libpart-meta cw-dim" data-queue-unstoppable="">
             {t("cw_queue_install_unstoppable")}
           </span>
@@ -306,6 +308,9 @@ function PartRow({
             <Square aria-hidden />
             <span>{t(item.state === "running" ? "cw_lib_stop" : "cw_queue_remove")}</span>
           </button>
+        ) : null}
+        {queued && item && stopsOnConsole(p.queue, item) ? (
+          <ConsoleStopButton id={item.id} className="cw-focusable cw-button is-danger" navDefault={def()} />
         ) : null}
         {e.kind === "pkg" && !queued ? (
           <button
@@ -429,10 +434,52 @@ export function alreadyInstalledText(version: string | null): string {
 
 /** An Install press: what it would queue; `replace` over the installed version `from`; `refused`
  *  (set, even to null) when the game is installed already and this copy is not newer. */
-interface InstallAsk {
+export interface InstallAsk {
   entries: Entry[];
   replace?: { from: string };
   refused?: string | null;
+}
+
+/** The package whose name Install offers to change (#1140): the first fake PS5 package that is not an update. */
+export function nameEntry(entries: readonly Entry[]): Entry | null {
+  return entries.find((e) => e.kind === "pkg" && e.fake && e.platform === "ps5" && e.type !== "patch") ?? null;
+}
+
+/** The confirm before Install (#1073), with Name on the PS5 for a fake PS5 package (#1140): the name is
+ *  changed in the package first, and when that fails the dialog stays, says why, and offers to
+ *  install with the name it has. */
+export function InstallConfirm({
+  ask,
+  onInstall,
+  onCancel,
+}: {
+  ask: InstallAsk;
+  onInstall: (entries: Entry[], replace: boolean) => void;
+  onCancel: () => void;
+}) {
+  const named = nameEntry(ask.entries);
+  const field = usePkgName(named?.at ?? null, failText);
+  const first = ask.entries[0];
+  const go = () => onInstall(ask.entries, !!ask.replace);
+  return (
+    <ConfirmDialog
+      title={ask.replace ? t("cw_pkg_reinstall_title", { name: displayName(first) }) : t("cw_lib_confirm_title")}
+      body={ask.replace ? replaceConfirmText(first, ask.replace.from) : installConfirmText(ask.entries)}
+      confirmLabel={ask.replace ? t("cw_lib_reinstall_version", { version: first.version || "?" }) : t("cw_lib_install")}
+      danger={!!ask.replace}
+      busy={field.state.busy || (named != null && field.blocker != null)}
+      altLabel={named && field.state.error && !field.state.busy ? t("cw_pkg_name_install_anyway") : undefined}
+      onAlt={go}
+      onConfirm={() => {
+        void field.apply().then((ok) => {
+          if (ok) go();
+        });
+      }}
+      onCancel={onCancel}
+    >
+      {named ? <PkgNameView path={named.at} field={field} /> : null}
+    </ConfirmDialog>
+  );
 }
 
 /** Runs `run` for `key` unless the last one for it is still on its way (a second press). */
@@ -636,13 +683,10 @@ function Detail({ g, p }: { g: GameGroup; p: LibraryViewProps }) {
         />
       ) : null}
       {confirm ? (
-        <ConfirmDialog
-          title={confirm.replace ? t("cw_pkg_reinstall_title", { name: displayName(confirm.entries[0]) }) : t("cw_lib_confirm_title")}
-          body={confirm.replace ? replaceConfirmText(confirm.entries[0], confirm.replace.from) : installConfirmText(confirm.entries)}
-          confirmLabel={confirm.replace ? t("cw_lib_reinstall_version", { version: confirm.entries[0].version || "?" }) : t("cw_lib_install")}
-          danger={!!confirm.replace}
-          onConfirm={() => {
-            p.onInstall(confirm.entries, !!confirm.replace);
+        <InstallConfirm
+          ask={confirm}
+          onInstall={(entries, replace) => {
+            p.onInstall(entries, replace);
             setConfirm(null);
           }}
           onCancel={() => setConfirm(null)}
@@ -756,6 +800,11 @@ function GameCard({ s, p }: { s: StoreGame; p: LibraryViewProps }) {
           </span>
         ) : null}
         <span className="cw-libcard-name">{s.title}</span>
+        {g && fileLabel(g.parts, s.title) ? (
+          <span className="cw-libcard-file cw-mono cw-dim" title={fileLabel(g.parts, s.title)}>
+            {fileLabel(g.parts, s.title)}
+          </span>
+        ) : null}
         <span className="cw-libcard-meta cw-dim">{meta}</span>
         <span className="cw-gcard-tags">
           {text ? <span className={`cw-tag cw-libbadge is-${badge.kind}`}>{text}</span> : null}
@@ -968,8 +1017,22 @@ const lib: LibState = { sources: [], scans: new Map(), loaded: false, task: null
 const listeners = new Set<() => void>();
 let stopAsked = false;
 
+/** How long a passing note ("Added to the queue: ...") stays; errors stay until replaced (#1017). */
+export const INFO_NOTE_MS = 8000;
+let infoTimer: ReturnType<typeof setTimeout> | null = null;
+
 function patch(p: Partial<LibState>): void {
   Object.assign(lib, p);
+  if (p.message !== undefined) {
+    if (infoTimer) clearTimeout(infoTimer);
+    infoTimer = null;
+    const shown = p.message;
+    if (shown && shown.tone === "info")
+      infoTimer = setTimeout(() => {
+        infoTimer = null;
+        if (lib.message === shown) patch({ message: null });
+      }, INFO_NOTE_MS);
+  }
   for (const fn of Array.from(listeners)) fn();
 }
 

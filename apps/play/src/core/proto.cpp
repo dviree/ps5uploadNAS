@@ -154,7 +154,11 @@ std::size_t hello_ex(char *out, std::size_t cap, const char *code, const char *r
         w.raw("\"role\":\"viewer\",");
     if (x.rooms)
         w.raw("\"proto\":2,\"caps\":[").raw(kRoomFeatures).raw("],");
+#ifdef PLAY_PS4
+    w.raw("\"client\":{\"kind\":\"ps4\",\"app\":\"play\",\"v\":").str(caps.version);
+#else
     w.raw("\"client\":{\"kind\":\"ps5\",\"app\":\"play\",\"v\":").str(caps.version);
+#endif
     w.raw(",\"caps\":{\"hevc\":").boolean(caps.hevc);
     w.raw(",\"main10\":").boolean(caps.main10);
     w.raw(",\"raw_pad\":").boolean(caps.raw_pad);
@@ -259,6 +263,23 @@ bool parse_guest(const char *text, std::size_t len, GuestEvent &ev) noexcept
         ev.move_first = d.boolean(d.get(v, "move_first"));
         ev.took_host = d.boolean(d.get(v, "took_host"));
         ev.wait_profile = d.boolean(d.get(v, "wait_profile"));
+        copy(ev.pick, sizeof ev.pick, d, d.get(v, "pick"));
+        const int qp = d.get(v, "queue_pos");
+        ev.queue_pos = d.type(qp) == json::Type::number ? static_cast<int>(d.integer(qp)) : 0;
+        const int hp = d.get(v, "host_pick");
+        ev.host_pick = d.type(hp) == json::Type::number ? static_cast<int>(d.integer(hp))
+                       : d.boolean(hp)                   ? 1
+                                                         : 0;
+        copy_shown(ev.free_guest, sizeof ev.free_guest, d, d.get(v, "free_guest"));
+        ev.picker = d.boolean(d.get(v, "picker"));
+        ev.auto_given = d.boolean(d.get(v, "auto_given"));
+        const int pg = d.get(v, "pick_guard");
+        if (pg >= 0 && d.type(pg) == json::Type::object)
+        {
+            ev.guard_on_host = d.boolean(d.get(pg, "on_host"));
+            ev.guard_blocked = d.boolean(d.get(pg, "blocked"));
+            copy_shown(ev.guard_host, sizeof ev.guard_host, d, d.get(pg, "host"));
+        }
         copy(ev.role_word, sizeof ev.role_word, d, d.get(v, "role"));
         read_viewer(d, d.get(v, "viewer"), ev);
         return true;

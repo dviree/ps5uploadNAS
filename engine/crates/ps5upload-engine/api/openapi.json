@@ -928,6 +928,40 @@
         ],
         "type": "object"
       },
+      "AssignBody": {
+        "properties": {
+          "addr": {
+            "type": "string",
+            "x-aliases": [
+              "console",
+              "host"
+            ]
+          },
+          "id": {
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "player": {
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "user": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "addr",
+          "user"
+        ],
+        "type": "object"
+      },
       "AttachedImage": {
         "properties": {
           "device": {
@@ -1222,6 +1256,13 @@
             },
             "type": "array"
           },
+          "needs_firmware": {
+            "description": "The firmware the game needs without its backport, as \"M.mm\": the higher of `param.json`'s\n`sdkVersion` and `requiredSystemSoftwareVersion`. A console at or above it runs the game\non its own system libraries, so the backport isn't needed there. Absent when neither is\nreadable.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "packed": {
             "description": "`lz4` or `zstd` when the game is in asset packs: its backport can be left out only by a\nconversion that unpacks it (one that writes zstd packs).",
             "type": [
@@ -1234,7 +1275,8 @@
           "libraries",
           "emulators",
           "blocked",
-          "packed"
+          "packed",
+          "needs_firmware"
         ],
         "type": "object"
       },
@@ -1705,6 +1747,14 @@
               "string",
               "null"
             ]
+          },
+          "ps4_whole_game": {
+            "description": "A PS4 folder or image whose `param.sfo` says it is an update (CATEGORY `gp`) is the whole\ngame, dumped with its update installed (the update's `sce_sys` copied over the game's):\npackaged as the game at its `APP_VER`, its `param.sfo` with CATEGORY `gd`. No update is\nmerged in. Refused for a PS4 update package (that holds only the files that changed) and\nfor a source whose CATEGORY isn't `gp`.",
+            "type": "boolean"
+          },
+          "remove_backport": {
+            "description": "Leave the backport libraries in the game's `fakelib`/`fakelib2` out of the package, the\nemulators there kept (the inspection's `backport` lists both), as an image or folder\nbuild's `remove_backport` does. For a console whose own firmware runs the game: some\nbackport libraries stop saving from working there (CE-107098-5). Refused (400), with the\nreason, when the backport lowered `eboot.bin`'s SDK, or the game stays in asset packs\n(without `unpack_packs`) whose own list names them. A game with no backport library is\npackaged as it is. Not for a PS4 game.",
+            "type": "boolean"
           },
           "source": {
             "type": "string"
@@ -6943,6 +6993,26 @@
         ],
         "type": "object"
       },
+      "HostUserBody": {
+        "properties": {
+          "addr": {
+            "type": "string",
+            "x-aliases": [
+              "console",
+              "host"
+            ]
+          },
+          "user": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "addr",
+          "user"
+        ],
+        "type": "object"
+      },
       "HttpReport": {
         "properties": {
           "host": {
@@ -8691,6 +8761,10 @@
           "size": {
             "minimum": 0,
             "type": "integer"
+          },
+          "title": {
+            "description": "Best-effort PARAM title from the same header read (an add-on's own name, such as\n\"Season Pass\"); empty when the header could not be read.",
+            "type": "string"
           }
         },
         "required": [
@@ -8698,7 +8772,8 @@
           "path",
           "size",
           "fingerprint",
-          "content_id"
+          "content_id",
+          "title"
         ],
         "type": "object"
       },
@@ -16218,19 +16293,19 @@
         ],
         "type": "object"
       },
-      "SeatProfile.request": {
-        "description": "\"Guests play as\": the console profile a guest on Player `player` gets, chosen by the host for\none console (user ids are that console's). The helper seats the guest's pad in it as it is made\n(`vpad.open` with `bind_user`), so the console never asks \"Who's using this controller?\" and the\nguest cannot pick another profile. No entry for a player: the console asks (as before).",
+      "SeatProfile": {
+        "description": "The PS5 user a player plays as when they have one: given by the host (`POST\n/api/join/assign`, optional since Quick Play in 13.1.12), picked by the player on the TV, or a\nQuick Play guest an earlier player left free. The helper seats the player's pad in it as it is\nmade (`vpad.open` with `bind_user`), so the console does not ask \"Who's using this\ncontroller?\" again. It belongs to the player, not to a player number: it follows them when\nthey move, comes back with them within the return window, and is free again once they leave\nor move to watching.",
         "properties": {
           "name": {
-            "description": "The profile's name as the console showed it when the host chose it.",
+            "description": "The user's name as the console showed it when the host gave it.",
             "type": "string"
           },
           "owner": {
-            "description": "The host confirmed this profile although it is their own (the one in front): the guest can\nuse its saves and trophies. Without it the helper refuses that profile.",
+            "description": "The user was in front when it was given (and is not the host's: the host's own is never\ngiven). The helper seats the one in front only with this flag.",
             "type": "boolean"
           },
           "player": {
-            "description": "2-4.",
+            "description": "Their player number now, 2-4.",
             "minimum": 0,
             "type": "integer"
           },
@@ -16243,36 +16318,6 @@
         "required": [
           "player",
           "user"
-        ],
-        "type": "object"
-      },
-      "SeatProfile.response": {
-        "description": "\"Guests play as\": the console profile a guest on Player `player` gets, chosen by the host for\none console (user ids are that console's). The helper seats the guest's pad in it as it is made\n(`vpad.open` with `bind_user`), so the console never asks \"Who's using this controller?\" and the\nguest cannot pick another profile. No entry for a player: the console asks (as before).",
-        "properties": {
-          "name": {
-            "description": "The profile's name as the console showed it when the host chose it.",
-            "type": "string"
-          },
-          "owner": {
-            "description": "The host confirmed this profile although it is their own (the one in front): the guest can\nuse its saves and trophies. Without it the helper refuses that profile.",
-            "type": "boolean"
-          },
-          "player": {
-            "description": "2-4.",
-            "minimum": 0,
-            "type": "integer"
-          },
-          "user": {
-            "description": "The console's user id (`user.list`).",
-            "minimum": 0,
-            "type": "integer"
-          }
-        },
-        "required": [
-          "player",
-          "user",
-          "name",
-          "owner"
         ],
         "type": "object"
       },
@@ -16525,7 +16570,7 @@
           "guest_profiles": {
             "description": "\"Guests play as\": the profile for each guest's player on `addr` (`{player: 2-4, user,\nname, owner}`), replacing the last; empty: the TV asks every guest.",
             "items": {
-              "$ref": "#/components/schemas/SeatProfile.request"
+              "$ref": "#/components/schemas/SeatProfile"
             },
             "type": [
               "array",
@@ -19362,6 +19407,31 @@
         ],
         "type": "object"
       },
+      "UninstallBody": {
+        "properties": {
+          "addr": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "x-aliases": [
+              "console",
+              "host"
+            ]
+          },
+          "label": {
+            "type": "string"
+          },
+          "title_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "title_id",
+          "label"
+        ],
+        "type": "object"
+      },
       "UninstallPlan": {
         "allOf": [
           {
@@ -19813,6 +19883,35 @@
           "header_only"
         ],
         "type": "string"
+      },
+      "WhoBody": {
+        "properties": {
+          "addr": {
+            "type": "string",
+            "x-aliases": [
+              "console",
+              "host"
+            ]
+          },
+          "id": {
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "player": {
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "addr"
+        ],
+        "type": "object"
       },
       "WrappedGameHint": {
         "description": "A game found one level down inside an otherwise-empty wrapper folder.",
@@ -20737,6 +20836,31 @@
         ],
         "type": "object"
       },
+      "engine.install_cancel_api.CancelBody": {
+        "properties": {
+          "addr": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "x-aliases": [
+              "console",
+              "host"
+            ]
+          },
+          "content_id": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "content_id",
+          "kind"
+        ],
+        "type": "object"
+      },
       "engine.join.AddrBody": {
         "properties": {
           "addr": {
@@ -20748,6 +20872,21 @@
           },
           "room": {
             "description": "`POST /api/join/open` only: \"Create a Play Room\"'s choices (other routes ignore it)."
+          }
+        },
+        "required": [
+          "addr"
+        ],
+        "type": "object"
+      },
+      "engine.join.quickplay.AddrBody": {
+        "properties": {
+          "addr": {
+            "type": "string",
+            "x-aliases": [
+              "console",
+              "host"
+            ]
           }
         },
         "required": [
@@ -28951,6 +29090,80 @@
         }
       }
     },
+    "/api/join/assign": {
+      "post": {
+        "description": "`POST /api/join/assign {addr, player | id, user}` → `{ok, player, seated}`: the host gives\nthis one player a PS5 user (\"Give a PS5 user instead\", optional: players pick Quick Play on\nthe TV by default since 13.1.12), so their saves stay with one user. Also while they pick or\nplay: their pad is made again, seated in it (or, while the helper's companion starts, as soon\nas it runs: `seated` false). The user is theirs while they stay, also away within the return\nwindow; free again once they leave or move to watching. 400 `player`, 404 `no_guest`, 409\n`not_waiting` (a viewer, or on the stream's own controller), `signed_out`, `host_user`,\n`host_unknown`, `in_use`; 502 `unreachable`.",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AssignBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "ok": {
+                      "type": "boolean"
+                    },
+                    "player": {},
+                    "seated": {}
+                  },
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Success."
+          },
+          "400": {
+            "$ref": "#/components/responses/Error",
+            "description": "Bad request"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error",
+            "description": "Refused by the engine's address, Origin or Host guards."
+          },
+          "404": {
+            "$ref": "#/components/responses/Error",
+            "description": "Not found"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error",
+            "description": "Conflict"
+          },
+          "502": {
+            "$ref": "#/components/responses/Error",
+            "description": "The console or remote end failed"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error",
+            "description": "Any other failure, in the same shape."
+          }
+        },
+        "tags": [
+          "play-together"
+        ],
+        "x-ps5upload": {
+          "access": "loopback",
+          "console": {
+            "aliases": [
+              "console",
+              "host"
+            ],
+            "in": "body",
+            "name": "addr",
+            "required": true
+          },
+          "response_schema": "literal"
+        }
+      }
+    },
     "/api/join/bridge": {
       "get": {
         "description": "`GET /api/join/bridge`: PS5Upload Play on a PS5 (a native app, no WebRTC) joins a friend's Play\nTogether over the internet through this engine: it sends the invite link's room and\nfingerprint, this engine joins the room on the hub as a WebRTC guest, checks the host engine's\ncertificate against the fingerprint, and then passes the guest socket's messages through\nunchanged (join_net/bridge.rs). Reached from the LAN: the PS5 is another machine. It reaches\nonly the hub in the Play Together settings and the engine that answers there, and at most two\nbridges per address run at once.",
@@ -29184,6 +29397,84 @@
         }
       }
     },
+    "/api/join/consoles/find": {
+      "get": {
+        "description": "`GET /api/join/consoles/find?k=<cc>` (13.1.13): the hub's `/consoles/find` (the PS5Upload\nPlay waiting room showing this console code, and the console's key), its answers passed on as\nthey are: 200 `{\"room\",\"pk\"}`, 404 `no_console`, 429 `rate_limited` (with `Retry-After`; its\nmisses share the hub's buckets with `/rooms/find`; a hub before 13.1.13: its own 404). 400\n`bad` for anything that is not a fingerprint. Never cached.",
+        "parameters": [
+          {
+            "description": "A console code's fingerprint (`cc`, 22 base64url characters).",
+            "in": "query",
+            "name": "k",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Success: JSON the engine does not describe field by field, often what the console sent."
+          },
+          "400": {
+            "$ref": "#/components/responses/Error",
+            "description": "Bad request"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error",
+            "description": "Refused by the engine's address, Origin or Host guards."
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/Error"
+                    },
+                    {
+                      "properties": {
+                        "retry_s": {
+                          "minimum": 0,
+                          "type": "integer"
+                        },
+                        "why": {
+                          "type": "string"
+                        }
+                      },
+                      "type": "object"
+                    }
+                  ]
+                }
+              }
+            },
+            "description": "Too many requests"
+          },
+          "502": {
+            "$ref": "#/components/responses/Error",
+            "description": "The console or remote end failed"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error",
+            "description": "Any other failure, in the same shape."
+          }
+        },
+        "tags": [
+          "play-together"
+        ],
+        "x-ps5upload": {
+          "access": "loopback",
+          "response_schema": "json-unknown"
+        }
+      }
+    },
     "/api/join/decide": {
       "post": {
         "description": "`POST /api/join/decide {id, allow}`: answer a guest who asks. `allow: \"watch\"` lets someone\nwho asked to play in as a viewer instead: 409 `old_client` (their page or app is from before\nviewers and would show a controller), `group` (another controller of a PS5 already in),\n`no_viewers` (the room takes none), `viewers_full`.",
@@ -29405,6 +29696,79 @@
         }
       }
     },
+    "/api/join/give_back": {
+      "post": {
+        "description": "`POST /api/join/give_back {addr, player | id}` → `{ok, player}`: their controller comes back,\nseated in the user they had (still signed in and free), else they pick on the TV in turn.\nWrong picks are forgotten. 404 `no_guest`, 409 `not_player`.",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/WhoBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "ok": {
+                      "type": "boolean"
+                    },
+                    "player": {
+                      "minimum": 0,
+                      "type": "integer"
+                    }
+                  },
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Success."
+          },
+          "400": {
+            "$ref": "#/components/responses/Error",
+            "description": "Bad request"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error",
+            "description": "Refused by the engine's address, Origin or Host guards."
+          },
+          "404": {
+            "$ref": "#/components/responses/Error",
+            "description": "Not found"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error",
+            "description": "Conflict"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error",
+            "description": "Any other failure, in the same shape."
+          }
+        },
+        "summary": "`{ok, player}`: their controller comes back, seated in the user they had (still signed in and free), else they pick on the TV in turn",
+        "tags": [
+          "play-together"
+        ],
+        "x-ps5upload": {
+          "access": "loopback",
+          "console": {
+            "aliases": [
+              "console",
+              "host"
+            ],
+            "in": "body",
+            "name": "addr",
+            "required": true
+          },
+          "response_schema": "literal"
+        }
+      }
+    },
     "/api/join/history": {
       "get": {
         "description": "`GET /api/join/history` (host only).",
@@ -29538,6 +29902,80 @@
         ],
         "x-ps5upload": {
           "access": "loopback",
+          "response_schema": "literal"
+        }
+      }
+    },
+    "/api/join/host_user": {
+      "post": {
+        "description": "`POST /api/join/host_user {addr, user}` → `{ok, host_user: {id, name}}`: the host's own user\non that PS5 (Player 1, the one the stream plays as), chosen and confirmed by the host before\nthe room opens. Never given to a player. 409 `open` to change it while a room is open on it\n(choosing it the first time is fine then), `signed_out`; 502 `unreachable`.",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/HostUserBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "host_user": {
+                      "properties": {
+                        "id": {},
+                        "name": {
+                          "type": "string"
+                        }
+                      },
+                      "type": "object"
+                    },
+                    "ok": {
+                      "type": "boolean"
+                    }
+                  },
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Success."
+          },
+          "403": {
+            "$ref": "#/components/responses/Error",
+            "description": "Refused by the engine's address, Origin or Host guards."
+          },
+          "409": {
+            "$ref": "#/components/responses/Error",
+            "description": "Conflict"
+          },
+          "502": {
+            "$ref": "#/components/responses/Error",
+            "description": "The console or remote end failed"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error",
+            "description": "Any other failure, in the same shape."
+          }
+        },
+        "summary": "`{ok, host_user: {id, name}}`: the host's own user on that PS5 (Player 1, the one the stream plays as), chosen and confirmed by the host before the room opens",
+        "tags": [
+          "play-together"
+        ],
+        "x-ps5upload": {
+          "access": "loopback",
+          "console": {
+            "aliases": [
+              "console",
+              "host"
+            ],
+            "in": "body",
+            "name": "addr",
+            "required": true
+          },
           "response_schema": "literal"
         }
       }
@@ -30132,12 +30570,16 @@
                 "schema": {
                   "properties": {
                     "companion": {},
-                    "seats": {
-                      "items": {
-                        "$ref": "#/components/schemas/SeatProfile.response"
+                    "host_user": {
+                      "properties": {
+                        "id": {},
+                        "name": {
+                          "type": "string"
+                        }
                       },
-                      "type": "array"
+                      "type": "object"
                     },
+                    "seats": {},
                     "users": {
                       "$ref": "#/components/schemas/Users"
                     }
@@ -30302,6 +30744,144 @@
           "access": "loopback",
           "response_schema": "websocket",
           "websocket": true
+        }
+      }
+    },
+    "/api/join/restart": {
+      "post": {
+        "description": "`POST /api/join/restart {addr}` → `{ok, session}`: the host's \"Restart with the same settings\"\nafter the stream ended while the room was open (`stream_end` in GET /api/join). Starts the\nstream again as the last session there was (size, rate, codec, the same PS5 user); the room\nwaits for it, or opens again with the same code. The engine never does this by itself. 409\n`too_many` (6 in 10 min), `running` (a stream runs), `no_start` (none started here), `no_keys`.",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/engine.join.quickplay.AddrBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "ok": {
+                      "type": "boolean"
+                    },
+                    "session": {
+                      "minimum": 0,
+                      "type": "integer"
+                    }
+                  },
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Success."
+          },
+          "403": {
+            "$ref": "#/components/responses/Error",
+            "description": "Refused by the engine's address, Origin or Host guards."
+          },
+          "409": {
+            "$ref": "#/components/responses/Error",
+            "description": "Conflict"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error",
+            "description": "Any other failure, in the same shape."
+          }
+        },
+        "summary": "`{ok, session}`: the host's \"Restart with the same settings\" after the stream ended while the room was open (`stream_end` in GET /api/join)",
+        "tags": [
+          "play-together"
+        ],
+        "x-ps5upload": {
+          "access": "loopback",
+          "console": {
+            "aliases": [
+              "console",
+              "host"
+            ],
+            "in": "body",
+            "name": "addr",
+            "required": true
+          },
+          "response_schema": "literal"
+        }
+      }
+    },
+    "/api/join/retry_pick": {
+      "post": {
+        "description": "`POST /api/join/retry_pick {addr, player | id}` → `{ok, player}`: a player who did not pick\nwithin their turn gets another (end of the line). 409 `not_waiting` when their turn did not\nrun out, `not_player`; 404 `no_guest`.",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/WhoBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "ok": {
+                      "type": "boolean"
+                    },
+                    "player": {
+                      "minimum": 0,
+                      "type": "integer"
+                    }
+                  },
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Success."
+          },
+          "400": {
+            "$ref": "#/components/responses/Error",
+            "description": "Bad request"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error",
+            "description": "Refused by the engine's address, Origin or Host guards."
+          },
+          "404": {
+            "$ref": "#/components/responses/Error",
+            "description": "Not found"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error",
+            "description": "Conflict"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error",
+            "description": "Any other failure, in the same shape."
+          }
+        },
+        "summary": "`{ok, player}`: a player who did not pick within their turn gets another (end of the line)",
+        "tags": [
+          "play-together"
+        ],
+        "x-ps5upload": {
+          "access": "loopback",
+          "console": {
+            "aliases": [
+              "console",
+              "host"
+            ],
+            "in": "body",
+            "name": "addr",
+            "required": true
+          },
+          "response_schema": "literal"
         }
       }
     },
@@ -30914,10 +31494,6 @@
             "$ref": "#/components/responses/Error",
             "description": "Refused by the engine's address, Origin or Host guards."
           },
-          "409": {
-            "$ref": "#/components/responses/Error",
-            "description": "Conflict"
-          },
           "default": {
             "$ref": "#/components/responses/Error",
             "description": "Any other failure, in the same shape."
@@ -30988,6 +31564,140 @@
           "access": "lan-open",
           "response_schema": "websocket",
           "websocket": true
+        }
+      }
+    },
+    "/api/join/take_back": {
+      "post": {
+        "description": "`POST /api/join/take_back {addr, player | id}` → `{ok, player}`: the host takes that player's\ncontroller back at once (their pad goes; they stay in the room and can watch). 404\n`no_guest`, 409 `not_player` (a viewer, or the stream's own controller).",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/WhoBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "ok": {
+                      "type": "boolean"
+                    },
+                    "player": {
+                      "minimum": 0,
+                      "type": "integer"
+                    }
+                  },
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Success."
+          },
+          "400": {
+            "$ref": "#/components/responses/Error",
+            "description": "Bad request"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error",
+            "description": "Refused by the engine's address, Origin or Host guards."
+          },
+          "404": {
+            "$ref": "#/components/responses/Error",
+            "description": "Not found"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error",
+            "description": "Conflict"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error",
+            "description": "Any other failure, in the same shape."
+          }
+        },
+        "summary": "`{ok, player}`: the host takes that player's controller back at once (their pad goes; they stay in the room and can watch)",
+        "tags": [
+          "play-together"
+        ],
+        "x-ps5upload": {
+          "access": "loopback",
+          "console": {
+            "aliases": [
+              "console",
+              "host"
+            ],
+            "in": "body",
+            "name": "addr",
+            "required": true
+          },
+          "response_schema": "literal"
+        }
+      }
+    },
+    "/api/join/take_back_all": {
+      "post": {
+        "description": "`POST /api/join/take_back_all {addr}` → `{ok, n}`: every player's controller, at once.",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/engine.join.quickplay.AddrBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "n": {
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "ok": {
+                      "type": "boolean"
+                    }
+                  },
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Success."
+          },
+          "403": {
+            "$ref": "#/components/responses/Error",
+            "description": "Refused by the engine's address, Origin or Host guards."
+          },
+          "default": {
+            "$ref": "#/components/responses/Error",
+            "description": "Any other failure, in the same shape."
+          }
+        },
+        "summary": "`{ok, n}`: every player's controller, at once",
+        "tags": [
+          "play-together"
+        ],
+        "x-ps5upload": {
+          "access": "loopback",
+          "console": {
+            "aliases": [
+              "console",
+              "host"
+            ],
+            "in": "body",
+            "name": "addr",
+            "required": true
+          },
+          "response_schema": "literal"
         }
       }
     },
@@ -38643,6 +39353,171 @@
             "required": true
           },
           "response_schema": "struct"
+        }
+      }
+    },
+    "/api/ps5/addon/uninstall": {
+      "get": {
+        "parameters": [
+          {
+            "in": "query",
+            "name": "addr",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "x-aliases": [
+              "console",
+              "host"
+            ]
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "anyOf": [
+                    {
+                      "properties": {
+                        "available": {}
+                      },
+                      "type": "object"
+                    },
+                    {
+                      "properties": {
+                        "available": {
+                          "type": "boolean"
+                        },
+                        "why": {
+                          "type": "string"
+                        }
+                      },
+                      "type": "object"
+                    }
+                  ]
+                }
+              }
+            },
+            "description": "Success."
+          },
+          "403": {
+            "$ref": "#/components/responses/Error",
+            "description": "Refused by the engine's address, Origin or Host guards."
+          },
+          "500": {
+            "$ref": "#/components/responses/Error",
+            "description": "Engine error"
+          },
+          "502": {
+            "$ref": "#/components/responses/Error",
+            "description": "The console or remote end failed"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error",
+            "description": "Any other failure, in the same shape."
+          }
+        },
+        "tags": [
+          "console-tools"
+        ],
+        "x-ps5upload": {
+          "access": "loopback",
+          "console": {
+            "aliases": [
+              "console",
+              "host"
+            ],
+            "in": "query",
+            "name": "addr",
+            "required": false
+          },
+          "response_schema": "literal"
+        }
+      },
+      "post": {
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UninstallBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "ok": {
+                      "type": "boolean"
+                    },
+                    "path": {}
+                  },
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Success."
+          },
+          "400": {
+            "$ref": "#/components/responses/Error",
+            "description": "Bad request"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error",
+            "description": "Refused by the engine's address, Origin or Host guards."
+          },
+          "404": {
+            "$ref": "#/components/responses/Error",
+            "description": "Not found"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error",
+            "description": "Conflict"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error",
+            "description": "Engine error"
+          },
+          "501": {
+            "$ref": "#/components/responses/Error",
+            "description": "Not implemented"
+          },
+          "502": {
+            "$ref": "#/components/responses/Error",
+            "description": "The console or remote end failed"
+          },
+          "504": {
+            "$ref": "#/components/responses/Error",
+            "description": "The console or remote end timed out"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error",
+            "description": "Any other failure, in the same shape."
+          }
+        },
+        "tags": [
+          "console-tools"
+        ],
+        "x-ps5upload": {
+          "access": "loopback",
+          "console": {
+            "aliases": [
+              "console",
+              "host"
+            ],
+            "in": "body",
+            "name": "addr",
+            "required": true
+          },
+          "response_schema": "literal"
         }
       }
     },
@@ -47410,6 +48285,164 @@
             "in": "body",
             "name": "addr",
             "required": false
+          },
+          "response_schema": "literal"
+        }
+      }
+    },
+    "/api/ps5/install/cancel": {
+      "get": {
+        "parameters": [
+          {
+            "in": "query",
+            "name": "addr",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "x-aliases": [
+              "console",
+              "host"
+            ]
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "anyOf": [
+                    {
+                      "properties": {
+                        "available": {},
+                        "why": {}
+                      },
+                      "type": "object"
+                    },
+                    {
+                      "properties": {
+                        "available": {
+                          "type": "boolean"
+                        },
+                        "why": {
+                          "type": "string"
+                        }
+                      },
+                      "type": "object"
+                    }
+                  ]
+                }
+              }
+            },
+            "description": "Success."
+          },
+          "403": {
+            "$ref": "#/components/responses/Error",
+            "description": "Refused by the engine's address, Origin or Host guards."
+          },
+          "500": {
+            "$ref": "#/components/responses/Error",
+            "description": "Engine error"
+          },
+          "502": {
+            "$ref": "#/components/responses/Error",
+            "description": "The console or remote end failed"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error",
+            "description": "Any other failure, in the same shape."
+          }
+        },
+        "tags": [
+          "console-tools"
+        ],
+        "x-ps5upload": {
+          "access": "loopback",
+          "console": {
+            "aliases": [
+              "console",
+              "host"
+            ],
+            "in": "query",
+            "name": "addr",
+            "required": false
+          },
+          "response_schema": "literal"
+        }
+      },
+      "post": {
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/engine.install_cancel_api.CancelBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "ok": {
+                      "type": "boolean"
+                    },
+                    "task": {}
+                  },
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Success."
+          },
+          "400": {
+            "$ref": "#/components/responses/Error",
+            "description": "Bad request"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error",
+            "description": "Refused by the engine's address, Origin or Host guards."
+          },
+          "409": {
+            "$ref": "#/components/responses/Error",
+            "description": "Conflict"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error",
+            "description": "Engine error"
+          },
+          "501": {
+            "$ref": "#/components/responses/Error",
+            "description": "Not implemented"
+          },
+          "502": {
+            "$ref": "#/components/responses/Error",
+            "description": "The console or remote end failed"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error",
+            "description": "Any other failure, in the same shape."
+          }
+        },
+        "tags": [
+          "console-tools"
+        ],
+        "x-ps5upload": {
+          "access": "loopback",
+          "console": {
+            "aliases": [
+              "console",
+              "host"
+            ],
+            "in": "body",
+            "name": "addr",
+            "required": true
           },
           "response_schema": "literal"
         }

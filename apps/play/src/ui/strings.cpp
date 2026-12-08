@@ -29,7 +29,6 @@ bool names_this_console(S id) noexcept
     switch (id)
     {
     case S::home_host:
-    case S::phone_text:
     case S::phone_offline:
     case S::inv_unreachable:
     case S::pick_title_host:

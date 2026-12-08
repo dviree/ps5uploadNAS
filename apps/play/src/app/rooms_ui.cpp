@@ -490,8 +490,18 @@ void App::run_pending() noexcept
         mic_on_ = true;
         guest_->send_mic("on");
         break;
+    case Pending::host_mic:
+        // back on My room: the voice link comes on again with the notice, then the mic (hv_mic_)
+        hv_mic_ = true;
+        if (hv_on_)
+            host_->room_mic("on");
+        break;
     case Pending::chat:
-        open_keyboard(Kb::chat, tr(S::kb_title_chat), "", chat::kTextMax, false);
+        // in a game: chat over the picture (TOUCHPAD + △ asked for it)
+        if (streaming_ && screen_ == Screen::playing)
+            chat_open(false);
+        else
+            open_keyboard(Kb::chat, tr(S::kb_title_chat), "", chat::kTextMax, false);
         break;
     case Pending::host_start:
         if (screen_ == Screen::host_start)
@@ -815,6 +825,24 @@ void App::choose_card(const rooms::Card &k, bool watch) noexcept
                                                                         : notice::Need::rooms_list),
                          Pending::join_card))
             return;
+    }
+    // The phone handed over this room (its code, or its link) with its password: tried once
+    // without the keyboard (a wrong one is refused and ✕ types it again, as for any card). Used
+    // once, and only for that room.
+    if (handed_pw_[0])
+    {
+        char pw[sizeof handed_pw_];
+        std::memcpy(pw, handed_pw_, sizeof pw);
+        std::memset(handed_pw_, 0, sizeof handed_pw_);
+        const bool for_it = handed_pw_room_[0] && !std::strcmp(k.room, handed_pw_room_);
+        handed_pw_room_[0] = 0;
+        if (k.pw && for_it)
+        {
+            join_card(k, pw, watch);
+            std::memset(pw, 0, sizeof pw);
+            return;
+        }
+        std::memset(pw, 0, sizeof pw);
     }
     if (k.pw && k.group != rooms::Group::shared)
     {
@@ -1188,6 +1216,11 @@ void App::draw_card(Canvas &c, int x, int y, int w, int h, bool sel, const rooms
             std::snprintf(net, sizeof net, tr(S::net_host), tr(word));
             piece(net, k.net == 'o' ? col::good : k.net == 'm' ? col::warn : col::bad);
         }
+#ifdef PLAY_PS4
+        // a PS4 shows H.264 only: the host switches with one click once you ask (the room stays open)
+        if (!std::strcmp(k.codec, "hevc"))
+            piece(tr(S::card_needs_h264), col::warn);
+#endif
     }
     if (sel)
     {
@@ -1737,7 +1770,7 @@ void App::input_filter(std::uint32_t p) noexcept
 }
 
 // Back on a list from a screen opened from it: the cursor goes to the row it was on, never to row
-// 0 by default. Home: "Host from this PS5" after Host, not "Join a friend's game"; when its row
+// 0 by default. Home: "Host from this PS5" after Host, not "Join a room"; when its row
 // went (a game nearby that closed): the first of home's own rows, never a game. The Join list: as
 // from Filter.
 void App::settle_back(const stay::Kept &was) noexcept
@@ -1746,7 +1779,7 @@ void App::settle_back(const stay::Kept &was) noexcept
     {
         EasyRow easy[kEasyRows];
         const int ne = easy_rows(easy, kEasyRows);
-        const int n = ne + 5;
+        const int n = ne + kHomeN;
         const auto key_of = [&](int i, char *out, std::size_t cap) { home_key(easy, ne, i, out, cap); };
         bool found = false;
         // nothing kept (no press there yet): the top row, as before
@@ -2120,19 +2153,29 @@ void App::draw_welcome(Canvas &c) noexcept
 
 void App::input_help(std::uint32_t p) noexcept
 {
+    // As the app opens: only ✕ "Got it" goes on (read, not skipped past by any button)
+    if (help_landing_)
+    {
+        if (p & pad::kCross)
+        {
+            platform::blip(platform::Blip::choose);
+            landing_done();
+        }
+        return;
+    }
     if (p & (pad::kCircle | pad::kTriangle | pad::kCross))
         back();
 }
 
 void App::draw_help(Canvas &c) noexcept
 {
+    // The controls in a game (TOUCHPAD + one button, with the buttons drawn), then the menus'
     draw_frame(c, tr(S::help_title));
-    const S lines[] = {S::help_move, S::help_tabs, S::help_ps, S::help_leave, S::help_room, S::help_talk};
-    int y = 230;
-    for (const S s : lines)
-        y += c.text_wrap(Font::body, kLeft, y, 1500, tr(s), col::text) + 28;
-    const int g[] = {G_CIRCLE};
-    const S l[] = {S::hint_back};
+    int y = 200;
+    y += draw_controls(c, kLeft, y, 1640) + 20;
+    c.text_wrap(Font::small, kLeft, y, 1640, tr(S::help_move), col::muted, 2);
+    const int g[] = {help_landing_ ? G_CROSS : G_CIRCLE};
+    const S l[] = {help_landing_ ? S::card_got_it : S::hint_back};
     draw_hints(c, g, l, 1);
 }
 } // namespace play

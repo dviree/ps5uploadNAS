@@ -6,6 +6,7 @@
 import { useSyncExternalStore } from "react";
 
 import { cleanChat, type ChatLine } from "../lib/room/chat";
+import { ChordBus, PadChords, chordFilter } from "../lib/room/padChords";
 import { NOTICE_VERSION, noticeAccepted } from "../lib/room/notice";
 import type { CommsMsg, CommsRefused, EngineChatLine, GuestRoom, ViewerInfo, VoicePerson, VoiceStateMsg } from "../lib/joinProtocol";
 
@@ -25,6 +26,8 @@ export interface RoomSnap {
   /** What to encode at (the engine's say): 24 or 12 kb/s, 20 or 40 ms; 0 paused. */
   kbps: number;
   frameMs: number;
+  /** The host only: which of the host's devices has the mic ("tv": PS5Upload Play on the TV). */
+  micFrom: "page" | "tv" | null;
   muted: { voice: boolean; chat: boolean };
   /** The last refusal, for a short line ("Slow down", "The host muted chat for you"). */
   refused: (CommsRefused & { at: number }) | null;
@@ -50,6 +53,7 @@ const EMPTY: RoomSnap = {
   voiceMode: null,
   kbps: 24,
   frameMs: 20,
+  micFrom: null,
   muted: { voice: false, chat: false },
   refused: null,
   needNotice: false,
@@ -91,6 +95,16 @@ export class RoomLink {
   onVoice: ((data: ArrayBuffer) => void) | null = null;
   /** The key the mic switch goes under: `mic` on a guest socket, `room_mic` on the host page's. */
   micKey = "mic";
+  /** Controller shortcuts (TOUCHPAD + L1 / R1 / △) from this person's pad loop, for the room's view. */
+  readonly chords = new ChordBus();
+  /** The pad loop's chord state (lib/room/padChords.ts). */
+  readonly chordState = new PadChords();
+
+  /** A pad read through the room's controller shortcuts (passed as it is while no view listens). */
+  padThroughChords<P extends { buttons: number }>(p: P, key: number, now: number): P {
+    const b = chordFilter(this.chordState, this.chords, p.buttons, now, key);
+    return b === p.buttons ? p : { ...p, buttons: b };
+  }
 
   constructor(private readonly now: () => number = () => Date.now()) {}
 
@@ -144,6 +158,7 @@ export class RoomLink {
       voiceMode: v.mode ?? this.s.voiceMode,
       kbps: v.kbps,
       frameMs: v.frameMs,
+      micFrom: v.micFrom,
     });
   }
 

@@ -9,7 +9,7 @@ namespace play::ui
 #define PLAY_STRINGS(X)                                                                                         \
     X(app_name, "PS5Upload Play")                                                                               \
     X(tagline, "Play together with friends, from the couch.")                                                   \
-    X(home_join, "Join a friend's game")                                                                        \
+    X(home_join, "Join a room")                                                                                 \
     X(home_join_sub, "Rooms, games on this network, invites and room codes")                                         \
     X(home_open_one, "1 public room open now")                                                                  \
     X(home_open_many, "%d public rooms open now")                                                               \
@@ -24,8 +24,9 @@ namespace play::ui
     X(home_again_sub, "Your friend gets asked to let you in")                                                   \
     X(home_invite, "%s invites you to play")                                                                    \
     X(home_invite_sub, "Join now. Your friend lets you in.")                                                    \
-    X(phone_title, "Invite on your phone?")                                                                     \
-    X(phone_text, "Scan this with your phone, then tap Play on my PS5.")                                        \
+    X(phone_title, "Got an invite on your phone?")                                                                  \
+    X(phone_text, "Open it on your phone, choose Play on my PS5 / PS4, then scan this.")                        \
+    X(phone_code, "Or type this code on your phone:")                                                          \
     X(phone_wait, "Getting the phone code…")                                                                    \
     X(phone_offline, "The phone code needs the internet, and this PS5 can't reach it right now.")               \
     X(phone_again, "The phone code is off. Press △ to show it again.")                                          \
@@ -78,7 +79,7 @@ namespace play::ui
     X(st_connecting, "Connecting to %s…")                                                                       \
     X(st_asking, "Waiting for your friend to let you in…")                                                      \
     X(st_asking_sub, "They see your request in PS5Upload and on their TV.")                                     \
-    X(st_waiting, "Your friend is starting their game again…")                                                  \
+    X(st_waiting, "The host's stream stopped. Waiting for the host…")                                                  \
     X(st_reconnecting, "Connection lost. Getting back in…")                                                     \
     X(way_lan, "Home network")                                                                                  \
     X(way_tailscale, "Tailscale")                                                                               \
@@ -140,7 +141,66 @@ namespace play::ui
     X(play_codec_hevc, "Your friend's stream uses a picture format this PS5 can't show. They can pick H.264 in PS5Upload › Play.") \
     X(play_codec_main10, "Your friend streams in HDR, which this app can't show yet. They can turn HDR off in PS5Upload › Play.") \
     X(play_took_host, "Your friend's stream ended: the user picked on the TV may have been theirs.")           \
-    X(play_wait_profile, "Waiting for the host to pick a profile for you. You'll be able to play as soon as they do.") \
+    X(play_wait_profile, "The host is choosing which PS5 user you'll play as.") \
+    X(as_plays_as, "%s plays as %s.") \
+    X(as_in_use, "%s · playing: %s") \
+    X(as_signed_out, "%s · sign it in on the PS5") \
+    X(as_gone, "%s signed out on the PS5. Sign it in again there, or choose another user. %s waits until then.") \
+    X(as_seating, "Giving %s the user. This takes a few seconds.") \
+    X(as_err_signed_out, "That user isn't signed in on the PS5. Sign it in there first.") \
+    X(as_err_in_use, "Another player has that user. Choose another one.") \
+    X(as_err_host, "That's your own user. Choose another one.") \
+    X(as_err_host_unknown, "Choose your own PS5 user first: PS5Upload › Room settings › Get your PS5 ready.") \
+    X(pk_picking, "%s is choosing who they are on the PS5…") \
+    X(pk_queued, "%s is waiting their turn") \
+    X(pk_queued_n, "%s is waiting their turn (number %d in line)") \
+    X(pk_quick, "%s plays as a Quick Play guest") \
+    X(pk_leftover, "%s plays as %s (left free by an earlier player)") \
+    X(pk_host_pick, "%s picked your profile. PS5Upload put their controller back; they're choosing again.") \
+    X(pk_taken_user, "%s picked a user someone else is using. PS5Upload put their controller back; they're choosing again.") \
+    X(pk_timed_out, "%s hasn't picked yet") \
+    X(pk_stopped, "%s picked your profile 3 times. Their controller is off until you give it back.") \
+    X(pk_taken_back, "You took %s's controller back. They can still watch.") \
+    X(pk_wait_old, "%s waits for a PS5 user. Give one from their menu.") \
+    X(pk_users_full, "The PS5 has 4 users signed in. A player can't get a guest until one signs out (PS button › your profile › Log out on that guest), or make them a viewer.") \
+    X(hf_user, "Your controller may have lost its user. At the PS5 or in Remote Play, press PS and pick %s.") \
+    X(hf_plain, "Your controller may have lost its user. At the PS5 or in Remote Play, press PS and pick your profile.") \
+    X(pm_pad_take, "Take back controller") \
+    X(pm_pad_give, "Give controller back") \
+    X(pm_retry_pick, "Try again") \
+    X(pm_give_user, "Give a PS5 user instead") \
+    X(take_all, "Take back all controllers") \
+    X(take_all_q, "Take back every player's controller? They stay in the room and can watch.") \
+    X(take_all_go, "Take them back") \
+    X(as_pick_for, "Give %s one of this PS5's users:") \
+    X(as_none_free, "No other PS5 user is free right now. They can keep playing as they are.") \
+    X(gp_picking, "Hold OPTIONS + TOUCHPAD to press PS, then choose Quick Play.") \
+    X(gp_free_guest, "Choose %s on the PS5 (a free guest), or Quick Play.") \
+    X(gp_queued, "You're next: getting you ready to play…") \
+    X(gp_queued_n, "You're number %d in line.") \
+    X(gp_waiting_user, "The host gave you a PS5 user. Getting you ready to play…") \
+    X(gp_host_pick, "That's the host's profile. Choose Quick Play.") \
+    X(gp_taken_user, "That user is taken. Choose Quick Play.") \
+    X(gp_timed_out, "Your turn to pick ran out. The host can give you another turn.") \
+    X(gp_stopped, "Your controller is off for now. You can still watch; the host can give it back.") \
+    X(gp_taken_back, "The host took your controller back. You can still watch; they can give it back.") \
+    X(pg_never, "Never pick %s's profile: it ends the game for everyone. Choose Add User › Play quickly.") \
+    X(pg_never_plain, "Never pick the host's profile: it ends the game for everyone. Choose Add User › Play quickly.") \
+    X(pg_blocked, "That's %s's profile: picking it ends the game for everyone. Move to Add User › Play quickly, or another user, then press ✕.") \
+    X(pg_blocked_plain, "That's the host's profile: picking it ends the game for everyone. Move to Add User › Play quickly, or another user, then press ✕.") \
+    X(card_ps, "To press PS on your friend's PS5: hold OPTIONS + TOUCHPAD.") \
+    X(card_ps_then, "Then choose Quick Play.") \
+    X(card_got_it, "Got it") \
+    X(cs_hold, "Hold") \
+    X(cs_chat, "Chat") \
+    X(cs_mic, "Mic on / off") \
+    X(cs_talk, "Push to talk") \
+    X(cs_room, "Room menu") \
+    X(cs_ps, "Your friend's PS button (1 s)") \
+    X(cs_leave, "Leave the game (1 s)") \
+    X(cs_quick_play, "When the PS5 asks “Who's using this controller?”, choose Quick Play.") \
+    X(cs_never_host, "Never pick the host's profile on the PS5: it ends the game for everyone.") \
+    X(ov_chords, "TOUCHPAD + △ chat · + L1 mic · hold + R1 talk · + □ this menu") \
     X(host_connecting, "Connecting to PS5Upload…")                                                              \
     X(host_from, "Hosted from %s")                                                                              \
     X(host_pair_title, "Pair this PS5 with PS5Upload")                                                          \
@@ -223,7 +283,7 @@ namespace play::ui
     X(flag_sent, "%s: the host was told") \
     X(hint_flag, "Tell the host") \
     X(chat_too_long, "That line is too long (140 characters at most).") \
-    X(voice_ptt_only, "Push-to-talk only in this room: hold Create.") \
+    X(voice_ptt_only, "Push to talk only in this room: hold TOUCHPAD + R1.") \
     X(home_host_auto, "Host from this PS5 with PS5Upload on %s") \
     X(pair_grant_failed, "Pairing through the helper didn't work. Show a code instead.") \
     X(home_thanks, "Thanks & Support") \
@@ -267,7 +327,7 @@ namespace play::ui
     X(card_join, "Join") \
     X(card_full, "Full") \
     X(card_update, "Update to join") \
-    X(card_no_ps5, "Not open to PS5 guests") \
+    X(card_no_ps5, "Not open to PS5 players") \
     X(card_about_ms, "about %d ms") \
     X(card_measured, "%d ms measured") \
     X(card_last, "last time %d ms") \
@@ -286,6 +346,7 @@ namespace play::ui
     X(net_open, "Open") \
     X(net_moderate, "Moderate") \
     X(net_strict, "Strict") \
+    X(card_needs_h264, "Host must switch to H.264") \
     X(region_na_west, "North America West") \
     X(region_na_east, "North America East") \
     X(region_central_am, "Central America & Caribbean") \
@@ -314,13 +375,14 @@ namespace play::ui
     X(rooms_intro, "Rooms are open games you can ask to join. The host decides who plays.") \
     X(rooms_is_full, "The room is full.") \
     X(rooms_update, "Needs PS5Upload %s or newer. Update PS5Upload Play in PS5Upload or ProsperoStore.") \
-    X(rooms_no_ps5, "This host doesn't take guests on a PS5 yet.") \
+    X(rooms_no_ps5, "This host doesn't take players on a PS5 yet.") \
     X(app_newer, "A newer PS5Upload Play is available (%s).") \
     X(hint_details, "Details") \
     X(hint_filter, "Filter") \
     X(hint_sort, "Sort") \
     X(hint_clear, "Clear") \
     X(hint_close, "Close") \
+    X(hint_send, "Send") \
     X(hint_menu, "Player menu") \
     X(hint_volume, "Volume") \
     X(hint_mute, "Mute") \
@@ -394,9 +456,8 @@ namespace play::ui
     X(ov_type, "Type a message") \
     X(ov_mic, "My mic") \
     X(ov_how_talk, "How I talk") \
-    X(talk_ptt, "Push-to-talk (hold Create)") \
-    X(talk_open, "Open mic") \
-    X(talk_latched, "While my mic is on") \
+    X(talk_ptt, "Push to talk (hold TOUCHPAD + R1)") \
+    X(talk_open, "Mic on/off (only speech is sent)") \
     X(pm_give_p1, "Give Player 1") \
     X(pm_take_p1, "Take Player 1 back") \
     X(pm_move_to, "Move to Player %d") \
@@ -412,15 +473,16 @@ namespace play::ui
     X(ov_muted, "Muted") \
     X(ov_rules, "Rules & responsibility") \
     X(ov_leave, "Leave room") \
-    X(mic_hold, "Hold Create to talk") \
+    X(mic_hold, "Hold TOUCHPAD + R1 to talk") \
     X(mic_sending, "Talking…") \
     X(mic_no_mic, "No mic found") \
     X(mic_muted_sys, "Your mic is muted") \
     X(mic_host_muted, "The host muted your mic") \
     X(mic_room_off, "Voice is off in this room") \
     X(mic_paused, "Voice paused: your connection needs it for the game") \
-    X(mic_headset, "Open mic needs a headset here: push-to-talk stays on.") \
     X(mic_off, "Mic off") \
+    X(mic_on_note, "Mic on: your voice goes when you speak") \
+    X(mic_on_ptt, "Mic on: hold TOUCHPAD + R1 to talk") \
     X(mic_needs_host, "Some room features need the host to update PS5Upload.") \
     X(chat_off, "Chat is off") \
     X(chat_muted, "The host muted chat for you") \
@@ -428,7 +490,9 @@ namespace play::ui
     X(chat_quick_only, "Quick messages only in this room") \
     X(chat_new, "%d new") \
     X(chat_line, "%s: %s") \
-    X(play_hint_room, "Hold OPTIONS + TOUCHPAD, then press △: the Room menu") \
+    X(chat_title, "Chat") \
+    X(chat_none, "No messages yet.") \
+    X(play_hint_room, "TOUCHPAD + △: chat · TOUCHPAD + □: the Room menu") \
     X(quick_1, "Ready?") \
     X(quick_2, "Ready!") \
     X(quick_3, "GG") \
@@ -559,10 +623,6 @@ namespace play::ui
     X(help_title, "Controls") \
     X(help_move, "D-pad or left stick: move. ✕ choose, ○ back, △ help, OPTIONS settings.") \
     X(help_tabs, "L1 / R1: tabs and sorts.") \
-    X(help_ps, "In a game, hold OPTIONS + TOUCHPAD for your friend's PS button.") \
-    X(help_leave, "Hold L1 + R1 + OPTIONS + TOUCHPAD to leave the game.") \
-    X(help_room, "Hold OPTIONS + TOUCHPAD and press △ for the Room menu: chat, mic, volume.") \
-    X(help_talk, "With your mic on, hold Create to talk.") \
     X(set_thanks, "Thanks & Support") \
     X(set_how, "How it works") \
     X(set_rules, "Rules & responsibility") \
@@ -590,7 +650,7 @@ namespace play::ui
     X(ready_running, "Ready? %d ready · %d s") \
     X(ready_all, "Everyone's ready") \
     X(ready_yes, "Ready") \
-    X(ready_banner, "Ready? Answer in the Room menu (hold OPTIONS + TOUCHPAD, then △) · %d s") \
+    X(ready_banner, "Ready? Answer in the Room menu (TOUCHPAD + □) · %d s") \
     X(ov_ready, "I'm ready · %d s") \
     X(ready_sent, "You're ready. The host can see it.") \
     X(ov_leave_again, "Press ✕ again to leave the game") \
@@ -656,6 +716,7 @@ namespace play::ui
     X(hs_who, "Who can join") \
     X(hs_who_code, "Anyone with the code") \
     X(hs_players, "Friends who play") \
+    X(hs_players_sub, "Players need a game with local multiplayer; others can watch.") \
     X(hs_pw_kept, "The one you set before") \
     X(hs_pw_set, "Set") \
     X(hs_user, "Remote Play signs in as") \
@@ -679,7 +740,9 @@ namespace play::ui
     X(hs_err_anywhere, "Public rooms need invites that work anywhere. Turn that on in the This PS5 tab, or pick Anyone with the code.") \
     X(hs_err_timeout, "Remote Play didn't start in time. Look at PS5Upload on %s.") \
     X(hs_err_helper, "The room didn't open: the PS5's helper isn't answering. Send it again from PS5Upload.") \
-    X(hs_err_other, "That didn't work (%s). Try again, or look at PS5Upload on %s.")
+    X(hs_err_other, "That didn't work (%s). Try again, or look at PS5Upload on %s.") \
+    X(hv_voice_note, "Talk to the room from here. Voice stops if a game starts on this PS5: the PS5 closes this app.") \
+    X(hv_mic_moved, "Your mic is on in PS5Upload on the computer now. Turn it on here to talk from the TV.")
 
 enum class S : int
 {

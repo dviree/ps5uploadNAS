@@ -17,6 +17,7 @@
 
 mod activity;
 // Thanks & Support for PS5Upload Play and Minion: GET /api/support (public, from the client's data).
+mod addon_uninstall_api;
 mod ampr_emu_api;
 mod ampr_index_api;
 mod ampr_trace;
@@ -93,6 +94,7 @@ mod image_build;
 mod image_edit_in_place;
 mod inspect;
 mod install;
+mod install_cancel_api;
 mod join;
 mod join_chat;
 mod join_comms;
@@ -5812,11 +5814,18 @@ async fn ps5_saves_list(
 ) -> impl IntoResponse {
     let addr = console_addr_or_default(q.addr, &state.default_ps5_addr);
     let uid = q.user_id.unwrap_or(0);
-    let r: Result<SaveList, anyhow::Error> =
-        tokio::task::spawn_blocking(move || list_saves(&addr, uid))
-            .await
-            .map_err(anyhow::Error::from)
-            .and_then(|r| r);
+    let r: Result<SaveList, anyhow::Error> = tokio::task::spawn_blocking(move || {
+        // A PS4 save shows the time of its newest file, as the automatic backup judges it:
+        // the console lists the folder's time, which a game's save written into the image
+        // does not change (Discord, Portal Knights: "changed Nov 25" after a save today).
+        list_saves(&addr, uid).map(|mut l| {
+            save_backup::ps4_save_times(&mut l.saves, &|p| save_backup::folder_entries(&addr, p));
+            l
+        })
+    })
+    .await
+    .map_err(anyhow::Error::from)
+    .and_then(|r| r);
     match r {
         Ok(v) => (StatusCode::OK, Json(v)).into_response(),
         Err(e) => json_err(StatusCode::BAD_GATEWAY, format!("{e:#}")).into_response(),
@@ -14293,6 +14302,14 @@ fn build_app_and_mcp(
             get(console_cleanup_api::apply_status),
         )
         .route("/api/ps5/cleanup/cancel", post(console_cleanup_api::cancel))
+        .route(
+            "/api/ps5/install/cancel",
+            get(install_cancel_api::probe).post(install_cancel_api::cancel),
+        )
+        .route(
+            "/api/ps5/addon/uninstall",
+            get(addon_uninstall_api::probe).post(addon_uninstall_api::uninstall),
+        )
         .route("/api/ps5/console-tasks", get(console_tasks_api::list))
         .route("/api/ps5/console-sync", get(console_sync_api::snapshot))
         .route("/api/ps5/leases", get(console_sync_api::list))
@@ -14962,6 +14979,16 @@ fn build_app_and_mcp(
         .route("/api/join/kick", post(join::kick))
         .route("/api/join/room", post(join::room))
         .route("/api/join/unblock", post(join::unblock))
+        .route("/api/join/assign", post(join::assign))
+        .route("/api/join/take_back", post(join::quickplay::take_back))
+        .route("/api/join/give_back", post(join::quickplay::give_back))
+        .route(
+            "/api/join/take_back_all",
+            post(join::quickplay::take_back_all_route),
+        )
+        .route("/api/join/retry_pick", post(join::quickplay::retry_pick))
+        .route("/api/join/restart", post(join::quickplay::restart_route))
+        .route("/api/join/host_user", post(join::host_user_set))
         .route("/api/join/seat", post(join::seat))
         // Play Rooms viewers: pause or resume one, let one talk (join_room_api.rs).
         .route("/api/join/viewer", post(join::viewer_set))
@@ -14977,6 +15004,9 @@ fn build_app_and_mcp(
         .route("/api/join/rooms/art", get(join::rooms_art_proxy))
         // A room by its code's fingerprint (13.1.10), through to the hub's /rooms/find.
         .route("/api/join/rooms/find", get(join::rooms_find_proxy))
+        // A PS5Upload Play console by its console code's fingerprint (13.1.13), through to the
+        // hub's /consoles/find.
+        .route("/api/join/consoles/find", get(join::consoles_find_proxy))
         .route(
             "/api/join/rooms/{id}/preview",
             get(join::rooms_preview_proxy),

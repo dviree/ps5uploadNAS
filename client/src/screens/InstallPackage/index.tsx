@@ -88,6 +88,8 @@ import { NetworkFixActions } from "./NetworkFixActions";
 import { useLinkInstallPrefs } from "../../state/linkInstallPrefs";
 import { useInstallSettingsStore } from "../../state/installSettings";
 import { pkgCategoryLabel, isAddonCategory } from "../../lib/pkgStagingPath";
+import { kindOfCategory, pkgInstallState } from "../../lib/pkgInstallState";
+import { useTitlesOnConsole } from "./useTitlesOnConsole";
 import {
   appsInstalled,
   pkgInstalledInventory,
@@ -1708,7 +1710,7 @@ export default function InstallPackageScreen({
   const archiveEl = hostReady ? <ArchivePackagesCard host={host} /> : null;
   const onPs5El = (
     <>
-      {hostReady && <ExternalPackages host={host} />}
+      {hostReady && <ExternalPackages key={hostOf(host)} host={host} />}
 
       <section data-testid="install-library">
         <header className="mb-2 flex flex-wrap items-center gap-2">
@@ -2363,6 +2365,8 @@ function ExternalPackages({ host }: { host: string }) {
   // dedupes so a re-render / rescan doesn't re-fetch what we already have.
   const [meta, setMeta] = useState<Record<string, PkgConsoleMetadata>>({});
   const enrichedRef = useRef<Set<string>>(new Set());
+  // What the console has of each scanned title: each row says Installed / Older than installed.
+  const onConsole = useTitlesOnConsole(host, pkgs, meta);
 
   async function scan() {
     setScanning(true);
@@ -2400,7 +2404,11 @@ function ExternalPackages({ host }: { host: string }) {
         if (enrichedRef.current.has(p.path)) continue;
         enrichedRef.current.add(p.path);
         const m = await pkgMetadataConsole(transferAddr(host), p.path);
-        if (cancelled) return;
+        if (cancelled) {
+          // Not read to the end: let the next walk read it again.
+          enrichedRef.current.delete(p.path);
+          return;
+        }
         if (m && (m.title || m.appVer || m.category)) {
           setMeta((prev) => ({ ...prev, [p.path]: m }));
         }
@@ -2416,6 +2424,8 @@ function ExternalPackages({ host }: { host: string }) {
     try {
       const r = await installExternal(pkg, host);
       setResults((prev) => ({ ...prev, [pkg.path]: r }));
+      // Read the title again so the row says what the console has now.
+      if (r.ok) onConsole.refresh(meta[pkg.path]?.titleId || pkg.titleId);
     } finally {
       setInstallingPaths((prev) => {
         const next = new Set(prev);
@@ -2528,6 +2538,11 @@ function ExternalPackages({ host }: { host: string }) {
             const platform = m?.platform || p.platform;
             const titleId = m?.titleId || p.titleId;
             const catLabel = pkgCategoryLabel(m?.category);
+            const state = pkgInstallState(
+              { kind: kindOfCategory(m?.category), version: m?.appVer, contentId: m?.contentId },
+              onConsole.titles[(titleId ?? "").toUpperCase()],
+            );
+            const already = state === "installed" || state === "older";
             return (
               <li
                 key={p.path}
@@ -2557,6 +2572,16 @@ function ExternalPackages({ host }: { host: string }) {
                         className="font-mono"
                       >
                         v{m.appVer}
+                      </Badge>
+                    )}
+                    {state === "installed" && (
+                      <Badge tone="good" variant="soft">
+                        {tr("game_hub_installed", "Installed")}
+                      </Badge>
+                    )}
+                    {state === "older" && (
+                      <Badge tone="neutral" variant="soft">
+                        {tr("game_pkgs_older", "Older than installed")}
                       </Badge>
                     )}
                   </div>
@@ -2617,7 +2642,7 @@ function ExternalPackages({ host }: { host: string }) {
                   )}
                 </div>
                 <Button
-                  variant="primary"
+                  variant={already ? "ghost" : "primary"}
                   size="sm"
                   leftIcon={
                     installingPaths.has(p.path) ? (
@@ -2632,7 +2657,9 @@ function ExternalPackages({ host }: { host: string }) {
                 >
                   {installingPaths.has(p.path)
                     ? tr("pkglib.external.installingThis", "Installing…")
-                    : tr("pkglib.external.install", "Install")}
+                    : already
+                      ? tr("pkglib.reinstall", "Reinstall")
+                      : tr("pkglib.external.install", "Install")}
                 </Button>
               </li>
             );

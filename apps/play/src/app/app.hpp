@@ -55,6 +55,8 @@ class App
         menu,     // the host's player menu / blocked list
         terms,    // terms and privacy (from the notice's △)
         host_start, // "Host a room": the room's settings, then Remote Play and the room in one go
+        assign,     // "Choose a user": the host gives a waiting player one of the PS5's users
+        host_chat,  // the room's chat as its host (My room's Chat, chat_panel.cpp)
     };
 
     App(const char *version, ui::Image bg, ui::Image logo) noexcept;
@@ -90,6 +92,9 @@ class App
         bool code_watch = false;   // the enter-code screen's "Watch only"
         bool filter_watch = false; // the Rooms filter's "Can watch"
         int rooms_tab = -1;        // the Join list's tab: 0 Public, 1 Private, -1 as it is
+        bool ps_card_done = false; // the big "To press PS" card was done once on this PS5
+        bool pad_help = false;     // the Controls card open
+        bool chat_open = false;    // chat open over the game
     };
     void fake(Screen s, const Fake &f) noexcept
     {
@@ -114,6 +119,13 @@ class App
             rooms_tab_ = f.rooms_tab ? rooms::Tab::priv : rooms::Tab::pub;
         if (f.notice_accepted >= 0)
             settings_.notice = f.notice_accepted;
+        settings_.ps_card_done = f.ps_card_done;
+        pad_help_open_ = f.pad_help;
+        cp_ = ChatPanel{};
+        cp_.open = f.chat_open;
+        cp_.host = s == Screen::host_chat;
+        if (cp_.host)
+            cp_.open = true;
     }
     // For screenshots: the keyboard, the confirm dialog, the welcome page, the host's tab.
     void fake_keyboard(const char *title, const char *text, bool secret) noexcept;
@@ -144,6 +156,14 @@ class App
         menu_blocked_ = false;
         menu_viewer_ = false;
         menu_act_ = -1;
+        sel_ = 0;
+    }
+    // For screenshots: "Choose a user" for this player on the host's TV.
+    void fake_assign(long long guest) noexcept
+    {
+        assign_guest_ = guest;
+        assign_user_ = 0;
+        assign_picked_ = false;
         sel_ = 0;
     }
     // For screenshots: a viewer's menu on the host's TV.
@@ -345,6 +365,7 @@ class App
         make_public,
         chat_on,
         host_start, // "Host a room"'s Start with a Public room
+        host_mic,   // My room's "My mic" (the host's own voice on the TV)
     };
     // True when the notice is accepted (or not needed); else it is shown, `then` waits for it.
     bool need_notice(int need, Pending then) noexcept;
@@ -382,6 +403,15 @@ class App
     void draw_host_start(ui::Canvas &c) noexcept;
     void send_host_start() noexcept;
     void host_start_frame(const CompanionView &v) noexcept; // a start's end: back to My room
+    // "Choose a user" (assign_list.hpp): opened from a waiting player's row with ✕.
+    void open_assign(long long guest) noexcept;
+    void input_assign(std::uint32_t p) noexcept;
+    void draw_assign(ui::Canvas &c) noexcept;
+    void assign_frame(const CompanionView &v) noexcept; // the users read again while it shows
+    long long assign_guest_ = 0;      // the player it is for (by id)
+    std::uint32_t assign_user_ = 0;   // the row under the cursor, by user id (0: Move to viewers)
+    bool assign_picked_ = false;      // the cursor was placed (preselected) on this visit
+    std::uint64_t assign_read_us_ = 0; // when the users were last asked for
     // The PS5 users signed in here (this app's and the other controllers'): who plays on the couch.
     int couch_users(const char **out, int cap) noexcept;
     host_start::Plan hs_;
@@ -455,7 +485,14 @@ class App
             viewer,
             room_viewers,
             room_pause_all,
+            room_take_all, // "Take back all controllers" (Quick Play, 13.1.12; asks first)
             tab_hint, // a line saying the room is closed / easier in PS5Upload
+            chat_open, // "Chat": the room's chat as its host (13.1.12; chat_panel.cpp)
+            // the host's own room voice on the TV (13.1.13): My mic, How I talk, each person
+            // (by speaker id: volume and mute for this TV)
+            hv_mic,
+            hv_how,
+            hv_person,
         } kind;
         long long id;
         int player;
@@ -507,6 +544,11 @@ class App
     std::uint32_t finding_ = 0;
     char code_room_[24] = {};     // the room the code found ...
     char code_for_room_[8] = {};  // ... and the code: join_card seals it into the knock
+    // A room code, or a Play Room's link, handed over from the phone with its password
+    // (join_invite): used once, by choose_card for that room (handed_pw_room_: the code's room once
+    // found, or the link's lobby); cleared when the person types a code themselves.
+    char handed_pw_[68] = {};
+    char handed_pw_room_[24] = {};
     void start_find() noexcept;
     // "The game is full", with the room's size when known (audit D9).
     void seat_full_text(char *out, std::size_t cap) noexcept;
@@ -537,6 +579,7 @@ class App
             forget_host, // the pick screen's triangle: one remembered computer
             unblock,     // the blocked list: let someone ask again
             host_public, // "Host a room" as Public, the first time: then Start
+            take_all,    // "Take back all controllers"
         } act = close_room;
         long long guest = 0; // remove: the guest's id (their seat is looked up when ✕ is pressed)
         bool viewer = false; // remove: they watch (named by id; looked up among the viewers)
@@ -561,6 +604,18 @@ class App
     int welcome_page_ = 0;
     // in game
     bool ov_open_ = false;
+    // Controller help (13.1.12): "Your controller here" open (the first join ever on this PS5, or
+    // the Room menu's Controller help), and the big "To press PS" card shown for this pick.
+    bool pad_help_open_ = false;
+    // The sheet is owed (the first join ever, or it gave way to the PS5's picker): it opens when
+    // pick::sheet_may_open says (13.1.13), never over the picker.
+    bool pad_help_due_ = false;
+    // The engine gave this player a free user by itself (`auto_given`): "Playing as …" for a while.
+    bool auto_given_seen_ = false;
+    std::uint64_t auto_given_at_ = 0;
+    bool ps_card_big_ = false;
+    bool ps_card_now(const GuestView &v) const noexcept;
+    void draw_pad_cards(ui::Canvas &l, const GuestView &v) noexcept;
     int ov_sel_ = 0;
     stay::Cursor ov_cur_; // who (or which row after the people) the cursor is on, kept as the list changes
     // keep: put the cursor back on what it was on first. True: that person is gone.
@@ -604,9 +659,58 @@ class App
     bool notice_sent_ = false;        // {"notice": n} went on this join
     std::uint32_t refused_seen_ = 0;  // the last comms refusal shown
     std::uint64_t ov_note_until_ = 0; // a refusal's words over the game
-    bool talk_held_ = false; // Create held (push-to-talk), from this frame's chords
+    bool talk_held_ = false; // TOUCHPAD + R1 (or Create) held, from this frame's chords
+    bool talk_turned_on_ = false; // the talk key turned the mic on: off again when it is let go
     chat::Log ov_chat_;
     std::uint32_t ov_chat_rev_ = 0;
+    // The mic switch (TOUCHPAD + L1, the Room menu's Mic): on or off, with the reasons it can't.
+    // `say`: the new state in words over the game for a moment.
+    bool mic_switch(bool on, bool say) noexcept;
+    // The host's own room voice on the TV (13.1.13, room_overlay.cpp): the companion's voice link
+    // is on (`hv_on_`) on a hosting screen of an open room with voice, from a PS5Upload that takes
+    // it; the mic, the talk key (hold TOUCHPAD + R1) and whether it turned the mic on, the room's
+    // voice as the engine last said it, and the volumes and mutes for this TV. Works while the app
+    // runs: a game started on this PS5 closes the app (docs/PHASE0.md), and its voice with it.
+    void host_voice_frame(bool hosting, const CompanionView &hv, std::uint64_t now) noexcept;
+    bool host_mic_switch(bool on) noexcept;
+    const char *host_mic_line() const noexcept;
+    bool hv_on_ = false, hv_mic_ = false, hv_talk_held_ = false, hv_talk_turned_on_ = false;
+    bool hv_engine_mic_ = false;
+    char hv_from_[8] = {};
+    std::uint32_t hv_rev_ = 0, hv_held_ = 0;
+    std::uint64_t hv_note_until_ = 0;
+    const char *hv_note_ = "";
+    const char *hv_why_ = "off"; // voice::why_not for the host's mic now
+    voice::Ptt hv_ptt_;
+    voice::Mixer hv_mixer_;
+    Companion::Talk hv_talk_;
+    void say_over_game(const char *words, std::uint64_t us) noexcept;
+
+    // chat_panel.cpp: chat - TOUCHPAD + △ in a game (over the picture; the game gets nothing while
+    // it is open), and My room's Chat for the host on the TV. The last lines (scroll through the
+    // engine's 50), a row of quick messages, and the keyboard: ✕ types, R2 sends, ○ closes.
+    struct ChatPanel
+    {
+        bool open = false;
+        bool host = false; // the host's (sent as the room's host), else this player's
+        int zone = 2;      // 0 the lines, 1 quick messages, 2 the keyboard
+        int scroll = 0;    // lines up from the newest
+        int quick = 0;     // 0-15
+        textkb::Keyboard kb;
+        std::uint64_t typed_us = 0;
+    } cp_;
+    void chat_open(bool host) noexcept;
+    void chat_close() noexcept;
+    void chat_input(std::uint32_t p) noexcept;
+    void draw_chat_panel(ui::Canvas &c, bool layer) noexcept;
+    const chat::Log &chat_lines() const noexcept;
+    chat::Log host_chat_; // the room's chat as the host's engine has it (the companion's doc)
+    std::uint32_t host_chat_rev_ = 0;
+    // The controls (TOUCHPAD + one button) with their buttons drawn: the cheat sheet that opens
+    // the app, Settings › Controls, and the Room menu's Controls. Returns the height used.
+    int draw_controls(ui::Canvas &c, int x, int y, int w) noexcept;
+    bool help_landing_ = false; // the cheat sheet is the app's first screen: ✕ goes on
+    void landing_done() noexcept;
     char device_[32] = {};
     voice::Mixer mixer_;     // each person's volume and mute (this PS5 only)
     std::uint32_t resume_saved_ = 0; // the joined token kept on disk (its first 4 bytes)
@@ -691,6 +795,16 @@ class App
         char key[132] = {};
     };
     static constexpr int kEasyRows = 2; // at most, above the home screen's own rows
+    // The home screen's own rows under the easy ones. The PS4 build has no Host: PS5Upload streams
+    // from a PS5 only, so a PS4 can join rooms but has none of its own to run.
+    enum class HomeRow : int { join, host, settings, thanks, exit };
+#ifdef PLAY_PS4
+    static constexpr HomeRow kHomeRows[] = {HomeRow::join, HomeRow::settings, HomeRow::thanks, HomeRow::exit};
+#else
+    static constexpr HomeRow kHomeRows[] = {HomeRow::join, HomeRow::host, HomeRow::settings, HomeRow::thanks,
+                                            HomeRow::exit};
+#endif
+    static constexpr int kHomeN = static_cast<int>(sizeof kHomeRows / sizeof kHomeRows[0]);
     void easy_init() noexcept;
     void easy_frame(std::uint64_t now) noexcept;
     int easy_rows(EasyRow *out, int cap) noexcept;

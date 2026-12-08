@@ -221,6 +221,10 @@ pub struct InstallSession {
     /// previous "every 512 requests" trigger never fired once on exactly the
     /// slow installs it existed to explain.
     pub last_rate_log_unix: u64,
+    /// Where a read from the package's link (Install from a link, streamed through this engine)
+    /// failed: its server stopped answering or refused that part. The PS5 only sees a response
+    /// cut short and stops with its own code, so the install's hint says this instead (#1154).
+    pub source_failed_at: Option<u64>,
     /// Total response-body bytes served across Range requests. This may exceed
     /// package size when Sony retries a range; it is diagnostic, not progress.
     pub bytes_served: u64,
@@ -487,6 +491,7 @@ mod persist {
                     requests_served: 0,
                     last_rate_log_unix: 0,
                     bytes_served: 0,
+                    source_failed_at: None,
                     transfer_bytes: 0,
                     transfer: TransferCoverage::new(s.total_size),
                     remote: None,
@@ -1437,6 +1442,9 @@ pub struct InstalledPkgArtifact {
     /// Best-effort header ContentID. Useful for legacy staged rows whose
     /// fingerprint was not cached.
     pub content_id: String,
+    /// Best-effort PARAM title from the same header read (an add-on's own name, such as
+    /// "Season Pass"); empty when the header could not be read.
+    pub title: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -1477,10 +1485,10 @@ fn artifact_for_file(addr: &str, kind: &str, path: String, size: u64) -> Install
         ps5upload_core::fs_ops::fs_read(addr, &path, off, len).ok()
     })
     .unwrap_or_default();
-    let content_id = metadata_from_reader(|off, len| {
+    let (content_id, title) = metadata_from_reader(|off, len| {
         ps5upload_core::fs_ops::fs_read(addr, &path, off, len).ok()
     })
-    .map(|m| m.content_id)
+    .map(|m| (m.content_id, m.title))
     .unwrap_or_default();
     InstalledPkgArtifact {
         kind: kind.to_string(),
@@ -1488,6 +1496,7 @@ fn artifact_for_file(addr: &str, kind: &str, path: String, size: u64) -> Install
         size,
         fingerprint,
         content_id,
+        title,
     }
 }
 
@@ -2215,6 +2224,7 @@ pub(crate) async fn install_start_handler(
         requests_served: 0,
         last_rate_log_unix: 0,
         bytes_served: 0,
+        source_failed_at: None,
         transfer_bytes: 0,
         transfer: TransferCoverage::new(expected_size),
         remote,
@@ -3343,7 +3353,16 @@ async fn serve_handler(
             {
                 let state = state.clone();
                 let sid = served_session_id.clone();
-                move |from, to| note_bytes_sent(&state, &sid, from, to, sent)
+                move |from, to, read, waited| {
+                    note_bytes_sent(&state, &sid, from, to, sent);
+                    state.serve_log.chunk(
+                        &sid,
+                        to - from + 1,
+                        read,
+                        waited,
+                        std::time::Instant::now(),
+                    );
+                }
             },
             {
                 let state = state.clone();
@@ -3424,6 +3443,15 @@ fn note_range_end(
         crate::install::serve_log::Outcome::ReadError(m) => Some(m.clone()),
         _ => None,
     };
+    if message
+        .as_deref()
+        .is_some_and(|m| m.contains("remote fetch failed"))
+    {
+        let mut ss = state.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(sess) = ss.get_mut(sid) {
+            sess.source_failed_at.get_or_insert(start);
+        }
+    }
     let log_it = state
         .serve_log
         .finish(sid, seq, sent, outcome, std::time::Instant::now());
@@ -3532,7 +3560,8 @@ fn range_body(
     start: u64,
     end: u64,
     label: String,
-    on_sent: impl Fn(u64, u64) + Send + 'static,
+    // (from, to, time reading it here, time waiting for the console to take it)
+    on_sent: impl Fn(u64, u64, std::time::Duration, std::time::Duration) + Send + 'static,
     on_end: impl FnOnce(u64, crate::install::serve_log::Outcome) + Send + 'static,
 ) -> Body {
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<axum::body::Bytes, std::io::Error>>(4);
@@ -3574,13 +3603,16 @@ fn range_body(
                         )
                     }),
             };
-            timing.t.read(read_at.elapsed());
+            let read_took = read_at.elapsed();
+            timing.t.read(read_took);
             match read {
                 Ok(b) => {
                     // Sent a megabyte at a time whatever was read at once, so what is counted
                     // as served stays what the console has been handed.
                     let b = axum::body::Bytes::from(b);
                     let mut at = 0usize;
+                    // The read is counted with the first megabyte handed on.
+                    let mut read_part = read_took;
                     while at < b.len() {
                         let n = (b.len() - at).min(PKG_HOST_STREAM_CHUNK as usize);
                         // A send error means the console hung up; stop reading. The wait here is
@@ -3589,11 +3621,15 @@ fn range_body(
                         if tx.blocking_send(Ok(b.slice(at..at + n))).is_err() {
                             return;
                         }
-                        timing
-                            .t
-                            .handed(n as u64, send_at, std::time::Instant::now());
+                        let sent_at = std::time::Instant::now();
+                        timing.t.handed(n as u64, send_at, sent_at);
                         let from = cursor + at as u64;
-                        on_sent(from, from + n as u64 - 1);
+                        on_sent(
+                            from,
+                            from + n as u64 - 1,
+                            std::mem::take(&mut read_part),
+                            sent_at.saturating_duration_since(send_at),
+                        );
                         done.sent += n as u64;
                         at += n;
                     }
@@ -3624,6 +3660,8 @@ pub(crate) struct RangeTiming {
     read: std::time::Duration,
     wait: std::time::Duration,
     longest_wait: std::time::Duration,
+    /// Waits of [`crate::install::serve_log::PAUSE`] or longer.
+    pauses: u64,
 }
 
 impl RangeTiming {
@@ -3637,6 +3675,7 @@ impl RangeTiming {
             read: std::time::Duration::ZERO,
             wait: std::time::Duration::ZERO,
             longest_wait: std::time::Duration::ZERO,
+            pauses: 0,
         }
     }
 
@@ -3649,6 +3688,9 @@ impl RangeTiming {
         let waited = done.saturating_duration_since(asked);
         self.wait += waited;
         self.longest_wait = self.longest_wait.max(waited);
+        if waited >= crate::install::serve_log::PAUSE {
+            self.pauses += 1;
+        }
         self.first.get_or_insert(done);
         self.last = Some(done);
         self.bytes += n;
@@ -3664,7 +3706,7 @@ impl RangeTiming {
         });
         let secs = total.as_secs_f64().max(0.001);
         format!(
-            "{} bytes in {} chunks, {} ms (first chunk at {first} ms), {:.1} MB/s; reading {} ms, waiting for the console {} ms (longest {} ms)",
+            "{} bytes in {} chunks, {} ms (first chunk at {first} ms), {:.1} MB/s; reading {} ms, waiting for the console {} ms (longest {} ms, {} pauses of 1 s or more)",
             self.bytes,
             self.chunks,
             ms(total),
@@ -3672,6 +3714,7 @@ impl RangeTiming {
             ms(self.read),
             ms(self.wait),
             ms(self.longest_wait),
+            self.pauses,
         )
     }
 }
@@ -5882,6 +5925,7 @@ Marvel's%20Spider-Man%202%20-%20PPSA03016%20-%20v1.4.3%20-%20US%20-%20BASE.pkg";
             requests_served: 0,
             last_rate_log_unix: 0,
             bytes_served: 0,
+            source_failed_at: None,
             transfer_bytes: 0,
             transfer: TransferCoverage::new(total),
             remote: None,
@@ -6195,9 +6239,47 @@ Marvel's%20Spider-Man%202%20-%20PPSA03016%20-%20v1.4.3%20-%20US%20-%20BASE.pkg";
             "{line}"
         );
         assert!(
-            line.contains("reading 5 ms, waiting for the console 1005 ms (longest 1000 ms)"),
+            line.contains(
+                "reading 5 ms, waiting for the console 1005 ms (longest 1000 ms, 1 pauses of 1 s or more)"
+            ),
             "{line}"
         );
+    }
+
+    /// #1098: a PS5 that takes a response slowly shows as time waiting for the console, and the
+    /// reading here stays small, chunk by chunk, so the prepare line can tell the two apart.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_console_taking_a_range_slowly_is_counted_as_waiting_not_reading() {
+        use std::time::Duration;
+        use tokio_stream::StreamExt;
+        let dir = scratch_dir("slowtake");
+        let pkg = dir.join("game.pkg");
+        let size = 8 * PKG_HOST_STREAM_CHUNK;
+        std::fs::write(&pkg, vec![7u8; size as usize]).unwrap();
+        let pace = Arc::new(Mutex::new(crate::install::serve_log::Pace::default()));
+        let p = Arc::clone(&pace);
+        let body = range_body(
+            dummy_session(vec![(pkg, size)]),
+            ServeSource::Package,
+            0,
+            size - 1,
+            String::new(),
+            move |a, b, read, waited| p.lock().unwrap().add(b - a + 1, read, waited),
+            |_, _| {},
+        );
+        let mut data = body.into_data_stream();
+        let mut got = 0u64;
+        while let Some(chunk) = data.next().await {
+            got += chunk.unwrap().len() as u64;
+            // The console works on what it has before it reads on.
+            tokio::time::sleep(Duration::from_millis(120)).await;
+        }
+        assert_eq!(got, size);
+        let p = *pace.lock().unwrap();
+        assert_eq!(p.bytes, size);
+        assert!(p.wait >= Duration::from_millis(200), "{p:?}");
+        assert!(p.read < p.wait, "{p:?}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The body task used to index the bytes directly: `bytes[0..=0]` of an empty file panicked.
@@ -6213,7 +6295,7 @@ Marvel's%20Spider-Man%202%20-%20PPSA03016%20-%20v1.4.3%20-%20US%20-%20BASE.pkg";
             0,
             0,
             String::new(),
-            |_, _| {},
+            |_, _, _, _| {},
             |_, _| {},
         );
         assert!(axum::body::to_bytes(body, 1024).await.is_err());
@@ -6223,7 +6305,7 @@ Marvel's%20Spider-Man%202%20-%20PPSA03016%20-%20v1.4.3%20-%20US%20-%20BASE.pkg";
             2,
             4,
             String::new(),
-            |_, _| {},
+            |_, _, _, _| {},
             |_, _| {},
         );
         assert_eq!(&axum::body::to_bytes(full, 1024).await.unwrap()[..], b"dec");
@@ -6271,7 +6353,7 @@ Marvel's%20Spider-Man%202%20-%20PPSA03016%20-%20v1.4.3%20-%20US%20-%20BASE.pkg";
             start,
             end,
             String::new(),
-            move |a, b| log.lock().unwrap().push((a, b)),
+            move |a, b, _, _| log.lock().unwrap().push((a, b)),
             |_, _| {},
         );
         let got = axum::body::to_bytes(body, usize::MAX).await.unwrap();
@@ -6619,6 +6701,7 @@ Marvel's%20Spider-Man%202%20-%20PPSA03016%20-%20v1.4.3%20-%20US%20-%20BASE.pkg";
             size,
             fingerprint: fp.into(),
             content_id: cid.into(),
+            title: String::new(),
         }
     }
 

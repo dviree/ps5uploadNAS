@@ -33,6 +33,10 @@
  * failure of the request.
  */
 const STATUS_ENDPOINTS = new Set([
+  // ok:false carries the console's reason (no_task, not_available), shown to the user
+  "consoleCancelInstall",
+  // ok:false carries why the console kept the add-on (refused, not_installed), shown to the user
+  "consoleUninstallAddon",
   "fwSpoofStatus",
   "profileInfo",
   "appListRunning",

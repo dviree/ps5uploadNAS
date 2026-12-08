@@ -226,6 +226,38 @@ own server instead of Tailscale's, see
   internet too (see "Can a friend who isn't at my place play together").
 - **The web UI:** see the next question.
 
+**Q: How do I let friends play my PS5 from anywhere?**
+Each friend connects straight to your PS5 with PS5Upload over Tailscale, with their own
+controller and their own PS5 user: no room, no picker, and it works from their Wi-Fi or mobile
+data. A PS5 has one Remote Play at a time, so it's one friend per PS5.
+
+**On your side (once per PS5)**
+
+1. Put the PS5 on Tailscale (the question above, step 1). Note its Tailscale address (100.x…).
+2. In Tailscale's admin page (login.tailscale.com › **Machines**), open the PS5 › **Share…** and
+   invite your friend's email. They see only that PS5, nothing else on your tailnet. Turn off key
+   expiry for it too (**Disable key expiry**), so it stays on.
+3. Add your friend's PSN account as a user on that PS5, so their saves and trophies stay theirs,
+   and keep **Settings › System › Remote Play › Enable Remote Play** on.
+4. Make a Remote Play PIN for them: **Accounts › Remote Play › Generate PIN** in PS5Upload. It's
+   valid for a few minutes.
+
+**On your friend's side**
+
+1. Install PS5Upload (phone or computer), make a free Tailscale account and accept your share.
+2. **Settings › Tailscale › Sign in to Tailscale**.
+3. **Connection › Add a PS5** with the 100.x address you sent.
+4. Pair in Play setup with your PIN and their own PSN account, then **Play › Start**.
+
+The first time they try, the PS5 turns their device away (it isn't on the PS5's list yet): your
+PS5's Tailscale panel says "*their device* tried to reach this PS5 over Tailscale". Press
+**Allow**, and they try again.
+
+Good to know: keep the PS5 on, since a PS5 in rest mode leaves Tailscale and can't be woken from
+outside your home. When the connection says **relayed** (common on mobile data), it goes through
+Tailscale's servers and can be slower than at home. Game uploads and payloads don't go over
+Tailscale; only Play and the app do.
+
 **Q: Can I reach FTP, a payload manager or a payload's web page on the PS5 over Tailscale?**
 Yes, if you turn it on. The PS5's Tailscale panel (Connection, or Settings › This PS5) has **Also
 reach these ports on the PS5 over Tailscale**. It is off until you use it.
@@ -351,14 +383,18 @@ anywhere else, and plays your PS5 as Player 2, 3 or 4 while you play as Player 1
    internet. With the PS5Upload app they can instead type the room code (like `K7M-2QX`; it works
    from anywhere) in **Play › Play Room › Join with a code/link**, pick you under **Playing
    nearby**, or find your room under **Rooms** when it is Public. No app? The link opens a page in any browser.
-   A browser first asks **Open in the PS5Upload app?**: with the app on that device, it opens
-   there with the invite filled in; otherwise **Continue in browser**.
+   The page first asks **How do you want to play?**: **Open in the PS5Upload app** (with a link
+   to download it), **Play in this browser**, **Play on my PS5 / PS4** (PS5Upload Play on their
+   own console), or **Watch** when your room takes viewers.
 3. **Let in.** Their name pops up over your picture: press **Let in** (or **Say no**). People you've
    played with get in without asking, unless you turn that off (see "Who can find my Play Room, and
    who gets in?").
-4. **On the TV**, your friend presses **PS** on their controller and picks **Quick Play** (or
-   their own user) under "Who's using this controller?", unless you chose a profile for them (see
-   "Which PS5 profile does a friend play as?").
+4. **They get a user.** If the PS5 has a free user signed in, a player gets it by themselves.
+   Otherwise, on the PS5's own "Who's using this controller?" picker, each player chooses **Add
+   User › Play quickly**, one at a time, and **never your profile** (picking it ends the game for
+   everyone, so PS5Upload holds back that ✕). On a phone or browser they press the PS button (on a
+   phone the on-screen one); in PS5Upload Play they hold **OPTIONS + TOUCHPAD** to press PS. See
+   "Which PS5 user does a player play as?".
 
 They play with a controller connected to their device, the keyboard, or the on-screen controls on
 a phone, and hear the game. **Block PS & Create for friends** is on by default, so a stray press
@@ -404,6 +440,12 @@ join screen with your last name filled in: one tap on **Join** (11.0.3).
   friend's game, also asks first: one stream at a time.
 - **The host's phone sleeps or the host closes the app:** friends keep playing, for up to 4 hours
   without the host's device (13.0.0; see "Do friends keep playing if I close the app, or my phone sleeps?").
+- **The host's stream ends while the room is open** (13.1.13): PS5Upload doesn't start it again
+  by itself. The host sees why (for example, "a player picked your profile on the PS5, and the PS5
+  stops Remote Play when that happens") and **Restart with the same settings**: the same console,
+  user and picture, and the same room with the same code. Friends see "The host's stream stopped.
+  Waiting for the host…" and come back within a minute; later, they join again with the same
+  code. **Close room** ends it.
 - **The host's stream drops by itself** (Wi-Fi, the console): friends wait for it to come back,
   with a countdown and **Leave**. When the stream restarts, friends keep their controllers and
   nobody picks a user again (13.0.0).
@@ -464,14 +506,48 @@ A phone controller and a watch link work from somewhere else too (12.0.0): choos
 for them. Over the internet a watcher only watches and can't be handed the controller.
 We don't support forwarding the engine's port on your router: its pages use plain `http`.
 
-**Q: Which PS5 profile does a friend play as?**
-The one you choose (12.0.0). In **Settings › This PS5 › Play Room › Guests play as**, pick a
-profile for Player 2, 3 and 4, or **Let the TV ask** (the TV then asks the friend who they are, as
-before). Make profiles such as Guest 1 on the PS5 and sign them in there first: only profiles
-signed in on the PS5 are listed. Your own profile asks you to confirm, since a friend playing as it
-uses your saves and trophies. When a friend asks to join, the request says which profile they'll
-play as. If the profile can't be used when they join (signed out, or an older helper), the TV asks
-them instead.
+**Q: How do I get my PS5 ready to host a Play Room?**
+Set up Remote Play in PS5Upload, and be in front: the PS5 should show your own user, the one your
+Remote Play is set up with, when you open the room. That's all; players choose **Quick Play** on
+the PS5 when they join, so you don't need a user per friend. A PS5 takes 4 players at most, and you
+are Player 1. **Create room** checks this live under **Get your PS5 ready**.
+
+Tip: if you want a friend's saves kept, make them their own user on the PS5 once (**PS button** ›
+your profile picture › **Switch user** › **Add user**, then switch back to yourself) and give it to
+them in the room (see the next answer). Do this before you open the room: the PS5 doesn't allow
+switching users while Remote Play is on, and extra users are signed out after a PS5 restart.
+
+**Q: Which PS5 user does a player play as?**
+**A free user first, else Play quickly.** When a player's turn comes and the PS5 has a free user
+signed in (one without a PlayStation account, or a Quick Play guest an earlier player left),
+PS5Upload gives it to them at once, with no picker (13.1.13). Their card says "plays as User1
+(given automatically)"; you can take it back or give them another user. Your own user and users
+with a PlayStation account are never given this way.
+
+Otherwise the PS5 asks "Who's using this controller?" and they choose **Add User › Play quickly**.
+On the join page they press the PS button (on a phone, the on-screen PS button); in PS5Upload
+Play they hold **OPTIONS + TOUCHPAD** to press PS. Only one player picks at a time; the others
+wait a few seconds for their turn.
+
+**Players never pick your profile.** The picker's cursor starts on your profile, and picking it
+makes the PS5 stop Remote Play for everyone. So PS5Upload follows the cursor and holds back a ✕
+there; the player sees "That's your profile: picking it ends the game for everyone. Move to Add
+User › Play quickly, or another user, then press ✕." While they pick, a line at the top of their
+screen says the same. If a pick of your profile or of another player's user still happens,
+PS5Upload puts their controller back at once so the picker shows again. After 3 such picks in 10
+minutes their controller stays off until you give it back. If Remote Play stops anyway, the room
+offers **Restart with the same settings** (see "What happens in a Play Room when the host stops,
+or a connection drops?").
+
+On a player's card, **Take back controller** leaves them in the room to watch, and **Give
+controller back** returns it; **Take back all controllers** is in the room menu. Want a friend's
+saves to stay with one user? **Give a PS5 user instead** on their card lets you choose one of the
+PS5's users for them.
+
+A Quick Play guest has no PlayStation account, so online-only game modes don't work for them. For
+those, give that player a user with an account with **Give a PS5 user instead**. A Quick Play guest
+left signed in by an earlier player is given to the next player by itself. The PS5 allows 4 users
+signed in at once.
 
 **Q: A friend's controller has its buttons mixed up.**
 On the invite page, **Check your controller** lights up what they press (12.0.0), and a
@@ -3421,10 +3497,10 @@ controller?" on your TV after their first press. To answer it:
 1. Press **PS**: their controller's PS button, the **Press PS** button in the page's "One more step
    on the TV" card, the **PS** button on the page's bar, **H** on a keyboard, or **PS** on the
    on-screen controller.
-2. Move to **Quick Play** (or their own user) with the D-pad, the left stick or the arrow keys.
-   Never the host's user: that ends the host's game.
-3. Press **✕** (Enter on a keyboard). A first ✕ counts only after a move, so the host's user can't
-   be picked by accident.
+2. Move to **Add User › Play quickly** (or their own user) with the D-pad, the left stick or the
+   arrow keys. The cursor starts on the host's profile: never pick it, that ends the host's game.
+3. Press **✕** (Enter on a keyboard). A ✕ on the host's profile never reaches the PS5, so it
+   can't be picked by accident.
 
 If the host has **Block PS & Create for friends** on (the default), friends have PS only while they pick a user;
 after that their PS does nothing and the page says so. Someone watching (a viewer) has no
@@ -3521,9 +3597,9 @@ can't turn that rule off. What works:
 1. Stream as a **second PS5 user** (**Play › Stream as another user…**, see the answer above), and
    when your controller at the PS5 asks who is using it, pick **your main user**, not the one
    Play streams as.
-2. In a Play Room, choose who friends play as in **Settings › This PS5 › Play Room › Guests play
-   as** (a profile such as Guest 1, signed in on the PS5), so a friend's controller never asks
-   for the stream's user.
+2. In a Play Room, players choose **Quick Play** (see "Which PS5 user does a player play as?"), so a
+   player's controller never takes the stream's user. A ✕ on your profile never reaches the PS5,
+   and if the stream stops anyway, the room offers **Restart with the same settings**.
 
 If the stream still ends, Play says whether the stream's own user was picked on the PS5.
 
@@ -4177,9 +4253,9 @@ In **Rooms** (13.0.0), in three places with the same rooms:
 - **The app:** **Play › Play Room › Rooms**: **Your friends' rooms** (people you've played with),
   **Nearby** (games on your network) and **Public rooms**.
 - **The website's Rooms page** (`https://ps5upload.phantomptr.com/rooms/`): pick a room, then
-  **Join in this browser**, **Open in PS5Upload**, or **Play on my PS5** (see "What's the easiest
-  way for a friend to join?").
-- **PS5Upload Play** on a PS5: **Join a friend's game** (see "How do I join a game on my TV with
+  choose how to play: the PS5Upload app, this browser, **Play on my PS5 / PS4**, or **Watch** (see
+  "What's the easiest way for a friend to join?").
+- **PS5Upload Play** on a PS5: **Join a room** (see "How do I join a game on my TV with
   PS5Upload Play?").
 
 Each card shows the game, the players and the room's size, a lock when it needs a password, and your
@@ -4196,12 +4272,31 @@ says when one side has to update. Got an invite instead? **Join with a code/link
 
 **Q: Can we chat and talk in a Play Room?**
 Yes (13.0.0), when the host allows it. **Chat**: ready-made quick messages (Ready?, GG, One more?,
-Brb…) and short text, 140 characters at most. **Voice**: push-to-talk, or an open mic where the
-host allows it. Your mic is off until you turn it on.
+Brb…) and short text, 140 characters at most. **Voice** has two modes, chosen on each device:
+**Mic on/off** (the default: with the mic on, only your voice goes when you speak, never silence)
+and **Push to talk**. Your mic is off until you turn it on. Headphones keep others from hearing the
+game twice.
 
-- **Push-to-talk:** in the app and the join page, hold **Hold to talk** or the **`** key. In
-  PS5Upload Play, hold **Create** (the DualSense's mic works). **Use open mic** appears when the
-  room allows it; use headphones so others don't hear the game twice.
+- **The same keys on every controller** (PS5Upload Play, the app, the join page): **TOUCHPAD + △**
+  chat, **TOUCHPAD + L1** mic on/off, hold **TOUCHPAD + R1** to talk. On a controller without a
+  touchpad, Back / View / Select takes the touchpad's place. TOUCHPAD alone still reaches the game,
+  a tenth of a second late.
+- **On a computer:** press **Enter** to chat over the game (Enter sends, Esc closes; your keys go
+  to the chat, not the game); the chat button shows every message. Tap **`** for the mic on/off;
+  in Push to talk, hold it.
+- **On a phone:** one big mic button (tap it, or press and hold in Push to talk; a red dot while it
+  sends) and a chat button that opens the messages above the on-screen controls; swipe down to
+  close.
+- **In PS5Upload Play:** TOUCHPAD + △ opens the chat over the game: the last messages, quick
+  messages and a keyboard (✕ types, R2 sends, ○ closes; the game gets nothing while it is open).
+  New messages show over the game for a few seconds, with who is talking. The host on the TV reads
+  and sends chat from **My room › Chat**.
+- **The host on the TV** (13.1.13) talks and hears the room from **My room**: **My mic**, **How I
+  talk**, and each person's volume (←/→) and **Mute** (□) for the TV. TOUCHPAD + L1 turns the mic on
+  or off and holding TOUCHPAD + R1 talks there too. It works while PS5Upload Play is open: starting
+  a game on that PS5 closes the app, and its voice with it. The host has one voice at a time: if
+  the host's mic is on in PS5Upload on the computer too, the one turned on last is heard, and the
+  other turns off. Not tested on a PS5 yet.
 - **The host** sets **Chat** (Off, Quick messages only, On) and **Voice** (Off, Push-to-talk only,
   Open mic allowed), can start new players muted, and mutes anyone's voice or chat, or all at once.
 - **For you only:** each person's volume and **Mute**, and **Hide** for their messages. **Tell the
@@ -4209,9 +4304,10 @@ host allows it. Your mic is off until you turn it on.
 - **Accept the rules first.** Before your first chat, voice or public room, each app shows **Play
   Rooms: you're responsible for what you say and do**; press **I understand** (or **Not now**).
   **Rules & responsibility** shows it again.
-- In a browser, voice needs the secure (`https://`) invite link; on a plain home-network link the
-  page says "To talk too, open the secure invite link." If the connection gets tight, voice pauses
-  so the game keeps going.
+- In a browser, voice needs a secure page: the app, the secure (`https://`) invite link, or the
+  engine web page on port 19114. On a plain home-network link the page says how to get there. Some
+  iPhone and Linux browsers can't run voice at all; they say so, and chat still works. If the
+  connection gets tight, voice pauses so the game keeps going.
 
 Chat and voice go only between the people in the room: nothing goes through our server, and nothing
 is kept.
@@ -4316,9 +4412,14 @@ Most ways need no typing (13.0.0):
   you're still asked.
 - **Your friends' rooms:** people you've played with see "…'s room is open", whether the room is
   Private or Public.
-- **The phone and the TV ("Play on my PS5"):** PS5Upload Play's home screen shows a QR code. Your
-  friend scans it with their phone, opens your invite link on that phone, and taps **Play on my
-  PS5**: the PS5 starts joining by itself. The order doesn't matter.
+- **The phone and the TV ("Play on my PS5 / PS4"):** everything starts from your room link, QR
+  code or room code. Your friend opens it on their phone and picks **Play on my PS5 / PS4**. Then
+  they open PS5Upload Play on their console and type the code its home screen shows (like
+  `7KM-29P`), plus the room's password if it has one, and the console joins by itself ("Sent.
+  Look at your TV."). Or they scan the QR code next to that code with the phone's camera. Each code
+  works once and changes every 30 minutes; the password goes to the console sealed, so the
+  invite service can't read it. Scanned the TV's QR code first? The page says to open your room
+  link first. An older PS5Upload Play on the console asks to be updated.
 - **Send it to their PS5:** after a game, your room lists **Friends' PS5s**; **Send invite** puts
   "… invites you to play" on their TV while PS5Upload Play is open there.
 - **The room code** (6 characters, like `K7M-2QX`) and the link work everywhere (see "How does a
@@ -4357,9 +4458,8 @@ unofficial.
 Yes (13.1.10): **PS5Upload Play PS4**, for a PS4 set up to install packages. Each release on GitHub
 has it as `PS5Upload-Play-PS4-FAKE99262-<version>.pkg`; install it like any other package on the
 PS4. It joins rooms from the Rooms list or with a room code, on the same network or over the
-internet, with room voice, and plays as Player 2, 3 or 4 or watches. It can't host a room. The
-DualShock 4's SHARE button belongs to the PS4, so there is no hold-to-talk: you talk while your mic
-is on in the Room menu. It refuses to run on a PS5, and don't install it on a PS5: on some PS5s,
+internet, with room voice, and plays as Player 2, 3 or 4 or watches. It can't host a room. Voice
+uses the same keys as on a PS5: TOUCHPAD + L1 for the mic, hold TOUCHPAD + R1 to talk. It refuses to run on a PS5, and don't install it on a PS5: on some PS5s,
 opening a PS4 test package switches the console off before any app starts. PS5Upload itself, and
 everything else it does, is for the PS5 only. Not tested on a PS4 yet.
 
@@ -4376,7 +4476,7 @@ Either way can update the other's copy. If another app is changing apps on the P
 time, PS5Upload asks you to let it finish first.
 
 **Q: Is there a .pkg of PS5Upload Play?**
-Yes: each release on GitHub has `PS5Upload-Play-FAKE99261-<version>.pkg`, the same app as
+Yes: each release on GitHub has `PS5Upload-Play-PS5-FAKE99261-<version>.pkg`, the same app as
 a PS5 package, for consoles set up to install fake packages. (`PS5Upload-Play-PS4-...pkg` is the
 PS4 app: see "Is there PS5Upload Play for the PS4?") Install it like any other package
 (**Install a package**). ProsperoStore and PS5Upload's own install (above) stay the main way: they
@@ -4399,7 +4499,7 @@ Settings › App › Play Room; off, type the computer's address in PS5Upload Pl
 **Q: How do I join a game on my TV with PS5Upload Play?**
 Open it: the home screen puts the best next step first, one press each: **Back to …'s game**, **…'s
 room is open**, **… invites you to play**, **Join …'s game** (on this network) or **Play again
-with …**. Otherwise **Join a friend's game** lists **Your friends' rooms**, **Shared with you**,
+with …**. Otherwise **Join a room** lists **Your friends' rooms**, **Shared with you**,
 **Nearby** and **Public rooms**, then **Enter a room code** and **Type an address**. L1 / R1 change the
 sort, △ opens the filters, □ opens a room's details. Then type a name (and a password, on the
 keyboard, if the room has one), wait while the host lets you in, and play.
@@ -4439,12 +4539,14 @@ friends at most.
 **Q: Which buttons does PS5Upload Play use?**
 - D-pad or left stick: move. ✕ choose, ○ back, △ help, OPTIONS settings.
 - L1 / R1: tabs and sorts.
-- In a game, hold **OPTIONS + TOUCHPAD** for your friend's PS button (about a second; it sends one short press. "How do I press the PS button?" under Play has every other device).
-- Hold **OPTIONS + TOUCHPAD** and press △ for the **Room menu**: chat, mic, volume.
-- With your mic on, hold **Create** to talk.
+- In a game, every shortcut is **TOUCHPAD** + one button: **+ △** chat, **+ L1** mic on/off,
+  hold **+ R1** to talk, **+ □** the **Room menu** (chat, mic, volume).
+- Hold **OPTIONS + TOUCHPAD** for your friend's PS button (about a second; it sends one short press. "How do I press the PS button?" under Play has every other device).
 - Hold **L1 + R1 + OPTIONS + TOUCHPAD** to leave the game.
+- When the PS5 asks "Who's using this controller?", choose **Quick Play**.
 
-△ shows the same list, and Settings › **Show the controls while playing** keeps a reminder on
+The app opens on this list every time (press ✕ **Got it**), the Room menu's **Controls** shows it
+in a game, and Settings › **Controls** too. △ shows the same list, and Settings › **Show the controls while playing** keeps a reminder on
 screen.
 
 ---

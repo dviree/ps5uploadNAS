@@ -5,6 +5,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 #include "companion.hpp"
+#include "pick.hpp"
 
 #include <cstdint>
 #include <cstring>
@@ -26,6 +27,11 @@ struct Item
         v_pause,  // pause / resume this viewer's picture
         v_talk,   // let this viewer talk / stop
         v_seat,   // a seat for this viewer: Player `to`
+        // Quick Play (13.1.12, pick.hpp)
+        pad_take,  // take their controller back (they stay and can watch)
+        pad_give,  // give it back
+        retry,     // another turn on the PS5's picker after theirs ran out
+        give_user, // give them one of the PS5's users instead (assign_list.hpp)
     } act;
     int to = 0;
 };
@@ -52,8 +58,31 @@ inline bool seat_taken(const CompanionDoc &d, int seat) noexcept
     return false;
 }
 
-// A player's menu: mute voice, mute chat, seats (give / take back Player 1, move), move to
-// watching, remove.
+// To watching: while the room takes viewers and a place to watch is free. Not for the stream's
+// own controller (Player 1 goes back with "Take Player 1 back"), and not for one of several
+// controllers of a PS5 (they share its picture: the engine keeps them together). Nor for one
+// whose app is too old to watch (`can_watch`: PS5Upload would refuse it).
+inline bool may_watch(const CompanionDoc &d, const CompanionDoc::Guest &g) noexcept
+{
+    if (!(viewers_known(d) && d.viewers_max > 0 && d.n_viewers < d.viewers_max && g.player != 1 && !g.group && g.can_watch))
+        return false;
+    // other controllers of their PS5 play in their group
+    for (int k = 0; k < d.n_guests && k < 4; ++k)
+        if (d.guests[k].group == g.id)
+            return false;
+    return true;
+}
+
+// "Give a PS5 user instead": where PS5Upload takes it, never for the stream's own controller.
+inline bool may_give_user(const CompanionDoc &d, const CompanionDoc::Guest &g) noexcept
+{
+    const pick::Pick p = pick::parse(g.pick);
+    return d.assign_known && g.player != 1 && !g.stream_seat && p != pick::Pick::stream_seat &&
+           p != pick::Pick::taken_back && p != pick::Pick::stopped;
+}
+
+// A player's menu: their controller (try again, take back / give back), a PS5 user instead, mute
+// voice, mute chat, seats (give / take back Player 1, move), move to watching, remove.
 inline int player_items(const CompanionDoc &d, const CompanionDoc::Guest &g, Item *out, int cap) noexcept
 {
     int n = 0;
@@ -61,6 +90,18 @@ inline int player_items(const CompanionDoc &d, const CompanionDoc::Guest &g, Ite
         if (n < cap)
             out[n++] = Item{a, to};
     };
+    const pick::Pick p = pick::parse(g.pick);
+    if (g.player != 1)
+    {
+        if (pick::can_retry(p))
+            add(Item::retry);
+        if (pick::can_take(p))
+            add(Item::pad_take);
+        else if (pick::can_give(p))
+            add(Item::pad_give);
+    }
+    if (may_give_user(d, g))
+        add(Item::give_user);
     add(Item::mute_voice);
     add(Item::mute_chat);
     if (g.player == 1)
@@ -76,18 +117,8 @@ inline int player_items(const CompanionDoc &d, const CompanionDoc::Guest &g, Ite
             if (!seat_taken(d, to))
                 add(Item::move, to);
     }
-    // To watching: while the room takes viewers and a place to watch is free. Not for the
-    // stream's own controller (Player 1 goes back with "Take Player 1 back"), and not for one of
-    // several controllers of a PS5 (they share its picture: the engine keeps them together).
-    // Nor for one whose app is too old to watch (`can_watch`: PS5Upload would refuse it).
-    if (viewers_known(d) && d.viewers_max > 0 && d.n_viewers < d.viewers_max && g.player != 1 && !g.group && g.can_watch)
-    {
-        bool leads = false; // other controllers of their PS5 play in their group
-        for (int k = 0; k < d.n_guests && k < 4; ++k)
-            leads = leads || d.guests[k].group == g.id;
-        if (!leads)
-            add(Item::to_watch);
-    }
+    if (may_watch(d, g))
+        add(Item::to_watch);
     add(Item::remove);
     return n;
 }
