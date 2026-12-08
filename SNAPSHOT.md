@@ -1,9 +1,12 @@
 # SNAPSHOT
 
-Last updated: 2026-12-06. Upstream phantomptr/ps5upload v13.1.10 / 44dcf7be.
+Last updated: 2026-12-08. Upstream phantomptr/ps5upload v13.1.10 / 44dcf7be.
 
 The Rust engine and React client retain this fork's PKG output folder and installer.
 Convert Games now opens the Zstd NAS converter; Workshop remains alongside it.
+PKG Installer (screens/PkgInstaller) shows one card per game (game, updates, DLC) grouped by
+client/src/lib/pkgGroups.ts, with kind chips, Missing/Installed/Everything, sort and grouping
+kept per browser, and the PS5's install status on every row ("On PS5" instead of Install).
 There are no LZ4 packing controls: upstream 12.5.0's LZ4 options are hidden and inert (ZSTD_ONLY in
 FpkgConvert/ImageOptions.tsx), and fpkg_api refuses ampr_lz4 on /api/exfat/build and /api/folder/build.
 Workshop defaults to Zstd packs; the engine's tested runtime is upstream's ampr-emu-ng 0.4.1

@@ -2,6 +2,8 @@
 
 ## >RESUME HERE
 
+- 2026-12-08: ad0f4889 Docker build green and published (merge and merge-webui ran); owner
+  told to run the NAS update script. Next: Forge 0.6.2 / ampr-emu-ng 0.5.2 wait for the owner's OK.
 - 2026-12-08: PKG Installer shows what the PS5 has on every row (owner): a badge (Installed
   vX / Not installed / Newer or Older than PS5's vX / Checking) and "On PS5" with a check for
   installed packages. The default view is Everything (the view key moved to
