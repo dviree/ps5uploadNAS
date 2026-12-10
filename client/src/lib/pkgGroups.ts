@@ -18,7 +18,7 @@ export interface PkgItem {
   kind: PkgKind;
   state: PkgState;
   titleId: string;
-  /** The name shown for the package: its cleaned file name. */
+  /** The name shown for the package: its header's title, else its cleaned file name. */
   label: string;
 }
 
@@ -112,7 +112,7 @@ function itemOf(p: FoundPkg, check: PkgCheck | undefined): PkgItem {
     kind: pkgKind(p, check),
     state: pkgState(check),
     titleId: pkgTitleId(p, check),
-    label: cleanPkgName(p.name) || p.name,
+    label: check?.title || cleanPkgName(p.name) || p.name,
   };
 }
 
@@ -199,6 +199,9 @@ export function groupPkgs(
         a.label.localeCompare(b.label, undefined, { numeric: true }),
     );
     const all = allByKey.get(key) ?? list;
+    // A game and its updates carry the game's own name; DLC carry the add-on's.
+    const named = (k: PkgKind) =>
+      all.find((i) => i.kind === k && i.check?.title)?.label;
     const game = all.find((i) => i.kind === "game");
     const titleId = opts.groupBy === "game" ? (list[0]?.titleId ?? "") : "";
     const title =
@@ -206,7 +209,14 @@ export function groupPkgs(
         ? key || "/"
         : opts.groupBy === "none"
           ? ""
-          : game?.label || mostCommon(all.map((i) => i.label)) || titleId;
+          : named("game") ||
+            named("update") ||
+            game?.label ||
+            mostCommon(
+              all.filter((i) => i.kind !== "dlc").map((i) => i.label),
+            ) ||
+            mostCommon(all.map((i) => i.label)) ||
+            titleId;
     groups.push({
       key,
       title,

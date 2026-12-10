@@ -2,6 +2,11 @@
 
 ## >RESUME HERE
 
+- 2026-12-10: merged upstream v13.1.23 (openapi regenerated). PKG Installer fixes (owner):
+  Install queues in place (no jump to Upload & Install, row shows "In queue"), every header is
+  read before the groups are drawn (no jumping while loading), group names come from the
+  header TITLE of the game or an update (not a DLC's "EXTRA"), and a dropped connection no longer
+  resets the PS5 status to Checking. Next: the owner's check on the phone.
 - 2026-12-08: merged upstream v13.1.17 (README kept; Convert page titles translated for the
   stricter lint rule) and, with the owner's OK, moved the NAS converter to Forge 0.6.2 (the
   release now ships a static CLI, not a tar.gz; install-forge.py and tools/quer3q_update.py

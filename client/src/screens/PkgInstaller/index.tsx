@@ -35,7 +35,6 @@ function loadView(): ViewPrefs {
 const FIRST_ROWS = 7;
 
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { useNavigate } from "react-router";
 import {
   Check,
   ChevronDown,
@@ -85,6 +84,8 @@ import {
 } from "../../lib/pkgGroups";
 import { safeGetItem, safeSetItem } from "../../lib/safeStorage";
 import { useConnectionStore } from "../../state/connection";
+import { usePkgLibrary } from "../../state/pkgLibrary";
+import { streamPackages } from "../Upload/streamPackages";
 import { useTr } from "../../state/lang";
 
 interface SplitHead {
@@ -96,33 +97,64 @@ interface SplitHead {
     platform?: string;
     package_type?: string;
     fingerprint?: string;
+    title?: string;
   };
 }
 
-/** Read one package's header and ask the console what it has of it. */
-async function checkPackage(path: string, host: string): Promise<PkgCheck> {
-  const meta = await invoke<SplitHead>("pkg_metadata_split", { path }).catch(
-    () => null,
-  );
+// Kept while the app runs, so coming back to the page shows what was read before at once.
+// Headers by path and size (a changed file is read again); the console's answers by console too.
+const headCache = new Map<string, SplitHead | null>();
+const relationCache = new Map<string, PkgCheck>();
+const headKey = (p: FoundPkg) => `${p.path}|${p.size}`;
+const relationKey = (host: string, p: FoundPkg) => `${host}|${headKey(p)}`;
+
+/** Read one package's header on the server (no console needed). */
+async function readHead(p: FoundPkg): Promise<SplitHead | null> {
+  const key = headKey(p);
+  if (headCache.has(key)) return headCache.get(key) ?? null;
+  const meta = await invoke<SplitHead>("pkg_metadata_split", {
+    path: p.path,
+  }).catch(() => null);
+  headCache.set(key, meta);
+  return meta;
+}
+
+/** What the header says, before the console has answered. */
+function headerOnly(meta: SplitHead | null): PkgCheck {
+  return {
+    ...checkFrom(meta?.head, null),
+    relation: meta?.head?.content_id ? "checking" : "unknown",
+  };
+}
+
+/** Ask the console what it has of one package whose header was read. */
+async function askConsole(
+  meta: SplitHead | null,
+  host: string,
+): Promise<PkgCheck> {
   const head = meta?.head;
-  const pre = head?.content_id
-    ? await pkgInstallPreflight(transferAddr(host), head.content_id, {
-        packageType: head.package_type ?? null,
-        size: meta?.total_size,
-        fingerprint: head.fingerprint,
-      })
-    : null;
+  if (!head?.content_id) return headerOnly(meta);
+  const pre = await pkgInstallPreflight(transferAddr(host), head.content_id, {
+    packageType: head.package_type ?? null,
+    size: meta?.total_size,
+    fingerprint: head.fingerprint,
+  }).catch(() => null);
   return checkFrom(head, pre);
 }
 
 export default function PkgInstallerScreen() {
   const tr = useTr();
-  const navigate = useNavigate();
   const host = useConnectionStore((s) => s.host?.trim() ?? "");
   const payloadUp = useConnectionStore(
     (s) => s.payloadStatus === "up" && !!s.host?.trim(),
   );
   const [checks, setChecks] = useState<Map<string, PkgCheck>>(new Map());
+  // Every header read: groups are drawn only then, so nothing moves while the page loads.
+  const [headsRead, setHeadsRead] = useState(0);
+  const [headsDone, setHeadsDone] = useState(false);
+  // Packages sent to the console's queue from this page, until their install ends.
+  const [sent, setSent] = useState<Set<string>>(new Set());
+  const installStream = usePkgLibrary(host, (s) => s.installStream);
   const [pkgs, setPkgs] = useState<FoundPkg[] | null>(null);
   const [scanning, setScanning] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -159,45 +191,110 @@ export default function PkgInstallerScreen() {
     void scan();
   }, [scan]);
 
-  // What the PS5 has of each package: four header reads and preflights at a time, again on each
-  // scan and when the console changes.
+  // First every header, on the server: kind, Title ID and name, so the groups are known
+  // before they are drawn. Eight at a time; ones read before come from the cache.
   useEffect(() => {
-    if (!pkgs || !payloadUp || !host) return;
+    if (!pkgs) return;
     let cancelled = false;
-    setChecks(
-      new Map(
-        pkgs.map((p) => [
-          p.path,
-          {
-            relation: "checking",
-            installedVer: null,
-            version: "",
-            category: "",
-            contentId: "",
-          },
-        ]),
-      ),
-    );
+    setHeadsDone(false);
+    setHeadsRead(0);
     void (async () => {
-      for (let i = 0; i < pkgs.length && !cancelled; i += 4) {
-        const batch = pkgs.slice(i, i + 4);
+      const next = new Map<string, PkgCheck>();
+      for (let i = 0; i < pkgs.length && !cancelled; i += 8) {
+        const batch = pkgs.slice(i, i + 8);
+        const done = await Promise.all(batch.map(readHead));
+        batch.forEach((p, n) => next.set(p.path, headerOnly(done[n])));
+        if (!cancelled) setHeadsRead(Math.min(i + 8, pkgs.length));
+      }
+      if (cancelled) return;
+      setChecks((prev) => {
+        // Keep what the console already said (a rescan of the same files).
+        for (const [path, c] of prev)
+          if (c.relation !== "checking" && next.has(path))
+            next.set(path, { ...next.get(path)!, ...c });
+        return next;
+      });
+      setHeadsDone(true);
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [pkgs]);
+
+  /** Ask the console about these packages, four at a time, and show each answer. */
+  const askAbout = useCallback(
+    async (list: FoundPkg[], isCancelled: () => boolean = () => false) => {
+      for (let i = 0; i < list.length && !isCancelled(); i += 4) {
+        const batch = list.slice(i, i + 4);
         const done = await Promise.all(
-          batch.map(
-            async (p) => [p.path, await checkPackage(p.path, host)] as const,
-          ),
+          batch.map(async (p) => {
+            const c = await askConsole(await readHead(p), host);
+            if (c.relation !== "unknown")
+              relationCache.set(relationKey(host, p), c);
+            return [p.path, c] as const;
+          }),
         );
-        if (cancelled) return;
+        if (isCancelled()) return;
         setChecks((prev) => {
           const next = new Map(prev);
           for (const [path, c] of done) next.set(path, c);
           return next;
         });
       }
-    })();
+    },
+    [host],
+  );
+
+  // Then what the PS5 has of each. Answers given before show at once; only the rest are asked.
+  // A dropped connection keeps what is shown (nothing goes back to "Checking…").
+  useEffect(() => {
+    if (!pkgs || !headsDone || !payloadUp || !host) return;
+    let cancelled = false;
+    const known = new Map<string, PkgCheck>();
+    const ask: FoundPkg[] = [];
+    for (const p of pkgs) {
+      const c = relationCache.get(relationKey(host, p));
+      if (c) known.set(p.path, c);
+      else ask.push(p);
+    }
+    if (known.size)
+      setChecks((prev) => {
+        const next = new Map(prev);
+        for (const [path, c] of known) next.set(path, c);
+        return next;
+      });
+    void askAbout(ask, () => cancelled);
     return () => {
       cancelled = true;
     };
-  }, [pkgs, payloadUp, host]);
+  }, [pkgs, headsDone, payloadUp, host, askAbout]);
+
+  /** Send packages to the console's queue without leaving the page, then ask the PS5 again
+   *  about each once its install ends. */
+  const sendToQueue = (
+    list: { path: string; size: number; check?: PkgCheck }[],
+  ) => {
+    if (!list.length || !host) return;
+    setSent((s) => new Set([...s, ...list.map((p) => p.path)]));
+    const settled = streamPackages(
+      installStream,
+      host,
+      list.map((p) => ({
+        path: p.path,
+        category: p.check?.category || undefined,
+        contentId: p.check?.contentId || undefined,
+        size: p.size,
+      })),
+      true,
+    );
+    void Promise.allSettled(settled).then(() => {
+      const paths = new Set(list.map((p) => p.path));
+      for (const p of pkgs ?? [])
+        if (paths.has(p.path)) relationCache.delete(relationKey(host, p));
+      setSent((s) => new Set([...s].filter((path) => !paths.has(path))));
+      void askAbout((pkgs ?? []).filter((p) => paths.has(p.path)));
+    });
+  };
 
   const checking = [...checks.values()].some((c) => c.relation === "checking");
   const plan = useMemo(
@@ -256,9 +353,7 @@ export default function PkgInstallerScreen() {
   };
 
   const installAll = () =>
-    navigate("/send", {
-      state: { droppedPaths: plan.install.map((p) => p.path) },
-    });
+    sendToQueue(plan.install.filter((p) => !sent.has(p.path)));
 
   const items = useMemo(
     () => pkgItems(pkgs ?? [], checks, search),
@@ -271,9 +366,8 @@ export default function PkgInstallerScreen() {
   const installGroup = (g: PkgGroup) => {
     const list = planInstallAll(
       g.all.flatMap((i) => (i.check ? [{ ...i.pkg, check: i.check }] : [])),
-    ).install;
-    if (list.length)
-      navigate("/send", { state: { droppedPaths: list.map((p) => p.path) } });
+    ).install.filter((p) => !sent.has(p.path));
+    sendToQueue(list);
   };
 
   const kindLabel: Record<PkgItem["kind"], string> = {
@@ -338,6 +432,7 @@ export default function PkgInstallerScreen() {
   const row = (i: PkgItem) => {
     const status = statusOf(i.pkg);
     const done = i.state === "installed";
+    const queued = sent.has(i.pkg.path);
     return (
       <li key={i.pkg.path} className="flex items-center gap-2 py-1.5">
         <span className="w-12 shrink-0 text-[10px] font-bold tracking-wide text-[var(--color-muted)]">
@@ -375,13 +470,20 @@ export default function PkgInstallerScreen() {
             <Check size={16} aria-hidden />
             {tr("pkginst.on_ps5_short", undefined, "On PS5")}
           </span>
+        ) : queued ? (
+          <span className="flex shrink-0 items-center gap-1 text-xs font-medium text-[var(--color-muted)]">
+            <Spinner size={12} />
+            {tr("pkginst.queued", undefined, "In queue")}
+          </span>
         ) : (
           <Button
             size="sm"
             leftIcon={<Download size={14} />}
             disabled={!payloadUp}
             onClick={() =>
-              navigate("/send", { state: { droppedPath: i.pkg.path } })
+              sendToQueue([
+                { path: i.pkg.path, size: i.pkg.size, check: i.check },
+              ])
             }
           >
             {tr("pkginst.install", undefined, "Install")}
@@ -497,7 +599,7 @@ export default function PkgInstallerScreen() {
         description={tr(
           "pkginst.subtitle",
           undefined,
-          "Every package in the server's folders: games, backports, DLC and updates. Install sends one to the PS5 with Stream & install.",
+          "Every package in the server's folders: games, backports, DLC and updates. Install adds one to the PS5's queue with Stream & install; you stay on this page.",
         )}
         right={
           <div className="flex flex-wrap items-center gap-2">
@@ -522,7 +624,12 @@ export default function PkgInstallerScreen() {
               variant="secondary"
               size="sm"
               leftIcon={<RefreshCw size={14} />}
-              onClick={() => void scan()}
+              onClick={() => {
+                // A rescan asks the console again about everything.
+                for (const k of [...relationCache.keys()])
+                  if (k.startsWith(`${host}|`)) relationCache.delete(k);
+                void scan();
+              }}
               disabled={scanning}
             >
               {tr("pkginst.rescan", undefined, "Rescan")}
@@ -651,6 +758,15 @@ export default function PkgInstallerScreen() {
         <div className="flex items-center gap-2 text-sm text-[var(--color-muted)]">
           <Spinner size={14} />
           {tr("pkginst.scanning", undefined, "Looking for packages…")}
+        </div>
+      ) : pkgs.length > 0 && !headsDone ? (
+        <div className="flex items-center gap-2 text-sm text-[var(--color-muted)]">
+          <Spinner size={14} />
+          {tr(
+            "pkginst.reading",
+            { n: headsRead, total: pkgs.length },
+            "Reading packages… {n} of {total}",
+          )}
         </div>
       ) : pkgs.length === 0 ? (
         <EmptyState

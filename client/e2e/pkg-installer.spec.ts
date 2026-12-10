@@ -3,17 +3,19 @@ import { expect, test } from "@playwright/test";
 test.use({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
 
 const pkgs = {
-  "/backport-updates-dlc/Game [PPSA00001].pkg": { content_id: "UP0000-PPSA00001_00-GAME000000000001", app_ver: "01.00", category: "gd" },
+  "/backport-updates-dlc/Game [PPSA00001].pkg": { content_id: "UP0000-PPSA00001_00-GAME000000000001", app_ver: "01.00", category: "gd", title: "Header Title One" },
   "/backport-updates-dlc/Have [PPSA00002].pkg": { content_id: "UP0000-PPSA00002_00-GAME000000000002", app_ver: "01.00", category: "gd" },
-} as Record<string, { content_id: string; app_ver: string; category: string }>;
+} as Record<string, { content_id: string; app_ver: string; category: string; title?: string }>;
 
-test("More › PKG Installer: what the PS5 has of each package, and Install all sends the rest", async ({ page }) => {
+test("More › PKG Installer: what the PS5 has of each package, and Install all queues the rest in place", async ({ page }) => {
   const parsed: string[] = [];
+  const seen: string[] = [];
   await page.addInitScript(() => localStorage.setItem("ps5upload.host", "192.168.0.5"));
   await page.route((url) => url.pathname.startsWith("/api/"), async (route) => {
     const req = route.request();
     const url = new URL(req.url());
     const p = url.pathname;
+    seen.push(`${req.method()} ${p}`);
     let body: unknown = {};
     if (p === "/api/version") body = { version: "10.7.6", caps: {} };
     if (p === "/api/ps5/status")
@@ -42,10 +44,11 @@ test("More › PKG Installer: what the PS5 has of each package, and Install all 
   await page.goto("/more", { waitUntil: "domcontentloaded" });
   await page.getByRole("link", { name: /PKG Installer/ }).first().click({ timeout: 20_000 });
   await expect(page).toHaveURL(/\/pkg-installer$/);
-  // One card per game, named from the file without its Title ID. "Everything" (the default)
+  // One card per game, named from the package header's title (else the file name). "Everything" (the default)
   // shows both, "Missing" only the game the PS5 lacks.
   const groups = page.getByTestId("pkginst-group");
   await expect(groups).toHaveCount(2, { timeout: 20_000 });
+  await expect(groups.filter({ hasText: "Header Title One" })).toBeVisible();
   await page.getByRole("radio", { name: "Missing" }).click();
   await expect(groups.filter({ hasText: "PPSA00002" })).toHaveCount(0, { timeout: 20_000 });
   await expect(groups.filter({ hasText: "PPSA00001" })).toBeVisible();
@@ -54,13 +57,17 @@ test("More › PKG Installer: what the PS5 has of each package, and Install all 
   await groups.filter({ hasText: "PPSA00002" }).getByRole("button", { name: /Have/ }).click();
   await expect(page.getByText("Installed v01.00")).toBeVisible();
   await expect(groups.filter({ hasText: "PPSA00002" }).getByText("On PS5")).toBeVisible();
-  await groups.filter({ hasText: "PPSA00001" }).getByRole("button", { name: /Game/ }).click();
+  await groups.filter({ hasText: "PPSA00001" }).getByRole("button", { name: /Header Title One/ }).click();
   await expect(groups.filter({ hasText: "PPSA00001" }).getByText("Not installed").first()).toBeVisible();
   await expect(groups.filter({ hasText: "PPSA00001" }).getByRole("button", { name: "Install missing (1)" })).toBeEnabled();
   const all = page.getByRole("button", { name: "Install all (1)" });
   await expect(all).toBeEnabled();
+  const before = seen.length;
   await all.click();
-  await expect(page).toHaveURL(/\/send$/);
-  // Upload & Install read the handed-over package's header to queue it.
-  await expect.poll(() => parsed.filter((x) => x.includes("PPSA00001")).length).toBeGreaterThan(1);
+  // Queued from this page: it stays open, and the install request goes out from here.
+  await expect(page).toHaveURL(/\/pkg-installer$/);
+  await expect
+    .poll(() => seen.slice(before).filter((x) => x.startsWith("POST") && !x.includes("preflight")).length)
+    .toBeGreaterThan(0);
+  await expect(page).toHaveURL(/\/pkg-installer$/);
 });

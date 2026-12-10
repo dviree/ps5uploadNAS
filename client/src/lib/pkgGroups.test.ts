@@ -113,4 +113,17 @@ describe("groupPkgs", () => {
     expect(groupPkgs(items, { ...opts, groupBy: "folder" }).map((g) => g.title)).toEqual(["/pkgs", "/pkgs/dlc/Alpha"]);
     expect(groupPkgs(items, { ...opts, groupBy: "none" }).map((g) => g.items.length)).toEqual([6]);
   });
+
+  it("names a group after the header title of its game or update, never a DLC's", () => {
+    const named = (cid: string, cat: string, title: string): PkgCheck => ({ ...check(cid, cat, "not-installed"), title });
+    const list = [pkg("a.pkg"), pkg("b.pkg"), pkg("c.pkg")];
+    const checks = new Map<string, PkgCheck>([
+      [list[0].path, named("UP0000-PPSA38500_00-EXTRA00000000001", "ac", "EXTRA")],
+      [list[1].path, named("UP0000-PPSA38500_00-EXTRA00000000002", "ac", "EXTRA")],
+      [list[2].path, named("UP0000-PPSA38500_00-GAMEPATCH0000001", "gp", "Some Game")],
+    ]);
+    const its = pkgItems(list, checks, "");
+    expect(its.map((i) => i.label)).toEqual(["EXTRA", "EXTRA", "Some Game"]);
+    expect(groupPkgs(its, opts).map((g) => g.title)).toEqual(["Some Game"]);
+  });
 });

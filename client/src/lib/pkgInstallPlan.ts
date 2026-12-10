@@ -21,6 +21,8 @@ export interface PkgCheck {
   contentId: string;
   /** The header's platform ("ps4", "ps5"), when it says. */
   platform?: string;
+  /** PARAM.SFO TITLE: the game's name for a game or an update, the add-on's for DLC. */
+  title?: string;
 }
 
 /** The Title ID in a content ID ("UP9000-PPSA01234_00-..." gives "PPSA01234"). */
@@ -37,6 +39,7 @@ export function checkFrom(
         category?: string;
         app_ver?: string;
         platform?: string;
+        title?: string;
       }
     | undefined,
   preflight: { state: string; installedVersion: string | null } | null,
@@ -50,6 +53,7 @@ export function checkFrom(
     category: head?.category ?? "",
     contentId: head?.content_id ?? "",
     platform: head?.platform ?? "",
+    title: head?.title?.trim() ?? "",
   };
 }
 
