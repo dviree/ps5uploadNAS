@@ -187,6 +187,35 @@ export async function minionSet(
   };
 }
 
+/** Settings › This PS5 › "Mount registered folder games again after a restart" (#1184). */
+export type FolderRebindState =
+  | { supported: false }
+  | {
+      supported: true;
+      /** On (the default): the helper binds registered folder games again after a restart. */
+      enabled: boolean;
+      /** The mount payload the helper sees running now ("" for none): it then leaves every
+       *  folder game to that payload. */
+      mounter: string;
+    };
+
+/** Reads the setting, or sets it when `enabled` is given. An older helper answers
+ *  `{ supported: false }`. */
+export async function folderRebindSet(host: string, enabled?: boolean): Promise<FolderRebindState> {
+  const b = await post("/api/ps5/folder-rebind", {
+    addr: consoleAddr(host),
+    ...(enabled === undefined ? {} : { enabled }),
+  });
+  if (b.supported === false) return { supported: false };
+  if (b.supported !== true || typeof b.enabled !== "boolean")
+    throw new Error("Invalid folder game setting reply");
+  return {
+    supported: true,
+    enabled: b.enabled,
+    mounter: typeof b.mounter === "string" ? b.mounter : "",
+  };
+}
+
 /** What the console holds after "Put the zstd runtime on this PS5". */
 export interface ZstdRuntimeOnConsole {
   version: string;
@@ -245,4 +274,23 @@ export async function importLocalCheat(
       typeof b.error === "string" ? b.error : "Cheat import failed",
     );
   return { path: b.path };
+}
+
+/** The engine link that serves one console file as a download (GET /api/ps5/fs/get): the web UI
+ *  hands it to the browser, which saves the file on the device it runs on. Read-only. */
+export function consoleFileGetUrl(host: string, path: string): string {
+  const q = new URLSearchParams({ addr: consoleAddr(host), path });
+  return `${getEngineUrl()}/api/ps5/fs/get?${q}`;
+}
+
+/** Opens a game's Game Hub page on the PS5's screen. False: the helper on that PS5 is too old to
+ *  open console links. Throws with the reason when the PS5 refuses or its firmware cannot. */
+export async function openGameHub(host: string, titleId: string): Promise<boolean> {
+  try {
+    await post("/api/ps5/app/hub", { addr: consoleAddr(host), title_id: titleId });
+    return true;
+  } catch (e) {
+    if (e instanceof Error && e.message === "unsupported") return false;
+    throw e;
+  }
 }

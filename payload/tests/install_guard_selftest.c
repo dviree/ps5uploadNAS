@@ -213,12 +213,17 @@ int main(void) {
         }
     }
     {
-        const char *body = fn_body("int register_remount_nullfs(const char *title_id, const char *src_path,");
+        /* #1184: the checks live in remount_nullfs_checked, which register_remount_nullfs and the
+         * folder re-bind pass both go through. */
+        const char *body = fn_body("static int remount_nullfs_checked(const char *title_id, const char *src_path,");
         long guard = pos_in(body, "register_title_installed_by_console(");
         long bind = pos_in(body, "mount_title_nullfs(");
         long id_rule = pos_in(body, "install_guard_register_id_refusal(");
         assert(guard >= 0 && bind > guard);
         assert(id_rule >= 0 && id_rule < bind);
+        const char *pub = fn_body("int register_remount_nullfs(const char *title_id, const char *src_path,");
+        assert(pos_in(pub, "remount_nullfs_checked(") >= 0 && "register_remount_nullfs skips the checks");
+        assert(pos_in(pub, "mount_title_nullfs(") < 0 && "register_remount_nullfs mounts without the checks");
     }
     {
         const char *body = fn_body("int unregister_title_ex(const char *title_id, int registration_only,");
@@ -243,6 +248,22 @@ int main(void) {
         assert(ptrace > refuse && ladder > refuse);
     }
     printf("✓ a launch of a title not in app.db stops before the ShellUI and fallback routes\n");
+
+    /* The launch by link is the last route: after the in-process ladder, for a signed-in user, once
+     * (never before the no-user, not-in-app.db or final-refusal stops). */
+    {
+        const char *body = fn_body("int launch_title(const char *title_id, const char **err_reason_out,");
+        long refuse = pos_in(body, "\"launch_not_in_database: rc=");
+        long final = pos_in(body, "launch_refusal_is_final(rc_ss)");
+        long ladder = pos_in(body, "rc = g_reg.launch_app_sys(title_id, NULL, NULL);");
+        long gate = pos_in(body, "if (fg_user_is_real(fg_user)) {\n        char uri[64];");
+        long link = pos_in(body, "launch_link_open(");
+        long all = pos_in(body, "\"launch_all_strategies_failed: param=%d null=%d sys=%d\"");
+        assert(refuse >= 0 && final > refuse && ladder > final);
+        assert(gate > ladder && link > gate && all > link);
+        assert(pos_in(body + link + 1, "launch_link_open(") < 0 && "the link is asked once");
+    }
+    printf("✓ the launch by link runs once, last, and only for a signed-in user\n");
 
     free(g_src);
     rm_rf(g_root);

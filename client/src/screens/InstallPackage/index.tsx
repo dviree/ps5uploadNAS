@@ -904,7 +904,17 @@ export default function InstallPackageScreen({
     }
     setPicking(true);
     try {
-      const sel = isMobile()
+      // The web UI browses the engine's computer in-app (several at once), like Stream & install.
+      const browser = !isTauriEnv();
+      const sel = browser
+        ? await pickPaths({
+            purpose: "install-package",
+            mode: "file",
+            filters: [
+              { name: "PlayStation Package", extensions: ["pkg", "fpkg"] },
+            ],
+          })
+        : isMobile()
         ? await pickPath({
             purpose: "install-package",
             mode: "file",
@@ -920,7 +930,8 @@ export default function InstallPackageScreen({
             defaultPath: pickerStartFolder("install-package"),
           });
       const paths = Array.isArray(sel) ? sel : sel ? [sel] : [];
-      if (!isMobile()) rememberPickerFolder("install-package", paths, "file");
+      if (!isMobile() && !browser)
+        rememberPickerFolder("install-package", paths, "file");
       for (const pth of paths) uploadRef.current(pth as string);
     } catch (e) {
       setPickError(`${e}`);
@@ -2241,33 +2252,31 @@ export default function InstallPackageScreen({
                   : tr(
                       "install.upload.file.browser",
                       undefined,
-                      "Copying a package to the PS5 from here needs the desktop app. In the web UI, use Stream & install, or install packages that are already on the PS5 below.",
+                      "Choose a .pkg or .fpkg on the server (the computer the engine runs on). The copy needs free space on the PS5 for the whole package, and stays in the list below until you remove it.",
                     )}
               </p>
               <div className="flex flex-wrap items-center gap-2">
-                {isTauriEnv() && (
-                  <Button
-                    variant="secondary"
-                    size="sm"
-                    leftIcon={<Upload size={14} />}
-                    onClick={handlePick}
-                    loading={picking}
-                    disabled={!hostReady}
-                    title={
-                      !hostReady
-                        ? tr(
-                            "install.add.disabledHint",
-                            "Set a PS5 host on the Connection screen first",
-                          )
-                        : tr(
-                            "install.uploadInstall.hint",
-                            "Copy the package to the PS5 first, then install it — for when the console can't reach this computer.",
-                          )
-                    }
-                  >
-                    {tr("install.uploadInstall", "Upload & install")}
-                  </Button>
-                )}
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  leftIcon={<Upload size={14} />}
+                  onClick={handlePick}
+                  loading={picking}
+                  disabled={!hostReady}
+                  title={
+                    !hostReady
+                      ? tr(
+                          "install.add.disabledHint",
+                          "Set a PS5 host on the Connection screen first",
+                        )
+                      : tr(
+                          "install.uploadInstall.hint",
+                          "Copy the package to the PS5 first, then install it — for when the console can't reach this computer.",
+                        )
+                  }
+                >
+                  {tr("install.uploadInstall", "Upload & install")}
+                </Button>
               </div>
               <div className="mt-3 flex flex-col gap-2 border-t border-[var(--color-border)] pt-3">
                 <Toggle
@@ -2402,13 +2411,12 @@ function ExternalPackages({ host }: { host: string }) {
       for (const p of pkgs) {
         if (cancelled) return;
         if (enrichedRef.current.has(p.path)) continue;
-        enrichedRef.current.add(p.path);
         const m = await pkgMetadataConsole(transferAddr(host), p.path);
-        if (cancelled) {
-          // Not read to the end: let the next walk read it again.
-          enrichedRef.current.delete(p.path);
-          return;
-        }
+        // Marked read only once read: marking it before the await let a second walk (a rescan
+        // while this one waited) skip the row this walk then dropped, and the row never got its
+        // details or its Installed mark.
+        if (cancelled) return;
+        enrichedRef.current.add(p.path);
         if (m && (m.title || m.appVer || m.category)) {
           setMeta((prev) => ({ ...prev, [p.path]: m }));
         }

@@ -1165,7 +1165,12 @@ export async function browserInvoke<T>(
     // ── Packages ────────────────────────────────────────────────────────────
 
     case "pkg_scan_external":
-      return getJson<T>(addrUrl("/api/ps5/pkg/scan-external", args["addr"]));
+      return getJson<T>(
+        qs("/api/ps5/pkg/scan-external", {
+          addr: args["addr"] as string | undefined,
+          for_title: args["forTitle"] as string | undefined,
+        }),
+      );
 
     case "pkg_metadata_console": {
       const { addr, path, size } = args as {
@@ -2090,6 +2095,14 @@ export async function browserInvoke<T>(
         { addr: args["addr"], path: args["path"], algo: "blake3" },
         /*long=*/ true,
       );
+
+    // A game's public title page (the name and cover in Game details): the engine fetches it,
+    // allowlisted the same way as the desktop command.
+    case "title_meta_fetch": {
+      const r = await postJson<{ html?: unknown }>("/api/title-meta/fetch", { url: args["url"] });
+      if (typeof r.html !== "string") throw new Error("title-meta: bad reply");
+      return r.html as T;
+    }
 
     case "crc32_file_get":
       return postJson<T>(

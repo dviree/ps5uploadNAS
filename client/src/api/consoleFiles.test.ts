@@ -1,5 +1,13 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { fetchConsoleStat, importLocalCheat, minionSet, putAmprEmu } from "./consoleFiles";
+import {
+  consoleFileGetUrl,
+  fetchConsoleStat,
+  folderRebindSet,
+  importLocalCheat,
+  minionSet,
+  openGameHub,
+  putAmprEmu,
+} from "./consoleFiles";
 vi.mock("../state/engine", () => ({ getEngineUrl: () => "http://engine" }));
 afterEach(() => vi.unstubAllGlobals());
 function reply(body: object, status = 200) {
@@ -13,6 +21,32 @@ function reply(body: object, status = 200) {
   return fetcher;
 }
 describe("paired console controls", () => {
+  it("opens a game's Game Hub and tells an older helper apart", async () => {
+    const fetcher = reply({ ok: true });
+    expect(await openGameHub("10.0.0.2", "PPSA01234")).toBe(true);
+    expect(fetcher.mock.calls[0][0]).toBe("http://engine/api/ps5/app/hub");
+    expect(JSON.parse(fetcher.mock.calls[0][1].body)).toEqual({ addr: "10.0.0.2", title_id: "PPSA01234" });
+    reply({ error: "unsupported" }, 501);
+    expect(await openGameHub("10.0.0.2", "PPSA01234")).toBe(false);
+    reply({ error: "This PS5's firmware cannot open console links" }, 502);
+    await expect(openGameHub("10.0.0.2", "PPSA01234")).rejects.toThrow("firmware");
+  });
+  it("reads and sets the folder game re-bind setting (#1184)", async () => {
+    const fetcher = reply({ supported: true, enabled: false, mounter: "kraken" });
+    expect(await folderRebindSet("10.0.0.2", false)).toEqual({
+      supported: true,
+      enabled: false,
+      mounter: "kraken",
+    });
+    expect(fetcher.mock.calls[0][0]).toBe("http://engine/api/ps5/folder-rebind");
+    expect(JSON.parse(fetcher.mock.calls[0][1].body)).toEqual({ addr: "10.0.0.2", enabled: false });
+    await folderRebindSet("10.0.0.2");
+    expect(JSON.parse(fetcher.mock.calls[1][1].body)).toEqual({ addr: "10.0.0.2" });
+    reply({ supported: false });
+    expect(await folderRebindSet("10.0.0.2")).toEqual({ supported: false });
+    reply({ supported: true });
+    await expect(folderRebindSet("10.0.0.2")).rejects.toThrow();
+  });
   it("reads and sets Minion without changing LAN access", async () => {
     const fetcher = reply({
       supported: true,
@@ -127,5 +161,14 @@ describe("paired console controls", () => {
     await expect(putAmprEmu("ps5-test")).rejects.toThrow("could not be had");
     reply({ version: 1 });
     await expect(putAmprEmu("ps5-test")).rejects.toThrow("Invalid AMPR emulator reply");
+  });
+});
+
+describe("consoleFileGetUrl", () => {
+  it("names the console and the path, escaped", () => {
+    const url = new URL(consoleFileGetUrl("192.168.1.5", "/data/My Game & co/a#1.pkg"));
+    expect(url.origin + url.pathname).toBe("http://engine/api/ps5/fs/get");
+    expect(url.searchParams.get("addr")).toBe("192.168.1.5");
+    expect(url.searchParams.get("path")).toBe("/data/My Game & co/a#1.pkg");
   });
 });

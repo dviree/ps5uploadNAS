@@ -43,6 +43,7 @@ mod console_automation_api;
 mod console_backup;
 mod console_cleanup_api;
 mod console_download;
+mod console_file_get;
 mod console_files_api;
 mod console_move;
 mod console_pad;
@@ -60,6 +61,7 @@ mod convert_source;
 mod diag_api;
 mod disk_usage;
 mod download_relay;
+mod drive_names;
 mod elfldr_guard;
 mod emulator_saves;
 mod engine_log;
@@ -86,6 +88,7 @@ mod helper_silence;
 mod helper_stop;
 mod home_restart_api;
 mod host_guard;
+mod host_helper;
 mod https_serve;
 mod hub_status;
 mod icon_cache;
@@ -185,6 +188,7 @@ pub(crate) mod tailnet_engine;
 mod tailnet_guest;
 pub(crate) mod tailnet_system;
 mod telemetry;
+mod title_meta_api;
 mod title_restore_api;
 mod together_guard;
 mod trophy_fix_routes;
@@ -3628,6 +3632,45 @@ async fn ps5_app_launch(
     }
 }
 
+/// Opens a game's Game Hub page on the console's screen (the helper's `app.link`, a console link
+/// handed to the system UI). Like a launch it takes the screen: with friends playing through Play
+/// Together, 409 `friends_playing` unless confirmed. 501 `unsupported` from a helper too old to
+/// know console links; 502 with the reason when the console refuses or its firmware cannot.
+async fn ps5_app_hub(
+    headers: HeaderMap,
+    Query(confirm): Query<together_guard::ConfirmQuery>,
+    Json(req): Json<AppLaunchReq>,
+) -> axum::response::Response {
+    let Some(addr) = required_console_addr(req.addr) else {
+        return missing_console_addr();
+    };
+    if let Some(r) =
+        together_guard::check(Some(&addr), &headers, req.confirm_friends || confirm.yes())
+    {
+        return r;
+    }
+    let title_id = req.title_id;
+    if !ps5upload_core::app_lifecycle::link_title_id_ok(&title_id) {
+        return json_err(StatusCode::BAD_REQUEST, "bad_title_id").into_response();
+    }
+    crate::log_at!(Info, "files", "app_hub: addr={addr} title_id={title_id}");
+    let t = title_id.clone();
+    match tokio::task::spawn_blocking(move || {
+        ps5upload_core::app_lifecycle::app_open_hub(&addr, &t)
+    })
+    .await
+    .map_err(anyhow::Error::from)
+    .and_then(|r| r)
+    {
+        Ok(true) => (StatusCode::OK, Json(serde_json::json!({ "ok": true }))).into_response(),
+        Ok(false) => json_err(StatusCode::NOT_IMPLEMENTED, "unsupported").into_response(),
+        Err(e) => {
+            crate::log_at!(Warn, "files", "app_hub failed: {title_id}: {e}");
+            json_err(StatusCode::BAD_GATEWAY, format!("{e:#}")).into_response()
+        }
+    }
+}
+
 /// Stage + register a PS5 game folder so Sony's launcher picks it up
 /// in the XMB. `src_path` may live on /data, /mnt/ext*, /mnt/usb*, or
 /// inside a mounted /mnt/ps5upload/ image. Idempotent: re-registering
@@ -4915,7 +4958,8 @@ async fn ps5_save_open(Json(req): Json<SaveOpenReq>) -> impl IntoResponse {
         } else {
             Some(save_backup::try_save_op(&addr).ok_or(SaveJobRunning)?)
         };
-        save_open_now(&addr, &image)
+        // Save Data's Open: the person may edit the files, so the close writes them back.
+        save_open_now(&addr, &image, false)
     })
     .await
     .map_err(anyhow::Error::from)
@@ -4950,17 +4994,23 @@ fn save_route_reply(
 /// Opens the save image `image` on the helper (an empty one only reports what is open), refused
 /// while its game runs: the open copy is written back over the real image on close, so a game
 /// writing the save meanwhile would lose what it wrote. For the route above and for the engine's
-/// own save operations, which hold the console's save themselves.
+/// own save operations, which hold the console's save themselves. `read_only`: the save is only
+/// read, and the helper's close writes nothing back (#1186).
 pub(crate) fn save_open_now(
     addr: &str,
     image: &str,
+    read_only: bool,
 ) -> anyhow::Result<ps5upload_core::saves::OpenSave> {
     if let Some(title) = save_backup::title_of_save_image(image) {
         if save_backup::title_running(addr, title).map_err(anyhow::Error::msg)? {
             anyhow::bail!("{title} is running on the PS5. Close the game, then open its save.");
         }
     }
-    ps5upload_core::saves::save_open(addr, image)
+    if read_only {
+        ps5upload_core::saves::save_open_read_only(addr, image)
+    } else {
+        ps5upload_core::saves::save_open(addr, image)
+    }
 }
 
 #[derive(serde::Deserialize)]
@@ -5688,6 +5738,11 @@ struct PowerPairReq {
     /// paired users; pairing one again replaces that user's keys.
     #[serde(default)]
     user_name: Option<String>,
+    /// The user agreed to switch Remote Play on for this pairing. Without it, a console with
+    /// Remote Play off is left as it is and the answer is 409 `remote_play_off`, so the app can
+    /// ask first. Only the helper's pairing changes the setting; a `pin` pairing never does.
+    #[serde(default)]
+    turn_on_remote_play: bool,
 }
 
 /// POST /api/ps5/power/pair — pair with a console so it can be woken.
@@ -5719,6 +5774,7 @@ async fn ps5_power_pair(Json(req): Json<PowerPairReq>) -> impl IntoResponse {
         }
     );
     let account_id = req.account_id.unwrap_or_default();
+    let turn_on = req.turn_on_remote_play;
     let user_name = req
         .user_name
         .map(|n| n.trim().chars().take(64).collect::<String>())
@@ -5726,7 +5782,7 @@ async fn ps5_power_pair(Json(req): Json<PowerPairReq>) -> impl IntoResponse {
     let r = tokio::task::spawn_blocking(move || {
         let mut p = match manual {
             Some(pin) => ps5upload_core::rp_regist::pair_with_pin(&host, &account_id, &pin),
-            None => ps5upload_core::rp_regist::pair_with_console(&addr, &host),
+            None => ps5upload_core::rp_regist::pair_with_console(&addr, &host, turn_on),
         }?;
         if let Some(name) = user_name {
             p.user_name = name;
@@ -5746,8 +5802,27 @@ async fn ps5_power_pair(Json(req): Json<PowerPairReq>) -> impl IntoResponse {
     );
     match r {
         Ok(p) => (StatusCode::OK, Json(p)).into_response(),
-        Err(e) => json_err(StatusCode::BAD_GATEWAY, format!("{e:#}")).into_response(),
+        Err(e) => power_pair_error(&e),
     }
+}
+
+/// A failed pairing's answer. Remote Play being off is not a failure of the console but a
+/// question for the user: 409 with `code: "remote_play_off"` and what is off, so the app asks
+/// "Turn on Remote Play on the PS5?" and pairs again with `turn_on_remote_play`.
+fn power_pair_error(e: &anyhow::Error) -> axum::response::Response {
+    if let Some(off) = e.downcast_ref::<ps5upload_core::rp_regist::RemotePlayOff>() {
+        return (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({
+                "error": off.to_string(),
+                "code": "remote_play_off",
+                "service_off": off.service_off,
+                "user_off": off.user_off,
+            })),
+        )
+            .into_response();
+    }
+    json_err(StatusCode::BAD_GATEWAY, format!("{e:#}")).into_response()
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -7398,7 +7473,60 @@ pub(crate) fn list_dir_whole(
     Ok((out, false))
 }
 
+/// Which folders the external scan goes into. `Everything` is the scan Upload & Install runs:
+/// every folder, game folders too. `ForTitle` is a game page looking for that game's add-ons and
+/// updates: it does not go into hidden folders (`.Trashes`, `.Spotlight-V100`, which a Mac leaves
+/// on a drive) or into a game folder (one with `eboot.bin` or `sce_sys/`; a dump has thousands of
+/// folders and no packages), and it lists only that game's packages.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExternalScan {
+    Everything,
+    ForTitle(String),
+}
+
+/// The folders of `entries` (one folder's listing, at `depth` under `drive`) that `scan` goes
+/// into. Pure: the walk in `scan_external_pkgs_with` and its tests share it.
+fn external_scan_subdirs<'a>(
+    scan: &ExternalScan,
+    drive: &str,
+    depth: u32,
+    entries: &'a [ps5upload_core::fs_ops::DirEntry],
+) -> Vec<&'a str> {
+    let focused = matches!(scan, ExternalScan::ForTitle(_));
+    if focused
+        && entries.iter().any(|e| {
+            (e.kind == "file" && e.name.eq_ignore_ascii_case("eboot.bin"))
+                || (e.kind == "dir" && e.name.eq_ignore_ascii_case("sce_sys"))
+        })
+    {
+        return Vec::new();
+    }
+    entries
+        .iter()
+        .filter(|e| e.kind == "dir")
+        .filter(|e| !skip_in_external_scan(drive, depth, &e.name))
+        .filter(|e| !(focused && e.name.starts_with('.')))
+        .map(|e| e.name.as_str())
+        .collect()
+}
+
+/// Whether a package with title id `title_id` (from its name or header; empty when neither
+/// says) is kept by `scan`. A package with no title id is kept: it may be this game's.
+fn external_scan_keeps(scan: &ExternalScan, title_id: &str) -> bool {
+    match scan {
+        ExternalScan::Everything => true,
+        ExternalScan::ForTitle(t) => title_id.is_empty() || title_id.eq_ignore_ascii_case(t),
+    }
+}
+
 pub fn scan_external_pkgs(addr: &str) -> anyhow::Result<Vec<ExternalPkg>> {
+    scan_external_pkgs_with(addr, &ExternalScan::Everything)
+}
+
+pub fn scan_external_pkgs_with(
+    addr: &str,
+    scan: &ExternalScan,
+) -> anyhow::Result<Vec<ExternalPkg>> {
     const MAX_DEPTH: u32 = 5;
     const MAX_DIRS: usize = 600;
     const MAX_PKGS: usize = 256;
@@ -7427,16 +7555,16 @@ pub fn scan_external_pkgs(addr: &str) -> anyhow::Result<Vec<ExternalPkg>> {
                 Ok((entries, _)) => entries,
                 Err(_) => continue,
             };
+            if depth + 1 < MAX_DEPTH {
+                for name in external_scan_subdirs(scan, &v.path, depth, &entries) {
+                    stack.push((join(&dir, name), depth + 1));
+                }
+            }
             for e in entries {
                 let lower = e.name.to_ascii_lowercase();
                 let is_package = lower.ends_with(".pkg") || lower.ends_with(".fpkg");
                 if e.kind == "dir" {
-                    if skip_in_external_scan(&v.path, depth, &e.name) {
-                        continue;
-                    }
-                    if depth + 1 < MAX_DEPTH {
-                        stack.push((join(&dir, &e.name), depth + 1));
-                    }
+                    continue;
                 } else if is_package {
                     if out.len() >= MAX_PKGS {
                         break;
@@ -7466,6 +7594,9 @@ pub fn scan_external_pkgs(addr: &str) -> anyhow::Result<Vec<ExternalPkg>> {
                                 Err(_) => (String::new(), String::new(), String::new()),
                             },
                         };
+                    if !external_scan_keeps(scan, &title_id) {
+                        continue;
+                    }
                     out.push(ExternalPkg {
                         path,
                         drive: v.path.clone(),
@@ -7484,16 +7615,30 @@ pub fn scan_external_pkgs(addr: &str) -> anyhow::Result<Vec<ExternalPkg>> {
     Ok(out)
 }
 
-/// GET /api/ps5/pkg/scan-external?addr=IP:PORT — list `.pkg` files found on
-/// connected external/USB drives, parsed for platform + content id. These
-/// install in place (no upload) via the normal install-from-path cascade.
+#[derive(Deserialize)]
+struct ScanExternalQuery {
+    #[serde(alias = "console", alias = "host")]
+    addr: Option<String>,
+    /// A title id (`PPSA01234`): list only that game's packages, and do not go into hidden or
+    /// game folders. Absent: every package, every folder.
+    for_title: Option<String>,
+}
+
+/// GET /api/ps5/pkg/scan-external?addr=IP:PORT[&for_title=PPSA01234] — list `.pkg` files found
+/// on connected external/USB drives, parsed for platform + content id. These install in place
+/// (no upload) via the normal install-from-path cascade. With `for_title`, only that game's
+/// packages, and the scan skips hidden folders and game folders (a game page's Add-ons tab).
 async fn ps5_pkg_scan_external(
     State(state): State<AppState>,
-    Query(q): Query<AddrQuery>,
+    Query(q): Query<ScanExternalQuery>,
 ) -> impl IntoResponse {
     let addr = console_addr_or_default(q.addr, &state.default_ps5_addr);
+    let scan = match q.for_title.map(|t| t.trim().to_string()) {
+        Some(t) if !t.is_empty() => ExternalScan::ForTitle(t),
+        _ => ExternalScan::Everything,
+    };
     let result: Result<Vec<ExternalPkg>, anyhow::Error> =
-        tokio::task::spawn_blocking(move || scan_external_pkgs(&addr))
+        tokio::task::spawn_blocking(move || scan_external_pkgs_with(&addr, &scan))
             .await
             .map_err(anyhow::Error::from)
             .and_then(|inner| inner);
@@ -7577,6 +7722,8 @@ async fn ps5_volumes(
             for vol in &mut v.volumes {
                 vol.likely_fits_bytes = vol.likely_fits_bytes();
             }
+            // The names the user gave the drives, found by each drive's own id (#1161).
+            drive_names::apply(&console, &mut v.volumes);
             (StatusCode::OK, Json(v)).into_response()
         }
         Err(e) => api_types::payload_error(StatusCode::BAD_GATEWAY, &e),
@@ -14217,6 +14364,8 @@ fn build_app_and_mcp(
     let cleanup_installs = pkg_state.clone();
     // Files' folder sizes (#974): the measuring worker sleeps until something is queued.
     folder_sizes::start(pkg_state.clone());
+    // The helper sends the engine starts itself (PS5Upload Play's Host, host_helper.rs).
+    helper_send::set_installs(pkg_state.clone());
     let app = Router::new()
         .route("/", get(ui_handler))
         .route(
@@ -14252,6 +14401,7 @@ fn build_app_and_mcp(
         )
         .route("/api/ps5/cleanup", post(ps5_cleanup))
         .route("/api/ps5/volumes", get(ps5_volumes))
+        .route("/api/ps5/drive-name", axum::routing::put(drive_names::put))
         .route("/api/ps5/pkg/scan-external", get(ps5_pkg_scan_external))
         .route("/api/ps5/pkg/metadata", get(ps5_pkg_metadata))
         .route("/api/ps5/list-dir", get(ps5_list_dir))
@@ -14668,6 +14818,7 @@ fn build_app_and_mcp(
         .route("/api/ps5/fs/unpack", post(ps5_fs_unpack))
         .route("/api/ps5/fs/extract", post(ps5_fs_extract))
         .route("/api/ps5/fs/download-url", post(console_download::handler))
+        .route("/api/ps5/fs/get", get(console_file_get::handler))
         .route("/api/ps5/dump", post(app_dump_api::dump))
         .route("/api/ps5/fs/copy", post(ps5_fs_copy))
         .route("/api/ps5/fs/op-status", get(ps5_fs_op_status))
@@ -14682,6 +14833,7 @@ fn build_app_and_mcp(
         .route("/api/ps5/saves/close", post(ps5_save_close))
         .route("/api/ps5/saves/owner", post(ps5_save_owner))
         .route("/api/ps5/app/launch", post(ps5_app_launch))
+        .route("/api/ps5/app/hub", post(ps5_app_hub))
         .route("/api/ps5/app/register", post(ps5_app_register))
         .route("/api/ps5/app/unregister", post(ps5_app_unregister))
         .route(
@@ -15201,6 +15353,10 @@ fn build_app_and_mcp(
             "/api/ps5/minion/tile",
             post(console_files_api::minion_tile_handler),
         )
+        .route(
+            "/api/ps5/folder-rebind",
+            post(console_files_api::folder_rebind_handler),
+        )
         .route("/api/ps5/fs/stat", post(console_files_api::stat_handler))
         .route("/api/ps5/fs/chmod", post(ps5_fs_chmod))
         .route("/api/ps5/fs/mkdir", post(ps5_fs_mkdir))
@@ -15321,6 +15477,7 @@ fn build_app_and_mcp(
         .route("/api/jobs/{id}/summary", get(telemetry::summary_handler))
         .route("/api/metrics", get(telemetry::metrics_handler))
         .route("/api/bug-report/bundle", post(bug_report_bundle_handler))
+        .route("/api/title-meta/fetch", post(title_meta_api::fetch_handler))
         .route(
             "/api/jobs/{id}",
             get({
@@ -15839,7 +15996,94 @@ mod list_dir_status_tests {
 
 #[cfg(test)]
 mod external_scan_tests {
-    use super::skip_in_external_scan;
+    use super::{external_scan_keeps, external_scan_subdirs, skip_in_external_scan, ExternalScan};
+    use ps5upload_core::fs_ops::DirEntry;
+
+    fn e(name: &str, kind: &str) -> DirEntry {
+        DirEntry {
+            name: name.into(),
+            kind: kind.into(),
+            size: 0,
+            mtime: 0,
+        }
+    }
+
+    fn one_game() -> ExternalScan {
+        ExternalScan::ForTitle("PPSA01234".into())
+    }
+
+    #[test]
+    fn the_whole_scan_goes_into_every_folder_as_before() {
+        // A USB drive root: hidden folders a Mac left, and a games folder.
+        let root = [
+            e(".Spotlight-V100", "dir"),
+            e(".Trashes", "dir"),
+            e("games", "dir"),
+            e("ps5upload", "dir"),
+            e("notes.txt", "file"),
+        ];
+        assert_eq!(
+            external_scan_subdirs(&ExternalScan::Everything, "/mnt/usb1", 0, &root),
+            [".Spotlight-V100", ".Trashes", "games"]
+        );
+        let dump = [
+            e("eboot.bin", "file"),
+            e("sce_sys", "dir"),
+            e("data", "dir"),
+        ];
+        assert_eq!(
+            external_scan_subdirs(&ExternalScan::Everything, "/mnt/usb1", 2, &dump),
+            ["sce_sys", "data"]
+        );
+        assert!(external_scan_keeps(&ExternalScan::Everything, "PPSA05678"));
+    }
+
+    #[test]
+    fn a_game_page_scan_skips_hidden_and_game_folders() {
+        let root = [
+            e(".Spotlight-V100", "dir"),
+            e(".Trashes", "dir"),
+            e("games", "dir"),
+            e("ps5upload", "dir"),
+        ];
+        assert_eq!(
+            external_scan_subdirs(&one_game(), "/mnt/usb1", 0, &root),
+            ["games"]
+        );
+        assert!(
+            external_scan_subdirs(&one_game(), "/mnt/usb1", 3, &[e(".fseventsd", "dir")])
+                .is_empty()
+        );
+        // A dumped game: thousands of folders, no packages.
+        let dump = [
+            e("eboot.bin", "file"),
+            e("sce_sys", "dir"),
+            e("data", "dir"),
+        ];
+        assert!(external_scan_subdirs(&one_game(), "/mnt/usb1", 2, &dump).is_empty());
+        // An app folder with no eboot at its root still has sce_sys.
+        assert!(external_scan_subdirs(
+            &one_game(),
+            "/mnt/usb1",
+            2,
+            &[e("SCE_SYS", "dir"), e("bin", "dir")]
+        )
+        .is_empty());
+        // A folder of packages is walked; a file named sce_sys does not make a game.
+        let pkgs = [e("DLC", "dir"), e("sce_sys", "file"), e("x.pkg", "file")];
+        assert_eq!(
+            external_scan_subdirs(&one_game(), "/mnt/usb1", 1, &pkgs),
+            ["DLC"]
+        );
+    }
+
+    #[test]
+    fn a_game_page_scan_keeps_its_game_and_packages_it_cannot_tell() {
+        assert!(external_scan_keeps(&one_game(), "PPSA01234"));
+        assert!(external_scan_keeps(&one_game(), "ppsa01234"));
+        assert!(external_scan_keeps(&one_game(), ""));
+        assert!(!external_scan_keeps(&one_game(), "PPSA05678"));
+    }
 
     #[test]
     fn the_scan_skips_our_own_package_library_on_a_drive() {

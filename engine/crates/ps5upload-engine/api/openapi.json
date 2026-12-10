@@ -2037,8 +2037,22 @@
               "null"
             ]
           },
+          "game_version": {
+            "description": "With `version_locked`: the installed game's version (\"\" when it cannot be read).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "index": {
             "type": "integer"
+          },
+          "made_for": {
+            "description": "With `version_locked`: the game version the file is made for (\"\" when it names none).",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "name": {
             "type": "string"
@@ -2052,6 +2066,10 @@
           },
           "type": {
             "type": "string"
+          },
+          "version_locked": {
+            "description": "Its cheat file says `\"_version_lock\": true` and names another game version than the\ninstalled one (#1175): nothing of it is applied, and switching it on is refused.",
+            "type": "boolean"
           }
         },
         "required": [
@@ -4245,6 +4263,69 @@
         ],
         "type": "object"
       },
+      "DriveNameBody": {
+        "properties": {
+          "addr": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "drive_id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "path": {
+            "description": "The drive's mount path, for a drive without an id (`drive_id` empty): naming it writes a\nmarker file there ([`mark_drive`]).",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "DrivePartition": {
+        "description": "One mounted partition of a [`DriveSensor`], as the console's mount table has it.",
+        "properties": {
+          "fs_free_bytes": {
+            "description": "What a writer can take (the system's held-back blocks not counted).",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "fs_total_bytes": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "fs_type": {
+            "description": "The filesystem as the console names it: `exfatfs`, `ufs`.",
+            "type": "string"
+          },
+          "fs_used_bytes": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "mount_from": {
+            "description": "The partition's device: `/dev/da1p2`.",
+            "type": "string"
+          },
+          "mount_point": {
+            "description": "Where it is mounted: `/mnt/usb1`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "mount_point",
+          "mount_from",
+          "fs_type",
+          "fs_total_bytes",
+          "fs_used_bytes",
+          "fs_free_bytes"
+        ],
+        "type": "object"
+      },
       "DriveSensor": {
         "description": "One physical disk discovered on `/dev/daN`. Temp and usage fields are\noptional because not all drives support LOG SENSE and not all are\nmounted. `access_denied` is surfaced when the device node exists but\nthe payload can't open it (rare, only seen on very locked-down FW).",
         "properties": {
@@ -4286,6 +4367,13 @@
               "string",
               "null"
             ]
+          },
+          "partitions": {
+            "description": "Every mounted partition of the disk, in the console's mount-table order. The `fs_*` and\n`mount_point` fields above are the first of them only, which is all a payload before this\nlist sent: a drive with a small first partition read as that partition's free space.\nEmpty from such a payload, and for a drive with nothing mounted.",
+            "items": {
+              "$ref": "#/components/schemas/DrivePartition"
+            },
+            "type": "array"
           },
           "size_bytes": {
             "minimum": 0,
@@ -4969,6 +5057,17 @@
         },
         "required": [
           "path"
+        ],
+        "type": "object"
+      },
+      "FetchReq": {
+        "properties": {
+          "url": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "url"
         ],
         "type": "object"
       },
@@ -5703,6 +5802,27 @@
               "type": "string"
             },
             "type": "array"
+          }
+        },
+        "type": "object"
+      },
+      "FolderRebindReq": {
+        "properties": {
+          "addr": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "x-aliases": [
+              "console",
+              "host"
+            ]
+          },
+          "enabled": {
+            "type": [
+              "boolean",
+              "null"
+            ]
           }
         },
         "type": "object"
@@ -7419,6 +7539,10 @@
             "description": "Average CPU usage across cores, 0–100 %. `-1` = unavailable (the\nAPI isn't exported on this firmware, or an older payload that\ndoesn't send the field). Read on demand only.",
             "type": "integer"
           },
+          "cpu_usage_src": {
+            "description": "Where `cpu_usage_pct` came from: `\"all\"` (the system's usage call), `\"idle\"` (the idle\nthreads' run times over a short window), `\"none\"` (asked, nothing this time),\n`\"unsupported\"` (the idle-thread read failed once, so the helper stopped trying until it\nrestarts), or `\"\"` (not asked for, or an older helper).",
+            "type": "string"
+          },
           "extended_error": {
             "description": "Set when only the basic temperatures could be read: why the full read failed. Everything\nbeyond the temperatures then reads as unavailable.",
             "type": [
@@ -7521,6 +7645,7 @@
           "soc_clock_mhz",
           "soc_power_mw",
           "cpu_usage_pct",
+          "cpu_usage_src",
           "fan_duty_pct",
           "product_shape",
           "fan_pinned_c",
@@ -8609,6 +8734,13 @@
               {
                 "type": "null"
               }
+            ]
+          },
+          "via": {
+            "description": "`\"nexhen\"`: our own installer did not start, so the install went through nexHEN's package\ninstaller on the console. Absent otherwise.",
+            "type": [
+              "string",
+              "null"
             ]
           },
           "waiting": {
@@ -11612,6 +11744,13 @@
       "OpenSave": {
         "description": "What the helper has open (`save.mount` / `save.unmount`).",
         "properties": {
+          "discarded": {
+            "description": "The close deleted a read-only save's copy instead of writing it back.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
           "image": {
             "description": "The real image under /user/home (\"\" when nothing is open).",
             "type": "string"
@@ -11624,6 +11763,13 @@
           },
           "mounted": {
             "type": "boolean"
+          },
+          "read_only": {
+            "description": "Opened only to be read: closing it writes nothing back (#1186). None: a helper from\nbefore read-only opens, which writes back on close whatever was asked.",
+            "type": [
+              "boolean",
+              "null"
+            ]
           },
           "was_open": {
             "type": [
@@ -11644,7 +11790,9 @@
           "mount_point",
           "kind",
           "was_open",
-          "written_back"
+          "written_back",
+          "read_only",
+          "discarded"
         ],
         "type": "object"
       },
@@ -12117,6 +12265,13 @@
       },
       "Patch": {
         "properties": {
+          "close_notice": {
+            "description": "\"After a game is closed\": a notice on the PS5 when the check that follows ends (#1187).",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
           "console_drive": {
             "description": "The PS5 drive that also gets a copy of each backup (`/data`, `/mnt/ext<N>`,\n`/mnt/usb<N>`); \"\" for none (#885).",
             "type": [
@@ -12948,6 +13103,10 @@
               "string",
               "null"
             ]
+          },
+          "turn_on_remote_play": {
+            "description": "The user agreed to switch Remote Play on for this pairing. Without it, a console with\nRemote Play off is left as it is and the answer is 409 `remote_play_off`, so the app can\nask first. Only the helper's pairing changes the setting; a `pin` pairing never does.",
+            "type": "boolean"
           },
           "user_name": {
             "description": "The paired user's name, for telling a console's paired users apart. Left out, the helper's\nname for the user is used when it can be read. Pairing another user adds to the console's\npaired users; pairing one again replaces that user's keys.",
@@ -19806,6 +19965,21 @@
             "description": "Bytes considered safe for a new allocation after the reserve above.\nThis is advisory telemetry; callers should use `allocatable_bytes()` so\nresponses from older payloads remain safe too.",
             "minimum": 0,
             "type": "integer"
+          },
+          "drive_id": {
+            "description": "The drive's own id, found by the payload: the disk serial (\"disk-…\"), else the file\nsystem's serial with its size (\"exfat-…\", \"fat32-…\", \"ufs-…\"), else the marker file the\nengine writes when the user names a drive neither identifies (\"mark-…\"). The same drive\nkeeps it wherever it is mounted, so `/mnt/usb0` and `/mnt/usb1` swapping does not swap\ntheir names (#1161). \"internal\" for internal storage. Empty when the drive can't be told\napart, and from older payloads.",
+            "type": "string"
+          },
+          "drive_id_why": {
+            "description": "For a drive slot (`/mnt/usbN`, `/mnt/extN`), what each step of the id lookup gave\n(\"ident /dev/da1p1: open errno 1; boot /dev/da1p1: ok\"), for diagnosing a drive without\nan id. Its presence also says the payload reads marker files. Empty elsewhere and from\nolder payloads.",
+            "type": "string"
+          },
+          "drive_name": {
+            "description": "The name the user gave this drive. Filled in by the engine for the app (only when\n`drive_id` names one drive among those mounted); a payload never sends it.",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "free_bytes": {
             "minimum": 0,
@@ -39795,6 +39969,116 @@
         }
       }
     },
+    "/api/ps5/app/hub": {
+      "post": {
+        "description": "Opens a game's Game Hub page on the console's screen (the helper's `app.link`, a console link\nhanded to the system UI). Like a launch it takes the screen: with friends playing through Play\nTogether, 409 `friends_playing` unless confirmed. 501 `unsupported` from a helper too old to\nknow console links; 502 with the reason when the console refuses or its firmware cannot.",
+        "parameters": [
+          {
+            "description": "`1` (or `true`): stop even though friends are playing.",
+            "in": "query",
+            "name": "confirm_friends",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "description": "`1`: go ahead even though friends are playing through Play Together. Without it (or `confirm_friends`), the route answers 409 `friends_playing` while anyone is in.",
+            "in": "header",
+            "name": "X-Confirm-Friends",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AppLaunchReq"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "ok": {
+                      "type": "boolean"
+                    }
+                  },
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Success."
+          },
+          "400": {
+            "$ref": "#/components/responses/Error",
+            "description": "Bad request"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error",
+            "description": "Refused by the engine's address, Origin or Host guards."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/FriendsPlaying"
+                    },
+                    {
+                      "$ref": "#/components/schemas/Error"
+                    }
+                  ]
+                }
+              }
+            },
+            "description": "Conflict. `friends_playing`: friends are playing on this PS5 through Play Together and this would end their game; ask, then send it again confirmed."
+          },
+          "501": {
+            "$ref": "#/components/responses/Error",
+            "description": "Not implemented"
+          },
+          "502": {
+            "$ref": "#/components/responses/Error",
+            "description": "The console or remote end failed"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error",
+            "description": "Any other failure, in the same shape."
+          }
+        },
+        "summary": "Open a game's Game Hub on the console",
+        "tags": [
+          "games"
+        ],
+        "x-ps5upload": {
+          "access": "loopback",
+          "console": {
+            "aliases": [
+              "console",
+              "host"
+            ],
+            "in": "body",
+            "name": "addr",
+            "required": true
+          },
+          "friends_guard": true,
+          "response_schema": "literal"
+        }
+      }
+    },
     "/api/ps5/app/launch": {
       "post": {
         "description": "Launch an installed title on the console.\n\nA launch replaces the game running now: with friends playing through Play Together, 409\n`friends_playing` unless confirmed (together_guard.rs).",
@@ -43897,6 +44181,83 @@
         }
       }
     },
+    "/api/ps5/drive-name": {
+      "put": {
+        "description": "PUT /api/ps5/drive-name — `{addr, drive_id, name, path}`: names the drive with that id\n(`drive_id` from `/api/ps5/volumes`); an empty name forgets it. For a drive without an id,\nsend `drive_id` empty and its `path`: a marker file is written at its root and the name is\nfiled under it. Answers `{drive_id, name}`.",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DriveNameBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "drive_id": {
+                      "type": "string"
+                    },
+                    "name": {
+                      "type": "string"
+                    }
+                  },
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Success."
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/Error"
+                    },
+                    {
+                      "properties": {
+                        "error": {}
+                      },
+                      "type": "object"
+                    }
+                  ]
+                }
+              }
+            },
+            "description": "Bad request"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error",
+            "description": "Refused by the engine's address, Origin or Host guards."
+          },
+          "default": {
+            "$ref": "#/components/responses/Error",
+            "description": "Any other failure, in the same shape."
+          }
+        },
+        "summary": "`{addr, drive_id, name, path}`: names the drive with that id (`drive_id` from `/api/ps5/volumes`); an empty name forgets it",
+        "tags": [
+          "console-tools"
+        ],
+        "x-ps5upload": {
+          "access": "loopback",
+          "console": {
+            "aliases": [],
+            "in": "body",
+            "name": "addr",
+            "required": false
+          },
+          "response_schema": "literal"
+        }
+      }
+    },
     "/api/ps5/dump": {
       "post": {
         "requestBody": {
@@ -44524,6 +44885,64 @@
             "required": false
           },
           "response_schema": "struct"
+        }
+      }
+    },
+    "/api/ps5/folder-rebind": {
+      "post": {
+        "description": "POST /api/ps5/folder-rebind `{addr, enabled?}` (#1184): reads, or with `enabled` sets, whether\nthe helper mounts registered folder games again after the PS5 restarts. Answers\n`{\"supported\":true,\"enabled\":B,\"mounter\":S}` or `{\"supported\":false}` (an older helper).",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/FolderRebindReq"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Success: JSON the engine does not describe field by field, often what the console sent."
+          },
+          "400": {
+            "$ref": "#/components/responses/Error",
+            "description": "Bad request"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error",
+            "description": "Refused by the engine's address, Origin or Host guards."
+          },
+          "502": {
+            "$ref": "#/components/responses/Error",
+            "description": "The console or remote end failed"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error",
+            "description": "Any other failure, in the same shape."
+          }
+        },
+        "summary": "Read or set whether the helper mounts registered folder games again after a restart",
+        "tags": [
+          "console-tools"
+        ],
+        "x-ps5upload": {
+          "access": "loopback",
+          "console": {
+            "aliases": [
+              "console",
+              "host"
+            ],
+            "in": "body",
+            "name": "addr",
+            "required": true
+          },
+          "response_schema": "json-unknown"
         }
       }
     },
@@ -45249,6 +45668,86 @@
             "required": true
           },
           "response_schema": "literal"
+        }
+      }
+    },
+    "/api/ps5/fs/get": {
+      "get": {
+        "description": "`GET /api/ps5/fs/get?addr=&path=`: one console file as a download. The answer names the file\n(`Content-Disposition`) and takes a `Range`. Read-only; a folder is refused.",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "addr",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "x-aliases": [
+              "console",
+              "host"
+            ]
+          },
+          {
+            "description": "The file on the console, an absolute path.",
+            "in": "query",
+            "name": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success. The handler builds this answer in a way the generator cannot read."
+          },
+          "206": {
+            "description": "Success."
+          },
+          "400": {
+            "$ref": "#/components/responses/Error",
+            "description": "Bad request"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error",
+            "description": "Refused by the engine's address, Origin or Host guards."
+          },
+          "404": {
+            "$ref": "#/components/responses/Error",
+            "description": "Not found"
+          },
+          "416": {
+            "$ref": "#/components/responses/Error",
+            "description": "Range not satisfiable"
+          },
+          "502": {
+            "$ref": "#/components/responses/Error",
+            "description": "The console or remote end failed"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error",
+            "description": "Any other failure, in the same shape."
+          }
+        },
+        "summary": "One console file as a download",
+        "tags": [
+          "console-files"
+        ],
+        "x-ps5upload": {
+          "access": "loopback",
+          "console": {
+            "aliases": [
+              "console",
+              "host"
+            ],
+            "in": "query",
+            "name": "addr",
+            "required": false
+          },
+          "response_schema": "none"
         }
       }
     },
@@ -49810,7 +50309,7 @@
     },
     "/api/ps5/pkg/scan-external": {
       "get": {
-        "description": "GET /api/ps5/pkg/scan-external?addr=IP:PORT — list `.pkg` files found on\nconnected external/USB drives, parsed for platform + content id. These\ninstall in place (no upload) via the normal install-from-path cascade.",
+        "description": "GET /api/ps5/pkg/scan-external?addr=IP:PORT[&for_title=PPSA01234] — list `.pkg` files found\non connected external/USB drives, parsed for platform + content id. These install in place\n(no upload) via the normal install-from-path cascade. With `for_title`, only that game's\npackages, and the scan skips hidden folders and game folders (a game page's Add-ons tab).",
         "parameters": [
           {
             "in": "query",
@@ -49826,6 +50325,18 @@
               "console",
               "host"
             ]
+          },
+          {
+            "description": "A title id (`PPSA01234`): list only that game's packages, and do not go into hidden or\ngame folders. Absent: every package, every folder.",
+            "in": "query",
+            "name": "for_title",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
           }
         ],
         "responses": {
@@ -50602,6 +51113,33 @@
           "403": {
             "$ref": "#/components/responses/Error",
             "description": "Refused by the engine's address, Origin or Host guards."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/Error"
+                    },
+                    {
+                      "properties": {
+                        "code": {
+                          "type": "string"
+                        },
+                        "error": {
+                          "type": "string"
+                        },
+                        "service_off": {},
+                        "user_off": {}
+                      },
+                      "type": "object"
+                    }
+                  ]
+                }
+              }
+            },
+            "description": "Conflict"
           },
           "502": {
             "$ref": "#/components/responses/Error",
@@ -63753,6 +64291,66 @@
         }
       }
     },
+    "/api/title-meta/fetch": {
+      "post": {
+        "description": "`POST /api/title-meta/fetch {url}`: a game's page on a title site, answered as `{html}`. The\nweb UI's Game details read the game's name and cover from it. Only\n`https://prosperopatches.com/<Game ID>` and `https://orbispatches.com/<Game ID>`; no\nredirects; 1 MiB at most.",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/FetchReq"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "html": {
+                      "type": "string"
+                    }
+                  },
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Success."
+          },
+          "400": {
+            "$ref": "#/components/responses/Error",
+            "description": "Bad request"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error",
+            "description": "Refused by the engine's address, Origin or Host guards."
+          },
+          "500": {
+            "$ref": "#/components/responses/Error",
+            "description": "Engine error"
+          },
+          "502": {
+            "$ref": "#/components/responses/Error",
+            "description": "The console or remote end failed"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error",
+            "description": "Any other failure, in the same shape."
+          }
+        },
+        "summary": "A game's page on a title site, answered as `{html}`",
+        "tags": [
+          "title-meta"
+        ],
+        "x-ps5upload": {
+          "access": "loopback",
+          "response_schema": "literal"
+        }
+      }
+    },
     "/api/transfer/7z": {
       "post": {
         "requestBody": {
@@ -65899,6 +66497,9 @@
     {
       "description": "Files on the computer the engine runs on.",
       "name": "this-computer"
+    },
+    {
+      "name": "title-meta"
     },
     {
       "description": "Uploads and downloads, as jobs.",

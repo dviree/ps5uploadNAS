@@ -644,6 +644,16 @@ describe("Payload Library and console tools in the web UI", () => {
     expect(asked().body).toEqual({ addr: "a", path: "/f", algo: "crc32" });
 
     fetchMock.mockReset();
+    answer({ html: "<title>PPSA01285: Returnal</title>" });
+    await expect(
+      browserInvoke("title_meta_fetch", { url: "https://prosperopatches.com/PPSA01285" }),
+    ).resolves.toBe("<title>PPSA01285: Returnal</title>");
+    expect(asked()).toMatchObject({
+      url: "/api/title-meta/fetch",
+      body: { url: "https://prosperopatches.com/PPSA01285" },
+    });
+
+    fetchMock.mockReset();
     answer({ copied: 1 });
     await browserInvoke("heal_appmeta", { addr: "a", titleId: "CUSA00001", sourcePath: "/g" });
     expect(asked().body).toEqual({ addr: "a", title_id: "CUSA00001", source_path: "/g" });
@@ -877,5 +887,27 @@ describe("engine errors", () => {
     await expect(browserInvoke("inspect_folder", { path: "/x" })).rejects.toThrow("a proxy said no");
     answer("", 500);
     await expect(browserInvoke("inspect_folder", { path: "/x" })).rejects.toThrow("engine HTTP 500");
+  });
+});
+
+describe("the drive scan in the web UI", () => {
+  const fetchMock = vi.fn();
+  beforeEach(() => {
+    fetchMock.mockReset();
+    vi.stubGlobal("fetch", fetchMock);
+  });
+  afterEach(() => vi.unstubAllGlobals());
+  const url = (i: number) =>
+    (fetchMock.mock.calls[i] as [string])[0].replace("http://engine.test:19113", "");
+
+  it("asks for one game's packages only when a game page asks", async () => {
+    fetchMock.mockImplementation(async () => new Response(JSON.stringify({ packages: [] })));
+    await browserInvoke("pkg_scan_external", { addr: "10.0.0.2:9114" });
+    await browserInvoke("pkg_scan_external", { addr: "10.0.0.2:9114", forTitle: "PPSA01234" });
+    // Upload & Install: the whole scan, the same request as before.
+    expect(url(0)).toBe("/api/ps5/pkg/scan-external?addr=10.0.0.2%3A9114");
+    expect(url(1)).toBe(
+      "/api/ps5/pkg/scan-external?addr=10.0.0.2%3A9114&for_title=PPSA01234",
+    );
   });
 });

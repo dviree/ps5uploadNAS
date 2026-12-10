@@ -690,7 +690,15 @@ export default function GameHubScreen() {
         )}
 
       {/* Tab content */}
-      <GameTabContent view={gv.view} game={game} host={host} tab={activeTab} />
+      <GameTabContent
+        view={gv.view}
+        game={game}
+        host={host}
+        tab={activeTab}
+        refreshView={() => {
+          if (host?.trim()) void gv.refresh(host).catch(() => {});
+        }}
+      />
     </div>
   );
 }
@@ -725,11 +733,14 @@ function GameTabContent({
   view,
   game,
   host,
+  refreshView,
 }: {
   tab: TabId;
   view: GameView | null;
   game: GameInfo;
   host: string | null;
+  /** Read this game on the console again (its installed version, after an update install). */
+  refreshView: () => void;
 }) {
   switch (tab) {
     case "overview":
@@ -747,6 +758,7 @@ function GameTabContent({
           host={host}
           view={view}
           kind="addons"
+          refreshView={refreshView}
         />
       );
     case "updates":
@@ -757,6 +769,7 @@ function GameTabContent({
           host={host}
           view={view}
           kind="updates"
+          refreshView={refreshView}
         />
       );
     default:
@@ -785,12 +798,19 @@ function useTabFetch<T>(
   refreshing: boolean;
   error: string | null;
   setData: (data: T) => void;
+  /** Ask again (the answer changed: an install finished). The data on hand stays shown. */
+  reload: () => void;
+  /** When the data on hand was asked for (ms), or set by `setData`: what changed on the
+   *  console after it is not in it. 0 while there is none. */
+  askedAt: number;
 } {
   const payloadStatus = useConnectionStore((s) => s.payloadStatus);
+  const [asks, setAsks] = useState(0);
   const [data, setData] = useState<T | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [dataFor, setDataFor] = useState<string | null>(null);
+  const [askedAt, setAskedAt] = useState(0);
   const asked = JSON.stringify([host, ...deps]);
 
   useEffect(() => {
@@ -801,6 +821,7 @@ function useTabFetch<T>(
       return;
     }
     let cancelled = false;
+    const startedAt = Date.now();
     setLoading(true);
     setError(null);
     fetcher(transferAddr(host.trim()))
@@ -808,6 +829,7 @@ function useTabFetch<T>(
         if (cancelled) return;
         setData(res);
         setDataFor(asked);
+        setAskedAt(startedAt);
       })
       .catch((e) => {
         if (!cancelled) setError(humanizeCaught(e));
@@ -821,9 +843,22 @@ function useTabFetch<T>(
     // `fetcher` is intentionally excluded — callers pass an inline closure,
     // so including it would refetch on every render. `deps` is the contract.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [host, payloadStatus, ...deps]);
+  }, [host, payloadStatus, asks, ...deps]);
 
-  return { data, loading, refreshing: loading && data !== null && dataFor === asked, error, setData };
+  const reload = useCallback(() => setAsks((n) => n + 1), []);
+  const setDataNow = useCallback((d: T) => {
+    setData(d);
+    setAskedAt(Date.now());
+  }, []);
+  return {
+    data,
+    loading,
+    refreshing: loading && data !== null && dataFor === asked,
+    error,
+    setData: setDataNow,
+    reload,
+    askedAt,
+  };
 }
 
 /** Standard card wrapper for a fetched tab: title, spinner, error, body. */
@@ -1130,12 +1165,14 @@ function PackagesTab({
   host,
   view,
   kind,
+  refreshView,
 }: {
   titleId: string;
   title: string;
   host: string | null;
   view: GameView | null;
   kind: "addons" | "updates";
+  refreshView: () => void;
 }) {
   const tr = useTr();
   const navigate = useNavigate();
@@ -1193,6 +1230,7 @@ function PackagesTab({
             </p>
           ) : null}
           <GamePackages
+            key={`${host ?? ""}\u0000${titleId}`}
             titleId={titleId}
             title={title}
             host={host ?? ""}
@@ -1200,6 +1238,7 @@ function PackagesTab({
             kind="addons"
             installed={installed}
             inventoryReady={inventory.data !== null || !!inventory.error}
+            readSince={inventory.askedAt}
             onUninstalled={(a) =>
               inventory.setData(
                 (inventory.data ?? []).filter(
@@ -1207,10 +1246,15 @@ function PackagesTab({
                 ),
               )
             }
+            onInstallsDone={() => {
+              inventory.reload();
+              refreshView();
+            }}
           />
         </section>
       ) : (
         <GamePackages
+          key={`${host ?? ""}\u0000${titleId}`}
           titleId={titleId}
           title={title}
           host={host ?? ""}
@@ -1218,6 +1262,7 @@ function PackagesTab({
           kind="updates"
           installed={[]}
           inventoryReady
+          onInstallsDone={refreshView}
         />
       )}
       <div className="mt-4">

@@ -55,10 +55,23 @@
 //!   `POST /api/ps5/rp/start`, its refusals by the same words) and opens Play Together with an
 //!   invite once the first picture comes. Answered at once; then `{"hosting": {"req", "stage":
 //!   "passcode" | "room" | "open" | "failed", "error"?}}` as it goes (see [`host`]).
+//!   **No helper on the PS5** (13.1.20, #1168): with `"start_helper": true` in the intent (apps
+//!   from 13.1.20; older ones never send it and see only the stages above), a PS5 that proves it
+//!   has no helper (its port refuses, its payload loader answers, or 13.1.21: Payload Manager
+//!   does when the loader does not) gets this engine's helper once,
+//!   through the same gate as every helper send (host_helper.rs, helper_send.rs: the loader lock,
+//!   the cooldown, the unattended rules, never over a helper that answers). The answer's stage is
+//!   then `"helper"`, and once the helper serves Play Together a `hosting` step says `starting` or
+//!   `room` and the rest goes on as above; or `failed` with `helper_refused`, `helper_failed` or
+//!   `helper_timeout` (and `why`, the gate's word). `helper_no_loader` (no helper, no loader) is
+//!   the intent's own answer. A helper that is up, or slow, silent or not known to be absent,
+//!   changes nothing.
 //! * intents, each with an optional `"req"` number echoed in the answer `{"done": kind, "req",
 //!   "ok", "error"?}`: `{"decide": {"ask", "allow"}}` (the first answer to an ask wins, from here
 //!   or PS5Upload: a later one gets `already_answered`), `{"kick": {"player"}}`, `{"invite":
-//!   {"new"?}}` (opens Play Together first when the console is being played), `{"close": {}}`,
+//!   {"new"?}}` (opens Play Together first when the console is being played),
+//!   `{"close": {"confirm_friends"?}}` (needed while friends are in; also ends the Remote Play
+//!   session the room's `host` started, unless a page watches it),
 //!   `{"settings": {"rev"?, "set": {"block_system_buttons"?, "max_players"?, "stream_seat"?,
 //!   "invites"?}}}` (the last change wins; the answer has the new `rev`, and `stale` when the app's
 //!   `rev` was behind), `{"keep_awake": {"mode": "off" | "transfers" | "always"}}`, `{"app":
@@ -675,6 +688,9 @@ struct Hub {
     grant_old_helper: HashMap<String, Instant>,
     /// Consoles (`host_key`) whose app's `host` intent is still on its way (one at a time).
     hosting: HashSet<String>,
+    /// By console (`host_key`): the Remote Play session a `host` intent started for its open
+    /// room, released when the app closes that room.
+    couch: HashMap<String, u64>,
 }
 
 /// A one-time grant this engine handed a console's helper: the console's PS5Upload Play sends it
@@ -1733,6 +1749,15 @@ const HOST_START_WAIT: Duration = Duration::from_secs(if cfg!(test) { 3 } else {
 /// invite), or `failed` with `error`: the start's end code (`asleep`: the console is in rest
 /// mode, `rp_off`, `in_use`, `busy`, …, or `timeout`) or why the room did not open
 /// (`old_helper`, `unreachable`, `not_playing`).
+///
+/// `"start_helper": true` (13.1.20 apps, #1168): when the PS5 proves it has no helper (its port
+/// refuses, its loader answers, or Payload Manager does when the loader does not), the engine sends it once through the helper gate and answers
+/// `{"stage": "helper"}` at once; once the helper serves Play Together, a `hosting` step says
+/// `starting` or `room` and the rest goes as above. Errors of that step (`failed`, with `why`, the
+/// gate's word, for the log): `helper_refused` (not safe now: the cooldown, the loader in use, an
+/// install, the hourly limit, …), `helper_failed` (the loader did not take it), `helper_timeout`
+/// (sent, never came up in 2 minutes). `helper_no_loader` (no helper, no loader, no Payload Manager)
+/// is the intent's own answer. A helper that is up, or not known to be absent, changes nothing.
 async fn host(
     b: &Value,
     console: &str,
@@ -1748,6 +1773,8 @@ async fn host(
         Some(Value::String(u)) if !u.trim().is_empty() && u.len() <= 64 => Some(u.clone()),
         Some(_) => return Err("user".into()),
     };
+    // 13.1.20 apps: start the helper when it is not there (older ones never ask).
+    let start_helper = b.get("start_helper").and_then(Value::as_bool) == Some(true);
     set["addr"] = console.into();
     let body: crate::join::room_api::RoomBody =
         serde_json::from_value(set).map_err(|_| "set".to_string())?;
@@ -1770,10 +1797,82 @@ async fn host(
             return Err("failed".into());
         }
     }
-    let s = match crate::rp_stream_api::control::start_for_couch(console, user.as_deref()).await {
+    // #1168: an app that asks for it gets the helper started first when the PS5 proves it has
+    // none (host_helper.rs); a helper that is up, or not known to be absent, changes nothing.
+    if start_helper {
+        let c = console.to_string();
+        let plan = tokio::task::spawn_blocking(move || crate::host_helper::plan_for(&c))
+            .await
+            .unwrap_or(crate::host_helper::Plan::AsBefore);
+        match plan {
+            crate::host_helper::Plan::AsBefore => {}
+            crate::host_helper::Plan::Fail(code) => {
+                give_back(&key);
+                return Err(code.into());
+            }
+            crate::host_helper::Plan::Send => {
+                let (c, tx) = (console.to_string(), tx.clone());
+                tokio::spawn(async move {
+                    let cc = c.clone();
+                    let started =
+                        tokio::task::spawn_blocking(move || crate::host_helper::start(&cc)).await;
+                    let failed = match started {
+                        Ok(Ok(())) => None,
+                        Ok(Err(e)) => Some((e.code, Some(e.why))),
+                        Err(_) => Some(("helper_failed", None)),
+                    };
+                    if let Some((code, why)) = failed {
+                        with_hub(|h| h.hosting.remove(&host_key(&c)));
+                        let mut m = hosting_msg("failed", Some(code), req.as_ref());
+                        if let Some(w) = why {
+                            m["hosting"]["why"] = w.into();
+                        }
+                        let _ = tx.send(ToApp::Say(m)).await;
+                        return;
+                    }
+                    // The helper is up: on as if it had been all along, each step told.
+                    if let Err(code) =
+                        host_stream(&c, user.as_deref(), req.clone(), &tx, true).await
+                    {
+                        let m = hosting_msg("failed", Some(&code), req.as_ref());
+                        let _ = tx.send(ToApp::Say(m)).await;
+                    }
+                });
+                return Ok(json!({"stage": "helper", "started": false, "user": Value::Null}));
+            }
+        }
+    }
+    host_stream(console, user.as_deref(), req, tx, false).await
+}
+
+/// A `hosting` step for the app: `{"hosting": {"stage", "error"?, "req"?}}`.
+fn hosting_msg(stage: &str, error: Option<&str>, req: Option<&Value>) -> Value {
+    let mut v = json!({"stage": stage});
+    if let Some(e) = error {
+        v["error"] = e.into();
+    }
+    if let Some(r) = req {
+        v["req"] = r.clone();
+    }
+    json!({ "hosting": v })
+}
+
+/// The `host` intent once the room's settings are applied (and the helper is up, when it was
+/// started): Remote Play for this console, then [`host_follow`] in the background. The console's
+/// `hosting` mark is taken; every way out gives it back. The answer as [`host`]'s; `announce`:
+/// its stage is also told as a `hosting` step (the intent was answered long before).
+async fn host_stream(
+    console: &str,
+    user: Option<&str>,
+    req: Option<Value>,
+    tx: &mpsc::Sender<ToApp>,
+    announce: bool,
+) -> Result<Value, String> {
+    let key = host_key(console);
+    let s = match crate::rp_stream_api::control::start_for_couch(console, user).await {
         Ok(s) => s,
         Err((code, _)) => {
-            give_back(&key);
+            with_hub(|h| h.hosting.remove(&key));
             crate::log_at!(
                 Info,
                 "together",
@@ -1793,12 +1892,7 @@ async fn host(
         },
         s.session
     );
-    let (c, tx) = (console.to_string(), tx.clone());
     let (session, started) = (s.session, s.started);
-    tokio::spawn(async move {
-        host_follow(&c, session, started, req, &tx).await;
-        with_hub(|h| h.hosting.remove(&host_key(&c)));
-    });
     let stage = if crate::rp_stream_api::control::couch_progress(console, session)
         == crate::rp_stream_api::control::CouchProgress::Playing
     {
@@ -1806,6 +1900,17 @@ async fn host(
     } else {
         "starting"
     };
+    // Told before the steps that follow it can be.
+    if announce {
+        let _ = tx
+            .send(ToApp::Say(hosting_msg(stage, None, req.as_ref())))
+            .await;
+    }
+    let (c, tx) = (console.to_string(), tx.clone());
+    tokio::spawn(async move {
+        host_follow(&c, session, started, req, &tx).await;
+        with_hub(|h| h.hosting.remove(&host_key(&c)));
+    });
     Ok(json!({"stage": stage, "started": s.started, "user": s.user}))
 }
 
@@ -1824,16 +1929,7 @@ async fn host_follow(
             stop_couch(console, session);
         }
     };
-    let tell = |stage: &str, error: Option<&str>| {
-        let mut v = json!({"stage": stage});
-        if let Some(e) = error {
-            v["error"] = e.into();
-        }
-        if let Some(r) = &req {
-            v["req"] = r.clone();
-        }
-        json!({ "hosting": v })
-    };
+    let tell = |stage: &str, error: Option<&str>| hosting_msg(stage, error, req.as_ref());
     let until = Instant::now() + HOST_START_WAIT;
     let mut asked = false;
     loop {
@@ -1878,6 +1974,9 @@ async fn host_follow(
                 "together",
                 "play app: hosting from the couch on {console}: the room is open"
             );
+            if started {
+                with_hub(|h| h.couch.insert(host_key(console), session));
+            }
             let _ = tx.send(ToApp::Say(tell("open", None))).await;
         }
         Err(e) => {
@@ -2061,7 +2160,12 @@ pub(crate) async fn act(kind: &str, b: &Value, console: &str) -> Result<Value, S
             if !friends.is_empty() && b["confirm_friends"].as_bool() != Some(true) {
                 return Err("friends_playing".into());
             }
-            Ok(json!({"was_open": crate::join::close_party(console), "left": friends}))
+            let was_open = crate::join::close_party(console);
+            // Remote Play the room's start began ends with the room, unless someone watches it.
+            if let Some(session) = with_hub(|h| h.couch.remove(&host_key(console))) {
+                crate::rp_stream_api::control::release_couch(console, session);
+            }
+            Ok(json!({"was_open": was_open, "left": friends}))
         }
         "settings" => {
             let set = b.get("set").and_then(Value::as_object).ok_or("set")?;

@@ -14,9 +14,10 @@ import { parseRoomFragment, type RoomFragment } from "./roomFragment";
 import { roomCodeOf } from "../lib/room/roomCode";
 import { b64url, fromB64url } from "../lib/room/knock";
 import { hubAsk, type HubOptions, type RoomsSource } from "../lib/room/hubRooms";
+import { DEFAULT_HUB_HOST, isOfficialHubHost, sameHubHost } from "../lib/officialHub";
 
 /** The hub the app's QR code names unless it was set up with another one. */
-export const DEFAULT_HUB = "hub.phantomptr.com";
+export const DEFAULT_HUB = DEFAULT_HUB_HOST;
 /** The website: its storage holds the scanned PS5 (the QR code opens this page there). */
 export const SITE = "https://ps5upload.phantomptr.com";
 export const TARGET_KEY = "ps5upload.join.ps5";
@@ -103,12 +104,12 @@ export function freshInvite(now = Date.now()): SavedInvite | null {
   return { link: v!.link, name: typeof v!.name === "string" && v!.name ? v!.name : null };
 }
 
-/** Only the default hub, or the link's own (an invite's, a room's): a made-up QR code must not
- *  get links sent to any server it names. */
+/** Only the official hub (any of its names), or the link's own (an invite's, a room's): a made-up
+ *  QR code must not get links sent to any server it names. */
 export function hubAllowed(target: Ps5Target, link: string): boolean {
-  const hub = target.hub.toLowerCase();
+  const hub = target.hub;
   const j = parseJoinLink(link);
-  return hub === DEFAULT_HUB || hub === j?.net?.hub.toLowerCase() || hub === j?.room?.hub.toLowerCase();
+  return isOfficialHubHost(hub) || sameHubHost(hub, j?.net?.hub) || sameHubHost(hub, j?.room?.hub);
 }
 
 /** `hint`: no PS5 to send to (or a hub it may not use): scan the TV's code. `update`: the app on
@@ -150,16 +151,16 @@ function inviteData(invite: SavedInvite, t: string, role: "viewer" | undefined, 
 }
 
 /** Sends a room code (6 characters, no dash) and the room's password when one was typed; the app
- *  on the console finds the room on the hub itself. Only to the default hub: no link vouches for
- *  another one. */
+ *  on the console finds the room on the hub itself. Only to the default hub, or `trusted`: the hub
+ *  this page or app asked for the console itself (#1166); no link vouches for another one. */
 export function sendCodeToPs5(
   target: Ps5Target | null,
   code: string,
   password: string,
-  o: HandoffOptions & { cc?: string } = {},
+  o: HandoffOptions & { cc?: string; trusted?: string } = {},
 ): Promise<HandoffResult> {
   const c = roomCodeOf(code);
-  if (!target || !c || target.hub.toLowerCase() !== DEFAULT_HUB) return Promise.resolve("hint");
+  if (!target || !c || !(isOfficialHubHost(target.hub) || sameHubHost(target.hub, o.trusted))) return Promise.resolve("hint");
   // An app from before codes can't read one: it answers `why: "link"`.
   return handoff(target, { code: { code: c, ...(password ? { password } : {}), ...(target.t ? { t: target.t } : {}) } }, o, true, o.cc);
 }
@@ -349,7 +350,9 @@ export async function sendByConsoleCode(
   if (f.kind === "none") return "stale";
   if (f.kind === "busy") return "busy";
   if (f.kind !== "found") return "unreachable";
-  if ("roomCode" in what) return sendCodeToPs5({ ...f.target, hub: DEFAULT_HUB }, what.roomCode, password, { ...o, cc });
+  // The console was found on `hub`, the hub its waiting room is on: the code goes there, where the
+  // console looks it up too (a self-hosted page's own hub, #1166, or the app's).
+  if ("roomCode" in what) return sendCodeToPs5(f.target, what.roomCode, password, { ...o, cc, trusted: hub });
   return handoff(f.target, inviteData(what.invite, "", undefined, password), o, false, cc);
 }
 

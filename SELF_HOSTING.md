@@ -7,7 +7,9 @@ picture, the sound or the controls, and the link pins the engine's certificate, 
 listen in. There is no relay server.
 
 By default the pages are `https://ps5upload.phantomptr.com/` and the hub is
-`wss://hub.phantomptr.com/ws`. You don't need to change anything. Host them yourself only if you
+`wss://hub.phantomptr.com/ws`. The same official hub also answers at
+`wss://ps5hub.phantomptr.com/ws`: links and invites naming either name work the same. You don't
+need to change anything. Host them yourself only if you
 want invites to go through your own name.
 
 **The engine API has no password. Never put it on the internet.** Only the hub (below) may be
@@ -22,8 +24,8 @@ For your own Tailscale control and relay server, see
    reverse proxy and HTTPS): one public name, such as `play.example.com`, serves the hub and the
    pages. See [The built-in hub](#the-built-in-hub).
 2. **The standalone hub** ([engine/crates/ps5upload-hub](engine/crates/ps5upload-hub/deploy/README.md))
-   on any small server, with the guest pages (`site/join/`, `site/pad/`, `site/share/` of the same
-   release) on any HTTPS web host. Then point the engine at both, in Settings › Play Room ›
+   on any small server, with the guest pages (`site/join/`, `site/pad/`, `site/share/`, and
+   `site/rooms/` with `site/app-icon/` for the Rooms page, of the same release) on any HTTPS web host. Then point the engine at both, in Settings › Play Room ›
    Advanced or with `PS5UPLOAD_HUB_URL` and `PS5UPLOAD_PAGE_BASE`. The hub only accepts browsers
    from the origins in `HUB_ALLOWED_ORIGINS`; setting it replaces the list, so name all of them:
    your pages' origin and the app's (`tauri://localhost,http://tauri.localhost,https://tauri.localhost`).
@@ -34,7 +36,8 @@ Settings warns when the pages are yours and the hub is still the default one.
 ## The built-in hub
 
 Off unless you turn it on. It listens apart from the engine API and serves only `/ws` (the hub),
-`/join/`, `/pad/`, `/share/` (the pages of the engine's own version) and `/health`. Every other
+`/join/`, `/pad/`, `/share/`, `/rooms/` (the pages of the engine's own version), the hub's room
+list and lookups (`/rooms`, `/rooms/find` and the like) and `/health`. Every other
 path, the engine API included, answers 404.
 
 | Variable | What it does |
@@ -126,11 +129,54 @@ With the standalone hub and the pages on another web host, put a `hub.json` besi
 
 Without that file the page shows no code box; full invite links work either way.
 
+### The Rooms page on your own address
+
+`https://play.example.com/rooms/` lists the public rooms on your hub, as the website's Rooms page
+does for the public hub, and opens them on your own join page. Your bare join page links to it.
+It asks the hub named by `rooms/hub.json` beside it: the built-in hub serves that file itself. With
+the standalone hub, copy `site/rooms/` and `site/app-icon/` next to `site/join/`, and put the same
+`hub.json` in `rooms/`. Rooms on your hub are not on the website's list, and the website's are not
+on yours.
+
+### Play on my PS5 / PS4 from your own page
+
+A friend who picks **Play on my PS5 / PS4** on your join page types the code PS5Upload Play shows
+on their console. When the room is on the hub your page's `hub.json` names, the page finds the
+console and sends the room there itself; nothing goes through the website or the public hub. The
+page must be HTTPS (it seals the hand-off to the console).
+
+PS5Upload Play looks for the console and the room on the hub it uses, so the friend's console has
+to use your hub too (see [Your hub in PS5Upload Play](#your-hub-in-ps5upload-play) below).
+Without it, the page can't find the console's code. Scanning the QR code on the TV opens the
+website's page, which only works with the public hub; type the code instead. Pages without a
+`hub.json` (and invites for a room on another hub) hand over to the website as before.
+
+### Your hub in PS5Upload Play
+
+PS5Upload Play keeps a list of hubs in **Settings › Rooms hub**. The PS5Upload hub is always in
+it and can't be removed. To add yours on a console: **Add a hub**, type a name, then its address
+(`https://play.example.com`; the app talks to `wss://play.example.com/ws`). Press ✕ on a hub to
+use it. Rooms, room codes, the phone code on the home screen and the app's own internet way all
+use the hub in use, one at a time; switching takes effect at once, without a restart. △ removes
+a hub you added (the PS5Upload hub is used again if it was the one in use).
+
+- The list is kept in `/data/ps5upload-play/hubs.json` on the console.
+- `/data/ps5upload-play/hub.txt` (one line, `wss://…/ws`) still works: when the app opens, a new
+  address in it is added to the list once and used. Choosing another hub in Settings afterwards
+  sticks; change hub.txt to a new address to make it take over again.
+- An invite whose link names a hub that isn't in the list (for example a room on a friend's hub)
+  never uses it silently: the app asks **Use it this time**, **Save it and use it** or
+  **Cancel**. A hub already in the list is used for that invite without asking. Room codes only
+  go to the hub in use.
+- The hub the PS5Upload engine is set to (Settings › Play Room › Advanced) is not added to the
+  console's list by itself; add it on the console if you want to use it there.
+
 ### Check it
 
 - `curl https://play.example.com/health` prints `ok`.
 - `curl -i https://play.example.com/api/join` answers `404`: the engine API is not there.
 - `curl https://play.example.com/join/hub.json` prints `{"hub":null}`: the join page offers room codes.
+- `https://play.example.com/rooms/` shows your hub's public rooms.
 - In the app, Settings › Play Room › Advanced shows the hub and the guest page address as set
   on the engine's server. A new invite starts with `https://play.example.com/join/`.
 

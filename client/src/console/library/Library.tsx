@@ -7,12 +7,12 @@ import { kindText } from "../files/pkg";
 import { startFolderSize, type ListPage } from "../files/folderSize";
 import { jobEndError, listShares, smbCallErrorText, watchSmbJob, type SmbJob } from "../files/smb";
 import { loadFullImage, loadImage, useLazyImage } from "../games/covers";
-import { assemble, loadInfo, loadSources } from "../games/model";
+import { assemble, installedAddonLabels, loadInfo, loadSources } from "../games/model";
 import { onNavAction } from "../nav";
 import type { SectionContext } from "../sections";
 import { t } from "../strings";
 import { RateLine } from "../ui/rate";
-import { addToQueue, cancelQueued, fetchQueue, installTaken, itemFor, stopsOnConsole, unfinished, useQueue, type Queue } from "../queue/queue";
+import { addToQueue, cancelQueued, dismissQueued, fetchQueue, installTaken, itemFor, stopsOnConsole, unfinished, useQueue, type Queue } from "../queue/queue";
 import { useTitlesReload } from "../sync/titles";
 import { ConsoleStopButton, itemLine } from "../queue/QueueList";
 import { Modal } from "../ui/Modal";
@@ -59,6 +59,7 @@ import {
   filterStorePlatform,
   installPlan,
   mergeStore,
+  onConsole,
   partOffer,
   searchStore,
   setBackportUpdates,
@@ -178,7 +179,8 @@ export interface LibraryViewProps {
   onOpen: (g: GameGroup | null) => void;
   /** Queue these installs, in this order (a game, then its update); asked after the confirm.
    *  `replace`: a full copy over the installed game, which is removed first (#1073). */
-  onInstall: (entries: Entry[], replace?: boolean) => void;
+  /** `rename`: Name on the PS5 for the entry at its `at` (a package on a share, #1140). */
+  onInstall: (entries: Entry[], replace?: boolean, rename?: ShareRename | null) => void;
   /** Installed, Not installed, Updates or all (#1073). */
   show?: ShowFilter;
   onShow?: (show: ShowFilter) => void;
@@ -194,6 +196,10 @@ export interface LibraryViewProps {
   /** The console's queue (#982): each part shows its own item, never another game's. */
   queue: Queue;
   onCancelQueued: (id: number) => void;
+  /** Remove a failed item from the queue, so its old error leaves the part (#1096). */
+  onDismissQueued?: (id: number) => void;
+  /** The open game's installed add-ons, by label (#1096: their rows say Reinstall); null when not read. */
+  addons?: { titleId: string; labels: ReadonlySet<string> } | null;
   /** Show the folder holding `path` in Files (null: Files cannot be opened from here). */
   onShowInFiles: ((path: string) => void) | null;
   /** Library care (R3/R4): what the console uses (null: not known, nothing is offered for removal). */
@@ -262,12 +268,18 @@ function PartRow({
 }) {
   const e = part.entry;
   // A full copy of an installed game (#1073): a higher version replaces it, any other is refused.
-  const offer = partOffer(part, g.titleId ? (p.installed?.get(g.titleId) ?? null) : null);
+  const inst = g.titleId ? (p.installed?.get(g.titleId) ?? null) : null;
+  const offer = partOffer(part, inst);
+  // #1096: this exact package is on the console already (Reinstall), or a newer version is
+  const there = onConsole(part, inst, p.addons && p.addons.titleId === g.titleId ? p.addons.labels : null);
   // A scan or a registration holds the buttons; a copy or install of another game never does (#982).
   const busy = p.task !== null;
   const onShare = e.source !== CONSOLE_SOURCE;
   // This part's own item in the queue (its copy or install), and nobody else's.
-  const item = itemFor(p.queue, e.key);
+  const found = itemFor(p.queue, e.key);
+  // An old failure is not shown once the console has the package (it installed after all, or
+  // again later): it stayed on the card for good, even after reopening the page (#1096).
+  const item = found && found.state === "failed" && there !== null ? null : found;
   const queued = item != null && unfinished(item);
   const copiedTo = item?.kind === "copy" && item.state === "done" && e.kind === "folder" ? item.dest : null;
   const registerPath = !onShare && e.kind === "folder" ? e.path : (copiedTo ?? (p.copied?.key === e.key ? p.copied.path : null));
@@ -296,6 +308,12 @@ function PartRow({
             ) : null}
           </span>
         ) : null}
+        {item && item.state === "failed" && p.onDismissQueued ? (
+          <button type="button" className="cw-focusable cw-button cw-libpart-dismiss" data-action="queue-dismiss" onClick={() => p.onDismissQueued?.(item.id)}>
+            <X aria-hidden />
+            <span>{t("cw_lib_dismiss")}</span>
+          </button>
+        ) : null}
         {item && installTaken(item) && !item.cancel && p.queue.consoleStop !== true ? (
           <span className="cw-libpart-meta cw-dim" data-queue-unstoppable="">
             {t("cw_queue_install_unstoppable")}
@@ -318,19 +336,27 @@ function PartRow({
             className="cw-focusable cw-button is-primary"
             data-nav-default={def()}
             disabled={busy}
-            data-action={offer.kind === "replace" ? "lib-reinstall-part" : "lib-install-part"}
+            data-action={offer.kind === "replace" || offer.kind === "same" || there === "same" ? "lib-reinstall-part" : "lib-install-part"}
             onClick={() =>
               onAskInstall(
                 offer.kind === "replace"
                   ? { entries: [e], replace: { from: offer.from } }
-                  : offer.kind === "installed"
-                    ? { entries: [e], refused: offer.version }
-                    : { entries: [e] },
+                  : offer.kind === "same"
+                    ? { entries: [e], replace: { from: offer.version } }
+                    : offer.kind === "installed"
+                      ? { entries: [e], refused: offer.version }
+                      : { entries: [e] },
               )
             }
           >
             <Download aria-hidden />
-            <span>{offer.kind === "replace" ? t("cw_lib_reinstall_version", { version: offer.to }) : t("cw_lib_install")}</span>
+            <span>
+              {offer.kind === "replace"
+                ? t("cw_lib_reinstall_version", { version: offer.to })
+                : offer.kind === "same" || there === "same"
+                  ? t("cw_pkg_reinstall")
+                  : t("cw_lib_install")}
+            </span>
           </button>
         ) : null}
         {onShare && e.kind !== "pkg" && !queued ? (
@@ -440,6 +466,13 @@ export interface InstallAsk {
   refused?: string | null;
 }
 
+/** Name on the PS5 for a package on a share (#1140): carried by its install, not written to the share. */
+export interface ShareRename {
+  at: string;
+  name: string;
+  all: boolean;
+}
+
 /** The package whose name Install offers to change (#1140): the first fake PS5 package that is not an update. */
 export function nameEntry(entries: readonly Entry[]): Entry | null {
   return entries.find((e) => e.kind === "pkg" && e.fake && e.platform === "ps5" && e.type !== "patch") ?? null;
@@ -454,13 +487,18 @@ export function InstallConfirm({
   onCancel,
 }: {
   ask: InstallAsk;
-  onInstall: (entries: Entry[], replace: boolean) => void;
+  onInstall: (entries: Entry[], replace: boolean, rename?: ShareRename | null) => void;
   onCancel: () => void;
 }) {
   const named = nameEntry(ask.entries);
   const field = usePkgName(named?.at ?? null, failText);
   const first = ask.entries[0];
-  const go = () => onInstall(ask.entries, !!ask.replace);
+  // without the name change: nothing carried; with it, a share's package carries its name to the queue
+  const plain = () => onInstall(ask.entries, !!ask.replace);
+  const go = () => {
+    const r = named && field.shareRename ? { at: named.at, ...field.shareRename } : null;
+    onInstall(ask.entries, !!ask.replace, r);
+  };
   return (
     <ConfirmDialog
       title={ask.replace ? t("cw_pkg_reinstall_title", { name: displayName(first) }) : t("cw_lib_confirm_title")}
@@ -469,7 +507,7 @@ export function InstallConfirm({
       danger={!!ask.replace}
       busy={field.state.busy || (named != null && field.blocker != null)}
       altLabel={named && field.state.error && !field.state.busy ? t("cw_pkg_name_install_anyway") : undefined}
-      onAlt={go}
+      onAlt={plain}
       onConfirm={() => {
         void field.apply().then((ok) => {
           if (ok) go();
@@ -685,8 +723,8 @@ function Detail({ g, p }: { g: GameGroup; p: LibraryViewProps }) {
       {confirm ? (
         <InstallConfirm
           ask={confirm}
-          onInstall={(entries, replace) => {
-            p.onInstall(entries, replace);
+          onInstall={(entries, replace, rename) => {
+            p.onInstall(entries, replace, rename);
             setConfirm(null);
           }}
           onCancel={() => setConfirm(null)}
@@ -1159,12 +1197,14 @@ export function useLibrarySnapshot(): { sources: LibSource[]; scans: ReadonlyMap
  * the queue runs strictly in order). Each runs when the ones before it are done, with the page
  * open or not. One on a share is installed straight from the share by the helper.
  */
-async function install(entries: readonly Entry[], replace = false): Promise<void> {
+async function install(entries: readonly Entry[], replace = false, rename: ShareRename | null = null): Promise<void> {
   const names: string[] = [];
   try {
     for (const e of entries) {
       const name = displayName(e);
-      await addToQueue({ kind: "install", src: e.at, name, key: e.key, ...(replace ? { replace: true } : {}) });
+      // Name on the PS5 for a package on a share (#1140): it installs with this name
+      const named = rename && rename.at === e.at ? { rename: rename.name, ...(rename.all ? { rename_all: true } : {}) } : {};
+      await addToQueue({ kind: "install", src: e.at, name, key: e.key, ...(replace ? { replace: true } : {}), ...named });
       names.push(name);
     }
     patch({ message: { tone: "info", text: t("cw_queue_added", { name: names.join(", ") }) } });
@@ -1302,6 +1342,9 @@ export function Library({
   const [drives, setDrives] = useState<Volume[] | null>(null);
   const [volumes, setVolumes] = useState<Volume[] | null>(null);
   const [bound, setBound] = useState<Bound | null>(null);
+  // The open game's installed add-ons (#1096), by title id so another game's never show.
+  const [addons, setAddons] = useState<{ titleId: string; labels: Set<string> } | null>(null);
+  const openTitle = useRef("");
   const live = useRef(true);
   const root = useRef<HTMLDivElement>(null);
   const stopCount = useRef<(() => void) | null>(null);
@@ -1362,24 +1405,36 @@ export function Library({
     );
   }, []);
 
+  const readAddons = useCallback((titleId: string) => {
+    if (!titleId) return;
+    void installedAddonLabels(titleId).then((labels) => {
+      if (live.current && openTitle.current === titleId) setAddons({ titleId, labels });
+    });
+  }, []);
+
   const openGame = useCallback((g: GameGroup | null) => {
     stopCount.current?.();
     stopCount.current = null;
     setOpen(g ? g.key : null);
+    openTitle.current = g?.titleId ?? "";
     if (!g) return;
     stopCount.current = countFolders(g);
     if (g.titleId) void loadInstalledVersion(g.titleId);
+    if (g.dlc) readAddons(g.titleId);
     // the drives (copy, mount, unpack), every volume (what is mounted) and what the console uses (R3)
     setDrives(null);
     readVolumes();
     void loadBound().then((b) => live.current && setBound(b));
-  }, [readVolumes]);
+  }, [readVolumes, readAddons]);
 
 
   const showInFiles = ctx?.canOpen("files") ? (path: string) => ctx.openSection("files", { path }) : null;
   const { queue, loaded: queueLoaded } = useQueue();
   // The "Installed" tags follow installs that end while the section is open (#1017).
-  useTitlesReload(() => void loadInstalledIds(), queue, queueLoaded);
+  useTitlesReload(() => {
+    void loadInstalledIds();
+    readAddons(openTitle.current);
+  }, queue, queueLoaded);
   // Another device's install on this console (its install lock), so its game's card says Installing.
   const { jobs } = useJobs();
   const installLock = jobs.find((j) => j.lock)?.name ?? null;
@@ -1411,7 +1466,7 @@ export function Library({
           stopAsked = true;
         }}
         onOpen={openGame}
-        onInstall={(e, replace) => void install(e, replace)}
+        onInstall={(e, replace, rename) => void install(e, replace, rename)}
         show={view.show}
         onShow={(show) => changeView({ show })}
         backportUpdates={view.backportUpdates}
@@ -1432,6 +1487,8 @@ export function Library({
             }),
           )
         }
+        onDismissQueued={(id) => void dismissQueued(id).catch((err: unknown) => patch({ message: { tone: "error", text: failText(err) || String(err) } }))}
+        addons={addons}
         onShowInFiles={showInFiles}
         bound={bound}
         volumes={volumes}

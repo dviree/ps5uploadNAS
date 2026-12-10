@@ -22,6 +22,8 @@ import {
 import { RenameFromTitleDialog } from "./RenameFromTitleDialog";
 import { hiddenName, nameOverLimit, shownName } from "../../lib/nameFormats";
 import {
+  isConsolePayloadName,
+  isHelperPayloadName,
   RowActionButtons,
   RowActionsMenu,
   RowActionsTrigger,
@@ -124,6 +126,8 @@ import {
 } from "./fsGuards";
 import { pickSaveDest as saveDialog } from "../../lib/pickSaveDest";
 import { isTauriEnv } from "../../lib/tauriEnv";
+import { browserDownloadUrl } from "../../lib/browserDownload";
+import { consoleFileGetUrl } from "../../api/consoleFiles";
 import { isIOS, isWindows } from "../../lib/platform";
 import {
   PageHeader,
@@ -307,6 +311,7 @@ import NotificationInbox from "../../layout/NotificationInbox";
 import { createLongPress } from "../../lib/longPress";
 import { backUpTarget, filesBackStep, folderTitle, revealAboveKeyboard } from "./phoneFiles";
 import { FilesColumn, PhoneFolderRow, PhoneSelectionActions, PhoneSelectionRow, PhoneStagedBar } from "./PhoneBars";
+import { driveLabel, namedDriveOf } from "../../lib/driveNames";
 
 function parent(p: string): string {
   if (p === "/" || p === "") return "/";
@@ -348,6 +353,8 @@ export function loadPayloadErrorText(tr: (key: string, vars?: Record<string, str
     return tr("fs_load_payload_err_not_elf", undefined, "This file is not an ELF payload.");
   if (/payload_too_large/.test(msg))
     return tr("fs_load_payload_err_too_large", undefined, "This file is too large to be a payload (over 64 MiB).");
+  if (/tailnet_away/.test(msg))
+    return tr("payload_refused_tailnet", undefined, "This PS5 is reached through Tailscale right now, which doesn't carry payloads. Send it from the PS5's home network.");
   if (/loader_unreachable/.test(msg))
     return tr("fs_load_payload_err_loader", undefined, "The PS5's payload loader (port 9021) did not answer. Load the ELF loader again, then try again.");
   return msg;
@@ -1200,9 +1207,25 @@ export default function FileSystemScreen() {
     );
   };
 
-  const runLoadPayload = async (entry: DirEntry) => {
-    if (!host) return;
-    const fullPath = joinPath(path, entry.name);
+  // Load payload, from its row button, its menu or a double-click (#1173): `onHost` is this
+  // console, or another one shown in the second pane.
+  const runLoadPayload = async (entry: { name: string }, onHost = host, fullPath = joinPath(path, entry.name)) => {
+    if (!onHost) return;
+    // The helper is never sent as a plain payload (the engine refuses it by its bytes too).
+    if (isHelperPayloadName(entry.name)) {
+      pushNotification(
+        "error",
+        tr("fs_load_payload_failed", { name: entry.name }, `Could not load ${entry.name}`),
+        {
+          body: tr(
+            "fs_load_payload_err_helper",
+            undefined,
+            "This is a ps5upload helper. Use Connection to send or update the helper.",
+          ),
+        },
+      );
+      return;
+    }
     const ok = await confirmDialog({
       title: tr(
         "fs_load_payload_confirm_title",
@@ -1219,7 +1242,7 @@ export default function FileSystemScreen() {
     if (!ok) return;
     setLoadingPayloadName(entry.name);
     try {
-      await loadConsolePayload(host, fullPath);
+      await loadConsolePayload(onHost, fullPath);
       pushNotification(
         "success",
         tr(
@@ -1263,12 +1286,23 @@ export default function FileSystemScreen() {
     return !!why;
   };
 
+  /** "On Backup HDD (/mnt/usb0)." ahead of a delete question, when the drive holding `dir` has a
+   *  name (#1161): which of two look-alike drives the files are on. Nothing for an unnamed one. */
+  const onDriveLine = async (dir: string): Promise<string> => {
+    // Read the drives again (or use a read from the last 2 s): a drive swapped on the same
+    // mount point must never be named in a delete question. A failed read names no drive.
+    const fresh = host ? await refreshVolumes(host, { maxAgeMs: 2000 }) : null;
+    const drive = fresh ? namedDriveOf(dir, fresh) : null;
+    return drive ? `${tr("fs_delete_on_drive", { drive }, "On {drive}.")}\n\n` : "";
+  };
+
   const runDelete = async (name: string) => {
     if (await refusedByLease([joinPath(path, name)])) return;
     const kraken = await krakenWarning([name]);
     const ok = await confirmDialog({
       title: tr("fs_delete_confirm_title", { name }, `Delete "${name}"?`),
       message:
+        (await onDriveLine(path)) +
         tr(
           "fs_delete_confirm_body",
           undefined,
@@ -1890,6 +1924,7 @@ export default function FileSystemScreen() {
         `Delete ${names.length} item${names.length === 1 ? "" : "s"}?`,
       ),
       message:
+        (await onDriveLine(path)) +
         tr(
           "fs_bulk_delete_confirm_body",
           { path },
@@ -2534,6 +2569,8 @@ export default function FileSystemScreen() {
 
   const openEntry = (e: DirEntry) => {
     if (e.kind === "dir") setPath(joinPath(path, e.name));
+    // A payload on the PS5 offers to run it (#1173), asking first.
+    else if ((e.kind === "file" || e.kind === "link") && host && isConsolePayloadName(e.name)) void runLoadPayload(e);
     else viewEntry(e);
   };
   const startRename = (name: string) => {
@@ -3419,6 +3456,12 @@ export default function FileSystemScreen() {
       fsType: volumes?.find((v) => v.path === currentVolumePath)?.fs_type,
     });
   };
+  /** The web UI: the browser saves a console file on the device it runs on (its own download,
+   *  with progress and resume there; the engine streams the file from the console). */
+  const downloadToDevice = (name: string) => {
+    if (!host) return;
+    browserDownloadUrl(consoleFileGetUrl(host, joinPath(path, name)), name);
+  };
   const rowActionsCtx: RowActionsContext = {
     tr,
     desktopApp: isTauriEnv(),
@@ -3431,6 +3474,7 @@ export default function FileSystemScreen() {
     properties: openProperties,
     viewable: viewableEntry,
     download: (e, asZip) => void runDownload(e, asZip),
+    downloadToDevice: isTauriEnv() ? undefined : (e) => downloadToDevice(e.name),
     renameFromTitle: (e) => setTitleRename({ name: e.name, folder: e.kind === "dir" }),
     toggleHidden: (e) =>
       void runRename(e.name, e.name.startsWith(".") ? shownName(e.name) : hiddenName(e.name)),
@@ -3747,6 +3791,7 @@ export default function FileSystemScreen() {
     upload: (paths, known) => addPicked(paths, undefined, known),
     clearSelection: () => setSelected(new Set()),
     refresh: () => void refresh(),
+    runPayload: (onHost, fullPath, name) => void runLoadPayload({ name }, onHost, fullPath),
   };
 
   return (
@@ -3823,6 +3868,15 @@ export default function FileSystemScreen() {
               label: tr("fs_menu_open", undefined, "Open"),
               run: () => openEntry(menuEntry),
             },
+            ...(!isTauriEnv() && menuEntry.kind !== "dir"
+              ? [
+                  {
+                    icon: Download,
+                    label: tr("fs_menu_download", undefined, "Download"),
+                    run: () => downloadToDevice(menuEntry.name),
+                  },
+                ]
+              : []),
             {
               icon: Download,
               // In the web UI the destination is the server's disk, not the computer in front of you.
@@ -4369,7 +4423,7 @@ export default function FileSystemScreen() {
                     onClick={() => setPath(v.path)}
                     // A path and a size: left to right in every language ("250 GiB", not "GiB 250").
                     dir="ltr"
-                    title={`${v.path} · ${formatBytes(v.free_bytes)} ${tr("fs_free", "free")}`}
+                    title={`${driveLabel(v)} · ${formatBytes(v.free_bytes)} ${tr("fs_free", "free")}`}
                     aria-current={active ? "true" : undefined}
                     // Exactly ONE thing is highlighted: the drive you are
                     // currently in. Nothing else competes for that meaning.
@@ -4394,6 +4448,8 @@ export default function FileSystemScreen() {
                           : "text-[var(--color-muted)]"
                       }
                     />
+                    {/* The user's name for the drive (#1161) before its path. */}
+                    {v.drive_name && <span className="font-sans font-medium">{v.drive_name}</span>}
                     {v.path}
                     <span className="opacity-60">
                       · {formatBytes(v.free_bytes)}

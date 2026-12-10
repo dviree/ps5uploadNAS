@@ -154,6 +154,10 @@ pub(crate) struct Book {
     /// console (two PS5s that swapped DHCP addresses) gets nothing unasked.
     #[serde(default)]
     pub host_id: Option<String>,
+    /// nexHEN's package installer has answered on this console: a send waits for it while it
+    /// starts (`ps5upload_core::nexhen`), across engine restarts too.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub nexhen: bool,
 }
 
 fn now_ms() -> u64 {
@@ -417,6 +421,18 @@ fn with_book<T>(host: &str, f: impl FnOnce(&mut Book) -> (T, bool)) -> T {
     out
 }
 
+/// Keep the console's record of nexHEN in step with what the send learned: set when its installer
+/// answered, cleared when a wait for it ended without it or its sighting expired.
+fn sync_nexhen_record(console: &str) {
+    let now = ps5upload_core::nexhen::seen(console);
+    if book_of(console).nexhen != now {
+        with_book(console, |b| {
+            b.nexhen = now;
+            ((), true)
+        });
+    }
+}
+
 /// A copy of a console's record (the status route, tests).
 pub(crate) fn book_of(host: &str) -> Book {
     books()
@@ -521,6 +537,39 @@ pub(crate) fn early_refusal(
     None
 }
 
+/// The engine's install state, for the sends this engine starts by itself (PS5Upload Play's host
+/// intent, host_helper.rs); set once at start-up. Unset (a test, a tool): those sends do not go.
+static INSTALLS: OnceLock<PkgInstallStateHandle> = OnceLock::new();
+
+/// Start-up: the install state the gate checks for the sends the engine starts itself.
+pub(crate) fn set_installs(installs: PkgInstallStateHandle) {
+    let _ = INSTALLS.set(installs);
+}
+
+/// The install state set at start-up (None before, or in a test that set none).
+pub(crate) fn installs() -> Option<PkgInstallStateHandle> {
+    INSTALLS.get().cloned()
+}
+
+/// Sends the helper this engine carries to `host` through the gate, stamped with this engine's
+/// AVA1 trust (`ava1_api::stamped_helper`): what `POST /api/pkg/payload-restore` sends. Blocking.
+pub(crate) fn send_bundled_helper(
+    installs: &PkgInstallStateHandle,
+    host: &str,
+    opts: &SendOpts,
+) -> Result<SentPayload, GateError> {
+    let image = crate::bundled_payload::image_bytes(crate::bundled_payload::Image::Payload)
+        .map_err(GateError::Failed)?;
+    send_helper(
+        installs,
+        host,
+        "ps5upload.elf",
+        &image,
+        opts,
+        &mut |b: &mut Vec<u8>| *b = crate::ava1_api::stamped_helper(b),
+    )
+}
+
 /// Sends `image` (a helper) to `host`'s loader through the gate. Blocking.
 ///
 /// `stamp` writes this engine's AVA1 trust into the image (`ava1_api::stamped_helper`).
@@ -621,7 +670,14 @@ pub(crate) fn send_helper_on(
     } else {
         Evict::IfIdle
     };
+    // nexHEN, when it ran here, is waited for inside the send (`nexhen::settle_*`): it is
+    // remembered across engine restarts in the console's record, and forgotten (here and in the
+    // record) once a wait for it ends without it answering, or its sighting is old.
+    if book_of(&console).nexhen {
+        ps5upload_core::nexhen::note_seen_from_record(&console);
+    }
     let sent = pl::send_payload_image_with(&console, loader_port, label, image, stamp, evict);
+    sync_nexhen_record(&console);
     let went = matches!(&sent, Ok(_) | Err(SendFailure::Broke(_)));
     if went {
         in_flight.reached_console(!matches!(&sent, Ok(s) if s.via_payload_manager));
@@ -689,6 +745,30 @@ mod tests {
             mode: Some("auto".into()),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn the_record_of_nexhen_follows_what_the_send_learned() {
+        let host = "nexhen-record.invalid";
+        with_book(host, |b| {
+            b.nexhen = true;
+            ((), false)
+        });
+        // A new engine run takes the record in once.
+        ps5upload_core::nexhen::note_seen_from_record(host);
+        sync_nexhen_record(host);
+        assert!(book_of(host).nexhen);
+        // A wait for it ended without it answering: forgotten here and in the record.
+        ps5upload_core::nexhen::forget(host);
+        sync_nexhen_record(host);
+        assert!(!book_of(host).nexhen);
+        // Its installer answering marks it again.
+        ps5upload_core::nexhen::note_seen(host);
+        sync_nexhen_record(host);
+        assert!(book_of(host).nexhen);
+        let mut map = books();
+        map.remove(&crate::helper_stop::console_key(host));
+        save(&map);
     }
 
     #[test]

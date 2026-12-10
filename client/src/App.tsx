@@ -570,11 +570,9 @@ function AppRoutes({ location }: { location: Location }) {
         <Route
           path="/shell"
           element={
-            <NativeOnlyRoute>
-              <Suspense fallback={<ScreenLoader />}>
-                <ShellScreen />
-              </Suspense>
-            </NativeOnlyRoute>
+            <Suspense fallback={<ScreenLoader />}>
+              <ShellScreen />
+            </Suspense>
           }
         />
         <Route path="/disk-usage" element={<Navigate to="/files?view=space&path=/user" replace />} />
