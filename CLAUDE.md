@@ -14,9 +14,29 @@ LZ4 game folders automatically. Preserve original games during every conversion.
 - When a task is complete, update all three in the same commit as the change: the snapshot if
   the shape changed, the backlog's `>RESUME HERE` always, and this file for new rules. Keep the
   user's network addresses, paths and ids out of them.
+- Scoping new architecture (`/plan`): write the finished plan into BACKLOG.md as steps, so a
+  later session (or a cheaper model) can carry it out from `>RESUME HERE`.
+- In long sessions, suggest `/compact` once the memory files are up to date.
 - Reply in Swedish when the user writes Swedish. End every reply with a "🌱 Trail: …" line
   saying which trail commands ran, and say plainly when something was read without Trail
   (workflow YAML, scripts and upstream's version via git are not in Trail's map).
+
+## "Uppdatera" (Update): the recipe
+
+A plain "Uppdatera" means an upstream merge, not a Forge or ampr-emu-ng bump (those need the
+owner's OK each time):
+
+1. `git fetch upstream main` (remote `phantomptr/ps5upload`), `git merge --no-ff upstream/main`.
+2. Conflicts: keep the Zstd-only refusal (`ZSTD_ONLY` in fpkg_api.rs and ImageOptions.tsx,
+   `packKind = "zstd"`), the NAS converter port 19124, the fork's README and pkg/LZ4 folder
+   prefs; regenerate `openapi.json` (`cargo run -p ps5upload-apidoc`) instead of merging it.
+3. Check every workflow `on:` block (only docker-engine.yml may have push/pull_request) and
+   that `third_party/ava1` matches upstream's pointer.
+4. Regenerate i18n (`scripts/i18n-coverage.mjs --update-allowlist`,
+   `scripts/i18n-source-hashes.mjs --update`, `scripts/rtl-logical-classes.mjs`), then tsc,
+   eslint, vitest and the engine's api_surface/lz4/fpkg_api tests.
+5. Push to `main`, watch `docker-engine.yml` until merge and merge-webui pass, then tell the
+   owner to run the NAS update script; note the newest quer3q Forge/ampr-emu-ng tags.
 
 ## GitHub Actions: Docker only
 

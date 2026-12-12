@@ -2,6 +2,9 @@
 
 ## >RESUME HERE
 
+- 2026-12-12: CLAUDE.md tuned on the owner's workflow notes: plans go to BACKLOG, /compact in
+  long sessions, and a fixed "Uppdatera" recipe. Open: Forge 0.6.4 / ampr-emu-ng 0.5.3 wait for
+  the owner's OK.
 - 2026-12-12: merged upstream v13.1.32 (work folder, leave-out languages, payload library,
   phone touchpad). Conflicts kept the Zstd-only refusal in fpkg_api ahead of upstream's
   resume_only block, the fork's pkgDir/lz4Dir prefs beside upstream's workDir, and the
