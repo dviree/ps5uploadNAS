@@ -9,6 +9,7 @@
   phone touchpad). Conflicts kept the Zstd-only refusal in fpkg_api ahead of upstream's
   resume_only block, the fork's pkgDir/lz4Dir prefs beside upstream's workDir, and the
   droppedPaths hand-over (now taken once, like upstream's). 9211 client tests pass.
+  4273433e Docker build green and published.
 - 2026-12-10: merged upstream v13.1.23 (openapi regenerated). PKG Installer fixes (owner):
   Install queues in place (no jump to Upload & Install, row shows "In queue"), every header is
   read before the groups are drawn (no jumping while loading), group names come from the
