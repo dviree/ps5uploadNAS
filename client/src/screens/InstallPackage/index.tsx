@@ -2,6 +2,7 @@ import {
   planStreamSelection,
   type StreamSelectionItem,
 } from "../../lib/streamSelection";
+import { takeHandOver } from "../../lib/convertFirst";
 import { invoke } from "../../lib/invokeLogged";
 import { FpkgNote } from "./FpkgNote";
 import { formatDate, formatDuration } from "../../lib/formatDate";
@@ -14,6 +15,7 @@ import {
 import { isRemotePath } from "../../lib/remotePath";
 import { PackagePanel } from "../../components/PackagePanel";
 import { QueuePanel, queueItemsForHost } from "../Upload/QueuePanel";
+import { UnfinishedUploads } from "../Upload/UnfinishedUploads";
 import { volumeOfPkgPath } from "../../lib/pkgStorage";
 import { useLocation, useNavigate, useSearchParams } from "react-router";
 import { gamePath, hasTitleId } from "../../lib/gamePage";
@@ -833,15 +835,17 @@ export default function InstallPackageScreen({
       sharedLink?: string;
     } | null;
     const dropped = state?.droppedPath;
-    if (dropped) {
+    // Taken once: this runs again each time the screen is shown again, and in another console's
+    // tree when that console is selected here, which started the same install there.
+    if (dropped && takeHandOver(`${location.key}:drop`)) {
       dropRef.current(dropped);
       window.history.replaceState({}, "");
     }
-    if (state?.droppedPaths?.length) {
+    if (state?.droppedPaths?.length && takeHandOver(`${location.key}:drops`)) {
       dropManyRef.current(state.droppedPaths);
       window.history.replaceState({}, "");
     }
-    if (state?.sharedLink) {
+    if (state?.sharedLink && takeHandOver(`${location.key}:link`)) {
       setLinkPrefill({ url: state.sharedLink, key: location.key });
       window.history.replaceState({}, "");
     }
@@ -2024,6 +2028,8 @@ export default function InstallPackageScreen({
           </FoldSection>
         )}
         <QueuePanel host={hostReady ? host : undefined} />
+        {/* Uploads that stopped part-way and left the queue: by the queue they came from. */}
+        <UnfinishedUploads host={hostReady ? host : undefined} />
         {helperUp && (
           <FoldSection
             id="send-on-ps5"

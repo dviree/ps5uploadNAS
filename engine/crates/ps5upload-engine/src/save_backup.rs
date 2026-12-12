@@ -2219,6 +2219,12 @@ pub(crate) fn save_folder_ok(save_path: &str, title_id: &str) -> Result<(), Stri
     Ok(())
 }
 
+/// The user a console save folder belongs to (`/user/home/<hex>/…`); None for an emulator's.
+fn folder_user(save_path: &str) -> Option<u32> {
+    let user = save_path.strip_prefix("/user/home/")?.split('/').next()?;
+    u32::from_str_radix(user, 16).ok()
+}
+
 /// The app that writes a save folder, which must be closed while it is restored.
 #[derive(Debug, PartialEq)]
 pub(crate) struct Writer<'a> {
@@ -2251,6 +2257,13 @@ pub(crate) fn save_writer<'a>(
     };
     if !fits {
         return Err(format!("{save_path} is not the save folder of {title_id}"));
+    }
+    // The zip's user is checked against `user_id`, so the folder must be that user's: one
+    // user's save put into another's folder does not load, and theirs is gone.
+    if folder_user(save_path).is_some_and(|u| u != user_id) {
+        return Err(format!(
+            "{save_path} is not user {user_id:08x}'s save folder"
+        ));
     }
     Ok(if let Some(p) = ps2 {
         Writer {
@@ -2740,6 +2753,11 @@ fn import_ps4(
     if !plain(title_id) || !is_ps4_save_path(save_path, title_id) {
         return Err(format!(
             "{save_path} is not a PS4 save folder of {title_id} on the PS5"
+        ));
+    }
+    if folder_user(save_path) != Some(user_id) {
+        return Err(format!(
+            "{save_path} is not user {user_id:08x}'s save folder"
         ));
     }
     let names: Vec<(String, bool)> = std::fs::read_dir(src)
@@ -4014,17 +4032,17 @@ mod tests {
             zip_folder_noted(&tmp, "PPSA01234", &z, &backup_note(console, None)).unwrap();
             z
         };
-        let here = made("a.zip", Some("D4F7D5D36123"));
-        assert_eq!(backup_console(&here).as_deref(), Some("D4F7D5D36123"));
-        assert!(same_console(&here, Some("d4f7d5d36123")).is_ok());
+        let here = made("a.zip", Some("A0B1C2D3E4F5"));
+        assert_eq!(backup_console(&here).as_deref(), Some("A0B1C2D3E4F5"));
+        assert!(same_console(&here, Some("a0b1c2d3e4f5")).is_ok());
         assert!(same_console(&here, None).is_ok());
         assert_eq!(
-            same_console(&here, Some("5C843CA8AE72")).unwrap_err(),
+            same_console(&here, Some("F5E4D3C2B1A0")).unwrap_err(),
             OTHER_CONSOLE_ERROR
         );
         let old = made("b.zip", None);
         assert_eq!(backup_console(&old), None);
-        assert!(same_console(&old, Some("5C843CA8AE72")).is_ok());
+        assert!(same_console(&old, Some("F5E4D3C2B1A0")).is_ok());
         let _ = cleanup_temp_dir(&tmp.to_string_lossy());
     }
 
@@ -4868,6 +4886,13 @@ mod tests {
         // into the states' folder (or the other way), or anything else of the emulator's: refused.
         for (path, title, user) in [
             ("/user/home/1/savedata_prospero/PPSA01234", "PPSA05678", 1),
+            // Another user's folder: the zip is checked against the user, not the folder.
+            ("/user/home/2/savedata_prospero/PPSA01234", "PPSA01234", 1),
+            (
+                "/user/home/10000001/savedata/CUSA01234",
+                "CUSA01234",
+                0x1000_0000,
+            ),
             ("/data/PCSX2/memcards", "PPSA99249", 0),
             ("/data/crux2/memcards", "PPSA01234", 0),
             ("/data/crux2/memcards", "PPSA99249", 1),

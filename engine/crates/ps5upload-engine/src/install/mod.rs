@@ -1445,6 +1445,20 @@ pub struct InstallOptions {
     /// this console's transfers. `PS5UPLOAD_USB_STREAM_INSTALL=0` turns it off whatever this says.
     #[serde(default)]
     pub usb_relay: Option<bool>,
+    /// For a package on a saved server: the name it installs with (Name on the PS5). The package
+    /// is served with it; the file on the server is not changed. A name that can't be given
+    /// (`rename_error` in the status) leaves the package's own.
+    #[serde(default)]
+    pub rename: Option<RenameOption>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct RenameOption {
+    /// At most 127 bytes of UTF-8.
+    pub name: String,
+    /// Every language's name, not only those that hold the default one.
+    #[serde(default)]
+    pub all_languages: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -2023,6 +2037,38 @@ async fn run_install(state: PkgInstallStateHandle, job: String, mut req: Install
             );
             remote_title = Some(h.title.clone()).filter(|t| !t.trim().is_empty());
             known_header = Some(h.clone());
+            let mut opened = opened;
+            if let Some(r) = req.options.rename.clone().filter(|r| !r.name.is_empty()) {
+                let (inner, size) = (opened.0.clone(), opened.1);
+                let renamed = unless_stopped(
+                    &state,
+                    &job,
+                    tokio::task::spawn_blocking(move || {
+                        crate::pkg_install::RemotePkg::renamed(
+                            inner,
+                            size,
+                            &r.name,
+                            r.all_languages,
+                        )
+                    }),
+                )
+                .await;
+                match renamed {
+                    Some(Ok(Ok((pkg, fingerprint)))) => {
+                        opened.0 = std::sync::Arc::new(pkg);
+                        opened.3 = fingerprint;
+                    }
+                    Some(Ok(Err(why))) => {
+                        crate::log_at!(
+                            Warn,
+                            "install",
+                            "{tag}: installing with the package's own name: {why}"
+                        );
+                        state.jobs.update(&job, |s| s.rename_error = Some(why));
+                    }
+                    _ => {}
+                }
+            }
             remote_opened = Some((remote, opened));
         }
     }
@@ -4259,7 +4305,7 @@ mod tests {
     #[test]
     fn a_link_in_stream_mode_goes_through_this_engine() {
         let mut req: InstallRequest = serde_json::from_str(
-            r#"{"addr":"192.168.86.99","source":{"url":"https://example.invalid/releases/download/v13.0.21/PS5Upload-Play-PS5-FAKE99261-13.0.21.pkg"},"mode":"stream","display_name":"PS5Upload Play 13.0.21"}"#,
+            r#"{"addr":"192.168.1.99","source":{"url":"https://example.invalid/releases/download/v13.0.21/PS5Upload-Play-PS5-FAKE99261-13.0.21.pkg"},"mode":"stream","display_name":"PS5Upload Play 13.0.21"}"#,
         )
         .expect("parse");
         assert!(!req.options.proxy_link);

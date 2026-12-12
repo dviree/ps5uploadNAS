@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { friendsConfirmed } from "../../lib/friendsGuard";
+import { askBeforeStop } from "../../lib/rpStopConfirm";
 import { useNavigate } from "react-router";
 import {
   BarChart3,
@@ -112,7 +113,7 @@ import { mouseMoved } from "../../lib/gameControls";
 import { captureDelta, engage, isCaptured, releaseCapture, requestCapture, subscribeCapture } from "../../lib/pointerCapture";
 import { padTouchpadBusy } from "../../lib/padTouchpad";
 import { installCaptureSafety } from "../../lib/captureSafety";
-import { kbmBlockText, kbmModeLabel, useNativeKbm } from "./useNativeKbm";
+import { kbmBlockText, kbmModeLabel, kbmProblemText, useNativeKbm } from "./useNativeKbm";
 import { kbmBlockReason, kbmButtonView, type KbmMode } from "../../lib/kbmInput";
 import { shortcutLabel } from "../../lib/kbmShortcuts";
 import { keysFor } from "../../lib/remotePlayStream";
@@ -581,6 +582,8 @@ export function StreamPanel({
   const downCaptured = useRef(false);
   const firstClickCaptured = useRef(false);
   const [elsewhere, setElsewhere] = useState<string | null>(null);
+  /** Bumped to read the engine's session again (after a Stop of a stream this page doesn't show). */
+  const [elsewhereLook, setElsewhereLook] = useState(0);
   const stage = useRef<HTMLDivElement>(null);
   const canvasHost = useRef<HTMLDivElement>(null);
   const hideTimer = useRef(0);
@@ -701,6 +704,7 @@ export function StreamPanel({
   }, [running, runningTitles, setControlsTitle]);
   // Native keyboard & mouse (useNativeKbm.ts): the running game's mode routes keys and the mouse.
   const controlsTitle = useGameControlsStore((s) => s.title);
+  const kbmStatus = useKbmStore((s) => s.status);
   const kbm = useNativeKbm({
     stream,
     owner: playing,
@@ -840,7 +844,26 @@ export function StreamPanel({
       live = false;
       window.clearTimeout(timer);
     };
-  }, [streaming]);
+  }, [streaming, elsewhereLook]);
+  /** Stop the stream this page doesn't show. Friends in its Play Room are asked about first (the
+   *  engine keeps the session on a stop without that yes), and the card stays until the engine
+   *  says the session has gone. */
+  const stopElsewhere = async () => {
+    const host = elsewhere;
+    if (!host) return;
+    const ok = await askBeforeStop(host, (n) =>
+      confirm({
+        title: tr("pt_confirm_stop", { n }, `Stopping Play ends the Play Room for ${n} friend(s). Continue?`),
+        confirmLabel: tr("join_confirm_continue", undefined, "Continue"),
+        destructive: true,
+      }),
+    );
+    if (!ok) return;
+    stopEngineSession(host);
+    window.setTimeout(() => {
+      if (endAlive.current) setElsewhereLook((n) => n + 1);
+    }, 1200);
+  };
 
   // Start right after a stop: the PS5 holds its slot for a few seconds. Waited out with a countdown
   // and a Cancel, not an error that asks the player to count.
@@ -1782,6 +1805,10 @@ export function StreamPanel({
             <TouchpadOverlay
               input={kbm.touch}
               speed={prefs.touchpadSpeed}
+              reverseScroll={prefs.touchpadReverseScroll}
+              keyboardOpen={prefs.touchpadKeyboard}
+              onKeyboardOpen={(v) => setPrefs({ touchpadKeyboard: v })}
+              problem={kbmProblemText(tr, kbmStatus)}
               deck={touchLayout === "deck"}
               deckTop={`calc(${PICTURE_TOP} + 56.25vw)`}
               onMenu={touchMenu ? () => setMenuOpen(true) : undefined}
@@ -1920,11 +1947,7 @@ export function StreamPanel({
           // Remote Play on this PS5 that this page doesn't show: the room's first stage offers to
           // stop it (users can't be switched or added during Remote Play).
           streamingHere={togetherStart === "attach"}
-          onStop={() => {
-            if (!elsewhere) return;
-            stopEngineSession(elsewhere);
-            setElsewhere(null);
-          }}
+          onStop={() => void stopElsewhere()}
           playAs={
             <>
               {profile && rpUsers.length > 1 && (
@@ -2146,10 +2169,8 @@ export function StreamPanel({
               )}
               <Button
                 size="sm"
-                onClick={() => {
-                  stopEngineSession(elsewhere);
-                  setElsewhere(null);
-                }}
+                onClick={() => void stopElsewhere()}
+                data-testid="rp-elsewhere-stop"
               >
                 {tr("rp_stop", undefined, "Stop")}
               </Button>

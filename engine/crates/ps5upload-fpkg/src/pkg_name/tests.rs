@@ -537,6 +537,24 @@ fn a_ps4_package_another_writer_made_is_renamed() {
     }
 }
 
+/// The helper changes a PS4 package's name on the console itself (#1170, `payload/src/pkg_name.c`):
+/// its self-test holds the same digest of the same package renamed alike.
+#[test]
+fn the_helper_renames_a_ps4_package_alike() {
+    let dir = TempDir::new("ps4-helper");
+    let pkg = dir.path().join("fixture.pkg");
+    std::fs::write(&pkg, crate::ps4_pkg::tests::fixture("synthetic")).unwrap();
+    apply(&pkg, &plan(&pkg, "Renamed ゲーム", false).unwrap());
+    let digest: String = Sha256::digest(std::fs::read(&pkg).unwrap())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    assert_eq!(
+        digest,
+        "ce803d0ce39e2f6fbfd742adef4bb2a7b6711c3d9e89b0b508e21afae4116096"
+    );
+}
+
 // ─── One name per language (#1024) ──────────────────────────────────────────────────────
 
 /// A `param.json` with four languages, indented; the Traditional Chinese name is written with
@@ -959,4 +977,26 @@ fn a_package_that_can_not_be_renamed_reports_no_room() {
     let names = read(&delta).unwrap();
     assert!(names.refusal.is_some());
     assert_eq!(names.room, None);
+}
+
+#[test]
+fn a_package_read_through_the_patches_has_the_new_name_and_the_file_is_as_it_was() {
+    let t = TempDir::new("reader");
+    let path = ps5_package(t.path(), &pretty_param());
+    let before = std::fs::read(&path).unwrap();
+    let plan = plan_reader(&|| PkgFile::open(&path), "Short", true).unwrap();
+    assert!(!plan.patches.is_empty());
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    // The whole package, read in odd pieces with the patches over each, is the renamed one.
+    let mut served = Vec::new();
+    for at in (0..before.len()).step_by(1009) {
+        let mut piece = before[at..before.len().min(at + 1009)].to_vec();
+        overlay(&mut piece, at as u64, &plan.patches);
+        served.extend(piece);
+    }
+    std::fs::write(&path, &served).unwrap();
+    assert_eq!(read(&path).unwrap().name, "Short");
+    assert!(full_verify(&path).ok());
+    // What can't be renamed says so.
+    assert!(plan_reader(&|| PkgFile::open(&path), "", false).is_err());
 }

@@ -1,5 +1,6 @@
 import BrowserFilePicker from "./BrowserFilePicker";
 import { UploadElsewhereDialog } from "./UploadElsewhereDialog";
+import { canSaveFolder, cleanFolder, readUploadFolders, removeUploadFolder, saveUploadFolder } from "../../lib/uploadFolders";
 import { splitUploadFolder } from "../../lib/uploadDest";
 import { OPEN_FOLD } from "../Send/sendEvents";
 import { consoleAddr } from "../../lib/addr";
@@ -139,6 +140,7 @@ import { streamPackages } from "./streamPackages";
 import { resolveUploadDest } from "../../lib/uploadDest";
 import { QueuePanel } from "./QueuePanel";
 import { UnfinishedUploads } from "./UnfinishedUploads";
+import { addAllToQueue } from "./queueAdds";
 import { RunningEngineJobs } from "../../components/RunningEngineJobs";
 import { BottleneckLine, JobLiveNotes, UnsettledLine } from "./Bottleneck";
 import { WhySlowPanel } from "./WhySlow";
@@ -541,6 +543,14 @@ export default function UploadScreen({
     };
   };
 
+  // Another tab of this browser runs the queue: nothing was added. Said, with what was picked
+  // left as it is (a silent button, or a batch list emptied for nothing, otherwise).
+  const notQueued = () =>
+    pushNotification(
+      "warning",
+      tr("queue_other_tab", undefined, "The queue is running in another tab of this browser. Use that tab to change it."),
+    );
+
   /** Snapshot the current source + destination + options into a queue
    *  item. Captured at click time, so subsequent edits to the form
    *  don't bleed into the queued item. */
@@ -566,7 +576,12 @@ export default function UploadScreen({
           q.resolvedDest === item.resolvedDest,
       );
     if (same) return same.id;
-    return queueAdd(item);
+    const added = addAllToQueue(queueAdd, [item]);
+    if (!added) {
+      notQueued();
+      return null;
+    }
+    return added[0];
   };
 
   /** Queue every part of a multi-part archive set in one click.
@@ -585,6 +600,7 @@ export default function UploadScreen({
     // Nothing chosen yet: never unpack (or send) the set without the user's say.
     if (source?.kind === "archive" && !archiveExtractMode) return;
     const addr = consoleAddr(host);
+    const parts: Parameters<typeof queueAdd>[0][] = [];
     for (const partPath of paths) {
       // Sent as they are, the parts are plain files, each under its own name.
       const { dest } = resolveUploadDest(
@@ -599,7 +615,7 @@ export default function UploadScreen({
           .replace(/[\\/]+$/, "")
           .split(/[\\/]/)
           .pop() ?? partPath;
-      queueAdd({
+      parts.push({
         sourceKind: archiveAsIs ? "file" : "archive",
         sourcePath: partPath,
         displayName,
@@ -615,6 +631,7 @@ export default function UploadScreen({
         registerAfterUpload: false,
       });
     }
+    if (!addAllToQueue(queueAdd, parts)) notQueued();
   };
 
   const [pending, setPending] = useState<null | {
@@ -933,16 +950,12 @@ export default function UploadScreen({
     included.every((r) => r.status !== "inspecting");
   const addBatch = (startNow: boolean, now: number) => {
     if (!batchReady) return;
-    const ids: string[] = [];
-    toAdd.forEach((r, i) => {
-      const item = batchItemFor(
-        r,
-        i === 0,
-        `${r.id}${Math.random().toString(36).slice(2, 6)}`,
-        now,
-      );
-      if (item) ids.push(queueAdd(item));
-    });
+    const items = toAdd
+      .map((r, i) => batchItemFor(r, i === 0, `${r.id}${Math.random().toString(36).slice(2, 6)}`, now))
+      .filter((it): it is NonNullable<typeof it> => !!it);
+    const ids = addAllToQueue(queueAdd, items);
+    // Not added (another tab runs the queue): the list stays, to send from that tab or later.
+    if (!ids) return notQueued();
     batch.clear();
     // Start: the console's queue runs as every add does (#536). "Add to queue" only adds.
     if (startNow && host) queueStartAdded(hostOf(host), ids);
@@ -964,16 +977,11 @@ export default function UploadScreen({
     if (!canStreamBatch || !host) return;
     const pkgs = batchPkgs;
     const rest = batchRest;
-    const ids: string[] = [];
-    rest.forEach((r, i) => {
-      const item = batchItemFor(
-        r,
-        i === 0,
-        `${r.id}${Math.random().toString(36).slice(2, 6)}`,
-        now,
-      );
-      if (item) ids.push(queueAdd(item));
-    });
+    const restItems = rest
+      .map((r, i) => batchItemFor(r, i === 0, `${r.id}${Math.random().toString(36).slice(2, 6)}`, now))
+      .filter((it): it is NonNullable<typeof it> => !!it);
+    const ids = addAllToQueue(queueAdd, restItems);
+    if (!ids) return notQueued();
     batch.clear();
     if (start && ids.length) queueStartAdded(hostOf(host), ids);
     // Games, then updates, then DLC (as Install Package's picker did before 8.7.0), each in the
@@ -1207,6 +1215,8 @@ export default function UploadScreen({
 
       <RunningEngineJobs />
       {!embedded && <QueuePanel host={host?.trim() ? host : undefined} />}
+      {/* Embedded (Upload & Install), the queue and this list are shown once, by Install Package's
+          part of the page (screens/InstallPackage, beside its QueuePanel). */}
       {!embedded && <UnfinishedUploads host={host?.trim() ? host : undefined} />}
     </div>
   );
@@ -4264,6 +4274,9 @@ function DestinationCard({
 }) {
   const tr = useTr();
   const activePreset = DESTINATION_PRESETS.find((p) => p.subpath === subpath);
+  const [ownFolders, setOwnFolders] = useState(readUploadFolders);
+  const folder = cleanFolder(subpath);
+  const canSave = canSaveFolder(subpath, ownFolders, DESTINATION_PRESETS.map((p) => p.subpath));
   // Trust the payload when it answers: it already filters to writable
   // non-placeholder volumes (see the upstream filter where
   // availableVolumes is set). Hardcoded roots are only a placeholder
@@ -4349,6 +4362,40 @@ function DestinationCard({
             </button>
           );
         })}
+        {/* The person's own folders (#986), each with its Remove. */}
+        {ownFolders.map((f) => (
+          <span key={f} className="inline-flex max-w-full items-center" data-testid="upload-own-folder">
+            <button
+              type="button"
+              onClick={() => onChange(volume, f)}
+              title={f}
+              aria-pressed={folder === f}
+              className="chip min-w-0 truncate px-3 py-1 text-xs"
+            >
+              {f}
+            </button>
+            <button
+              type="button"
+              onClick={() => setOwnFolders(removeUploadFolder(f))}
+              title={tr("upload_dest_folder_remove", { folder: f }, "Remove {folder} from your folders")}
+              aria-label={tr("upload_dest_folder_remove", { folder: f }, "Remove {folder} from your folders")}
+              className="chip shrink-0 px-2 py-1 text-xs"
+            >
+              <X size={12} />
+            </button>
+          </span>
+        ))}
+        {canSave && (
+          <button
+            type="button"
+            onClick={() => setOwnFolders(saveUploadFolder(subpath))}
+            className="chip inline-flex items-center gap-1 px-3 py-1 text-xs"
+            data-testid="upload-save-folder"
+          >
+            <Plus size={12} />
+            {tr("upload_dest_folder_save", undefined, "Save this folder")}
+          </button>
+        )}
       </div>
       {/* The hint as text, not only a tooltip: a phone has no hover. */}
       {activePreset && (

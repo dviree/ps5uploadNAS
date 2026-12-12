@@ -542,9 +542,9 @@ dependencies = [
 
 [[package]]
 name = "if-addrs"
-version = "0.15.0"
+version = "0.16.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c0a05c691e1fae256cf7013d99dad472dc52d5543322761f83ec8d47eab40d2b"
+checksum = "66e27d2dfde140aa27f47efd755d684f7149e8144084b1ccca0c09870b1fca05"
 dependencies = [
  "libc",
  "windows-sys 0.61.2",
@@ -873,14 +873,14 @@ dependencies = [
 
 [[package]]
 name = "ps5-dump-forge-patch"
-version = "13.1.22"
+version = "13.1.31"
 dependencies = [
  "crc32fast",
 ]
 
 [[package]]
 name = "ps5-dump-forge-pfs"
-version = "13.1.22"
+version = "13.1.31"
 dependencies = [
  "flate2",
  "ps5-dump-forge-patch",
@@ -889,7 +889,7 @@ dependencies = [
 
 [[package]]
 name = "ps5-dump-forge-ufs2"
-version = "13.1.22"
+version = "13.1.31"
 dependencies = [
  "ps5-dump-forge-patch",
  "ps5upload-fpkg",
@@ -898,7 +898,7 @@ dependencies = [
 
 [[package]]
 name = "ps5-dump-forge-zstd"
-version = "13.1.22"
+version = "13.1.31"
 dependencies = [
  "crc32fast",
  "getrandom 0.4.3",
@@ -909,7 +909,7 @@ dependencies = [
 
 [[package]]
 name = "ps5upload-archive"
-version = "13.1.22"
+version = "13.1.31"
 dependencies = [
  "anyhow",
  "crc32fast",
@@ -919,7 +919,7 @@ dependencies = [
 
 [[package]]
 name = "ps5upload-core"
-version = "13.1.22"
+version = "13.1.31"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -952,7 +952,7 @@ dependencies = [
 
 [[package]]
 name = "ps5upload-fpkg"
-version = "13.1.22"
+version = "13.1.31"
 dependencies = [
  "aes",
  "crc32fast",
@@ -998,7 +998,7 @@ dependencies = [
 
 [[package]]
 name = "ps5upload-pkg"
-version = "13.1.22"
+version = "13.1.31"
 dependencies = [
  "aes",
  "blake3",

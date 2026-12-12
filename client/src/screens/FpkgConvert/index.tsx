@@ -41,7 +41,7 @@ import { useUploadStore } from "../../state/upload";
 import { useUploadSettingsStore } from "../../state/uploadSettings";
 import { DEFAULT_IMAGE_SUBPATH } from "../../lib/imageUpload";
 import { useLocation, useNavigate, useSearchParams } from "react-router";
-import { useTr } from "../../state/lang";
+import { useLangStore, useTr } from "../../state/lang";
 import { pickLocalPath } from "../../state/localPicker";
 import { useTaskStore } from "../../state/tasks";
 import { GameCard } from "./GameCard";
@@ -55,6 +55,7 @@ import { useConnectionsStore } from "../../state/connections";
 import { MakeCard } from "./MakeCard";
 import { mergeRole, Ps4MergePicker, Ps4WholeGameOption, wholeGameOffered } from "./Ps4Merge";
 import { OptionsCard } from "./OptionsCard";
+import { LeaveOutLanguages, pickedNames } from "./LeaveOutLanguages";
 import {
   folderLz4Options,
   folderPackOptions,
@@ -148,6 +149,7 @@ function canLookInside(path: string): boolean {
 /** `headerRight`: Convert Games' tabs (screens/Convert). */
 export default function WorkshopScreen({ headerRight }: { headerRight?: ReactNode } = {}) {
   const tr = useTr();
+  const uiLang = useLangStore((s) => s.lang);
   const [params, setParams] = useSearchParams();
   const inside = params.get("view") === "inside";
   const setInside = (on: boolean) => {
@@ -177,6 +179,8 @@ export default function WorkshopScreen({ headerRight }: { headerRight?: ReactNod
   const setBaseOutputDir = useConvertPrefs((s) => s.setOutputDir);
   const pkgDir = useConvertPrefs((s) => s.pkgDir);
   const setPkgDir = useConvertPrefs((s) => s.setPkgDir);
+  const workDir = useConvertPrefs((s) => s.workDir);
+  const setWorkDir = useConvertPrefs((s) => s.setWorkDir);
   // In the Output folder, or next to each game's own source (remembered).
   const outputPlace = useConvertPrefs((s) => s.outputPlace);
   const setOutputPlace = useConvertPrefs((s) => s.setOutputPlace);
@@ -351,6 +355,8 @@ export default function WorkshopScreen({ headerRight }: { headerRight?: ReactNod
         (build.kind === "image" || build.kind === "folder") && savesToServer(runChoice) ? serverFolder : undefined,
       // Only the game it was ticked for under ③, never the others added with it.
       removeBackport: (removesBackport && src === source.trim()) || undefined,
+      // Likewise the languages picked for it (#1221).
+      leaveOutLanguages: src === source.trim() && leaveOut.length ? leaveOut : undefined,
       // Likewise "the whole game, dumped with its update installed" (a PS4 package only).
       ps4WholeGame: (ps4WholeGame && build.kind === "pkg" && src === source.trim()) || undefined,
       freeArchive: frees || undefined,
@@ -450,6 +456,12 @@ export default function WorkshopScreen({ headerRight }: { headerRight?: ReactNod
   // "Leave out the backport": the choice made for this source only (the one it names); another
   // game starts from its own default (on when this PS5 runs it without the backport).
   const [backportChoice, setBackportChoice] = useState<{ src: string; on: boolean } | null>(null);
+  // "Leave out languages" (#1221): picked for this source only, never remembered, and cleared
+  // when its build starts. `names` is what the run card says while that build runs.
+  const [languageChoice, setLanguageChoice] = useState<{ src: string; codes: string[]; names: string } | null>(
+    null,
+  );
+  const [runLanguages, setRunLanguages] = useState<{ source: string; names: string } | null>(null);
   // "Move the source to the Trash once the output is verified": the one source it was
   // confirmed for, in this window's memory only, and cleared when that conversion starts.
   const [deleteSourceFor, setDeleteSourceFor] = useState<string | null>(null);
@@ -687,6 +699,10 @@ export default function WorkshopScreen({ headerRight }: { headerRight?: ReactNod
     const picked = await pickOutput();
     if (picked) setOutputDir(picked);
   }, [pickOutput, setOutputDir]);
+  const browseWorkDir = useCallback(async () => {
+    const picked = await pickOutput();
+    if (picked) setWorkDir(picked);
+  }, [pickOutput, setWorkDir]);
 
   /** Convert the current game as chosen under ③. */
   const run = () => {
@@ -705,6 +721,7 @@ export default function WorkshopScreen({ headerRight }: { headerRight?: ReactNod
         update,
         ...(toServer ? { toServer } : {}),
         ...(removesBackport ? { removeBackport: true } : {}),
+        ...(leaveOut.length ? { leaveOutLanguages: leaveOut } : {}),
         ...(deletesSource ? { deleteSource: true } : {}),
         ...(unpackOn ? { unpackPacks: true } : {}),
         // A .rar read in place needs its password as an image build does.
@@ -714,6 +731,7 @@ export default function WorkshopScreen({ headerRight }: { headerRight?: ReactNod
       // Asked for this one conversion: off again for whatever comes next.
       setDeleteSourceFor(null);
       setFreeArchiveFor(null);
+      languagesStarted(game);
       return;
     }
     if (build.kind === "image") {
@@ -737,12 +755,13 @@ export default function WorkshopScreen({ headerRight }: { headerRight?: ReactNod
         packOptions(lz4Choice, packProfile),
         password || undefined,
         out.keepBoth,
-        direct || toServer || update || removesBackport || deletesSource || unpackOn || freesArchive
+        direct || toServer || update || removesBackport || deletesSource || unpackOn || freesArchive || leaveOut.length
           ? {
               ...(direct ? { toConsole: plan } : {}),
               ...(toServer ? { toServer } : {}),
               ...(update ? { update } : {}),
               ...(removesBackport ? { removeBackport: true } : {}),
+              ...(leaveOut.length ? { leaveOutLanguages: leaveOut } : {}),
               ...(deletesSource ? { deleteSource: true } : {}),
               ...(unpackOn ? { unpackPacks: true } : {}),
               ...(freesArchive ? { freeArchive: true } : {}),
@@ -751,6 +770,7 @@ export default function WorkshopScreen({ headerRight }: { headerRight?: ReactNod
       );
       setDeleteSourceFor(null);
       setFreeArchiveFor(null);
+      languagesStarted(game);
       return;
     }
     const install = then !== "keep";
@@ -770,6 +790,7 @@ export default function WorkshopScreen({ headerRight }: { headerRight?: ReactNod
             : {}),
         ...(removesBackport && !update ? { removeBackport: true } : {}),
         ...(ps4WholeGame && !update ? { ps4WholeGame: true } : {}),
+        ...(leaveOut.length && !update ? { leaveOutLanguages: leaveOut } : {}),
       },
       {
         install,
@@ -781,6 +802,7 @@ export default function WorkshopScreen({ headerRight }: { headerRight?: ReactNod
       },
     );
     setFreeArchiveFor(null);
+    languagesStarted(source.trim());
   };
 
   const onDelete = () => {
@@ -960,6 +982,16 @@ export default function WorkshopScreen({ headerRight }: { headerRight?: ReactNod
   const backportNeedless = backport !== null && backportNotNeeded(backport, consoleFirmware);
   const removeBackportOn = backportChoice?.src === src ? backportChoice.on : backportNeedless;
   const removesBackport = backport !== null && removeBackportOn && !backportRefusal(backport, backportUnpacks);
+  // "Leave out languages": a PS5 game's own build only (not a PS4 game, nor one with an update
+  // merged in), and only what was picked for this very source.
+  const languagesOffered = !locked && !ps4 && !mergeReady && src !== "" && !noFiles;
+  const leaveOut = languagesOffered && languageChoice?.src === src ? languageChoice.codes : [];
+  /** The run of `started` began: its languages go on the run card, and the pick is cleared so
+   *  nothing carries over to a later build. */
+  const languagesStarted = (started: string) => {
+    setRunLanguages(leaveOut.length && languageChoice ? { source: started, names: languageChoice.names } : null);
+    setLanguageChoice(null);
+  };
   // A game folder with an update merged in is a new folder too, and so is a packed one once
   // "Unpack the asset packs" is ticked (that checkbox is under "A game folder"; until it is, the
   // folder would be the same one and the engine refuses it).
@@ -1418,6 +1450,10 @@ export default function WorkshopScreen({ headerRight }: { headerRight?: ReactNod
             ps4={!locked && ps4}
             plannedSize={locked ? undefined : inspection?.planned_size}
             outputFree={locked ? undefined : inspection?.output_free}
+            workDir={workDir}
+            onWorkDirTyped={setWorkDir}
+            onChangeWorkDir={() => void browseWorkDir()}
+            workFree={locked ? undefined : inspection?.work_free}
             compressedFrom={
               !locked && build.kind === "image" && build.compress
                 ? inspection?.bytes
@@ -1432,6 +1468,20 @@ export default function WorkshopScreen({ headerRight }: { headerRight?: ReactNod
                 checked={removeBackportOn}
                 notNeeded={backportNeedless}
                 onChange={(on) => setBackportChoice({ src, on })}
+              />
+            )}
+            {languagesOffered && (
+              <LeaveOutLanguages
+                // A new list for every game: nothing found or ticked for one shows for the next.
+                key={src}
+                source={src}
+                password={password || undefined}
+                picked={leaveOut}
+                onChange={(codes, found) =>
+                  setLanguageChoice(
+                    codes.length ? { src, codes, names: pickedNames(codes, found, uiLang) } : null,
+                  )
+                }
               />
             )}
             {!locked && deleteSourceOffered && (
@@ -1487,6 +1537,15 @@ export default function WorkshopScreen({ headerRight }: { headerRight?: ReactNod
             canImage={canImage}
             canFolder={canFolder}
             isFolderSource={isFolderSource}
+            leftOutLanguages={
+              pipeline.phase === "idle"
+                ? leaveOut.length
+                  ? (languageChoice?.names ?? undefined)
+                  : undefined
+                : runLanguages && runLanguages.source === pipeline.source
+                  ? runLanguages.names
+                  : undefined
+            }
             summary={
               inspection
                 ? tr(

@@ -98,6 +98,7 @@ mod image_edit_in_place;
 mod inspect;
 mod install;
 mod install_cancel_api;
+mod install_help;
 mod join;
 mod join_chat;
 mod join_comms;
@@ -190,6 +191,7 @@ pub(crate) mod tailnet_system;
 mod telemetry;
 mod title_meta_api;
 mod title_restore_api;
+mod tls_provider;
 mod together_guard;
 mod trophy_fix_routes;
 mod unfinished_api;
@@ -203,6 +205,7 @@ mod web_pages;
 #[cfg(feature = "webui")]
 mod webui;
 mod win_net;
+mod work_dir;
 mod workshop_api;
 mod zstd_packs;
 mod zstd_runtime;
@@ -14181,6 +14184,8 @@ async fn run(cfg: EngineConfig) -> anyhow::Result<()> {
     let state_jobs_for_presence = state.jobs.clone();
     let jobs_at_stop = state.jobs.clone();
     let sweep_installs = pkg_state.clone();
+    // Packages the PS5's own page asks this engine to install (#1170; off unless turned on).
+    install_help::spawn(pkg_state.clone());
     let (app, mcp_state) = build_app_and_mcp(
         state,
         pkg_state,
@@ -14436,16 +14441,24 @@ fn build_app_and_mcp(
         .route("/api/tailnet/consoles/add", post(tailnet_discover::add))
         .route(
             "/api/ps5/cleanup/scan/{id}",
-            get(console_cleanup_api::scan_status),
+            get({
+                let queue = queue.clone();
+                move |state: State<AppState>,
+                      path: axum::extract::Path<u32>,
+                      q: Query<console_cleanup_api::AddrQuery>| {
+                    console_cleanup_api::scan_status(queue.clone(), state, path, q)
+                }
+            }),
         )
         .route(
             "/api/ps5/cleanup/scan/{id}/apply",
-            post(
+            post({
+                let queue = queue.clone();
                 move |axum::extract::Path(id): axum::extract::Path<u32>,
                       Json(req): Json<console_cleanup_api::ApplyBody>| {
-                    console_cleanup_api::apply(cleanup_installs.clone(), id, req)
-                },
-            ),
+                    console_cleanup_api::apply(cleanup_installs.clone(), queue.clone(), id, req)
+                }
+            }),
         )
         .route(
             "/api/ps5/cleanup/apply/{id}",
@@ -14535,6 +14548,10 @@ fn build_app_and_mcp(
             post(ampr_index_api::ampr_index_handler),
         )
         .route("/api/fpkg/estimate", post(fpkg_api::fpkg_estimate_handler))
+        .route(
+            "/api/fpkg/languages",
+            post(fpkg_api::fpkg_languages_handler),
+        )
         .route("/api/fpkg/extract", post(fpkg_api::fpkg_extract_handler))
         .route(
             "/api/fpkg/extract/free-check",
@@ -15356,6 +15373,10 @@ fn build_app_and_mcp(
         .route(
             "/api/ps5/folder-rebind",
             post(console_files_api::folder_rebind_handler),
+        )
+        .route(
+            "/api/ps5/install-help",
+            get(install_help::get).post(install_help::set),
         )
         .route("/api/ps5/fs/stat", post(console_files_api::stat_handler))
         .route("/api/ps5/fs/chmod", post(ps5_fs_chmod))

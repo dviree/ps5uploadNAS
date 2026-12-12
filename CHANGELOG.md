@@ -6,6 +6,106 @@ What's new in ps5upload, written for humans.
 
 ## Unreleased
 
+- **Library on a network share:** a backport (PS5 update) package on a share is now named from its file name instead of being read in full, so scans no longer sit on it for minutes. A game folder that can't be read completely is no longer walked again on every scan. **Stop scan** now stops sooner (#1093).
+- **Library folders:** adding or removing several folders in the Folders window now starts one scan when you close it, instead of one scan per change (#1093).
+
+## 13.1.31
+
+- **Workshop: PS4 games with an update merged in:** when the update's trophy file is encrypted, the Workshop now keeps the game's own one. Before, the PS4 could refuse to start the game ("The data is corrupted"). The Workshop also warns before building when a game's trophy file isn't readable. Not tested on a console yet; thanks to Casaca87 for finding the cause (#1222).
+
+- **Workshop: work folder (optional):** you can set a **Work folder** under **Options**. Builds then happen there, for example on a fast internal drive, and only the finished result is moved to your output folder. Useful when the output folder is on a slow USB disk or a network drive. Off unless you set one, so builds work as before. Thanks to r4yan2 (#1219).
+
+- **Workshop: leave out languages (optional):** under **③ Options**, **Leave out languages (advanced)** finds the voice and text files a game names after a language, with their sizes, and can leave the ones you tick out of the package, image or folder to save space. Nothing changes unless you tick one. It goes by file names only, so a game that needs a file left out may crash, freeze while loading or lose voices or text, also after a PS5 language change or a game update. Not tested on a PS5 yet (#1221).
+
+## 13.1.30
+
+- **Library on a network share:** game folders and disk images no longer go missing after one failed read. The app now tries them again on the next scan, so their duplicates should show up again (#1093).
+- **Library scans on a network share:** the first scan of a game folder should be faster, because the app no longer lists the whole folder a second time to find its name. Not timed on a real share yet (#1093).
+- **Installing with one drive nearly full:** PS5Upload no longer stops to ask about space when another drive has enough room. It shows a note and starts the install (#1213).
+
+## 13.1.29
+
+- **Tailscale away from home:** on some mobile networks the app took the phone's mobile address for the Tailscale app and never made a real Tailscale connection. It now asks you to sign in instead. **Try Tailscale now** also works again at home after a failed try away. Not tested on a phone yet (#1055).
+- **Security and upkeep:** the libraries PS5Upload is built with are up to date.
+
+## 13.1.28
+
+- **Play Rooms on firmware 4.03:** friends' controllers now work, not just connect. Reported to work on one 4.03 PS5; thanks to mindofkairo (#1202).
+- **Play Rooms on firmware 4.xx and 5.xx:** when the PS5 refuses a friend's controller, PS5Upload now tries the way that works on 4.03. Not tested on these versions yet (#1177).
+
+## 13.1.27
+
+- **PS5 page:** the install window no longer runs off the TV when it has a lot to show. It scrolls, and its buttons stay in sight (#1170).
+- **Installing a PS4 game you renamed:** it no longer sits at 100% for several minutes before finishing or starting its update. Not tested on a PS5 yet (#1170).
+- **Phone touchpad & keyboard:** a Bluetooth or USB mouse and keyboard on the phone or tablet now work as real ones. The mouse moves without holding a button and no longer stops at the edge of the screen (Android 8 and newer). Alt, Esc, Ctrl and the other keys reach the PS5. Not tested with a real mouse and keyboard yet (#1200).
+- **App updates:** starting a transfer while a downloaded update is still being checked no longer lets that update install when you quit.
+
+## 13.1.26
+
+- **Clean Up:** removing an update the PS5 never actually deletes no longer holds up the whole clean-up for 5 minutes each. It moves on after a minute and says so. Updates left behind by games that are gone can now be removed. Send the helper again to get this. Not tested on a PS5 yet (#1165).
+- **Notices on the PS5:** "Save backed up", "Upload complete" and Play Room notices are sent in a way the PS5 shows. Before, the PS5 accepted them without showing anything. Send the helper again to get this. Not tested on a PS5 yet (#1187).
+- **Upload:** you can save your own destination folders next to the presets, and remove them (#986).
+- **PS5 page:** when a computer offers to install a game, that is now the first choice, so a quick press no longer starts the PS5's own install (#1170).
+- **PS5 page:** installs show progress, speed and time left. For an install through a computer, update PS5Upload there too. **Stop** now asks first (#1170).
+- **PS5 page:** you can rename PS4 games when installing, and an official package says why its name can't change. Not tested on a PS5 yet (#1170).
+- **PS5 page:** choose large, medium or small game cards to see more games at once (#1170).
+- **Phone touchpad & keyboard:** a mouse button or key no longer stays held after a dropped connection, a cancelled touch or leaving the app (#1197).
+- **Phone touchpad & keyboard:** it now says why it isn't working (the helper isn't running, nobody is signed in, another device is using it) and recovers by itself (#1197).
+- **Phone touchpad & keyboard:** a **Paste** key types your copied text on the PS5. You can reverse scrolling, and it remembers whether the keyboard was open. Ctrl, Alt and Shift apply to the next key, and holding an arrow or Del repeats it. Not tested on a PS5 yet (#1197).
+- **Saves:** Move saves from a PS4, Share and save sync keep the user you picked when you look at another screen. Before, the choice could go back to another user, whose save was then replaced. A restore is now refused when the save folder belongs to a different user than the one chosen.
+- **Installing a package:** a package dropped on the app for one PS5 no longer also installs on the next PS5 you select.
+- **Workshop:** looking inside an image keeps your changes, and goes on working, after you visit another screen.
+- **nanoDNS, Shared folders, Files, Accounts and Tailscale:** what you typed or selected is still there when you come back.
+- **Several PS5s:** switching between them no longer repeats old error and "interrupted" notices.
+- **Cheats:** an older search that fails no longer shows its error over your newer one.
+
+## 13.1.25
+
+- **New: your phone as the PS5's touchpad and keyboard, with no stream.** In the phone or tablet app, **Play › Touchpad & keyboard** turns the screen into a touchpad with a keyboard, for a PS5 you watch on its TV. It works in games and apps that take a mouse or keyboard; the PS5's own menus don't use a mouse. Not tested on a console yet (#1192).
+- **Play on a phone or tablet:** the touchpad's keyboard now has the keys a phone lacks: Esc, Tab, Ctrl, Alt, Shift, arrows and F1–F12. The switch is now named **Touchpad & keyboard**, and if your PS5 can't use it yet, a tap says why (#1192).
+- **Payloads:** rolling back works for payloads that come as a .bin file (etaHEN). Before, it always failed.
+- **Payloads:** a slow download no longer holds up rolling back or deleting another payload.
+- **Payloads:** choosing a release's other file no longer shows a false "Update available", and a project that replaces a file under the same version downloads correctly.
+- **Payloads › Library:** the ⋯ menu was cut off in short groups. Two quick **Load at boot** clicks no longer lose one, "loads at boot" no longer shows while boot loading is off, and turning it on asks first when the list already has other payloads.
+- **Payloads › On the PS5:** a running payload's row shows its notes again, its process and memory are in its ⋯ menu, and links to **All processes and ports** land on it every time.
+- **Payloads:** with the app set to another computer's engine, downloads are no longer offered, since they landed on that computer and could not be sent from here.
+- **Settings › Install for the PS5 page:** an old error no longer stays on screen after it clears.
+- **Safer on the PS5:** the console's Tailscale keys, shared device settings and PSN sign-in backups can no longer be read through file browsing or downloads. Send the helper again to get this.
+- **Safer on the PS5:** you can no longer uninstall a game, or unmount the image it plays from, while that game is running or suspended. Not tested on a console yet.
+- **Upload & Install:** unfinished uploads on the PS5 show again. Cancelling or removing an upload that already sent data asks first, since that data is deleted. Uploading from a second browser tab says the queue runs in the other tab.
+- **Play:** Stop on the TV screen and on the "running on another device" card now really stops the stream when friends are in your Play Room, after asking.
+- **Games:** a game's page refreshes after Delete, Register or Remove from home screen. A blocked Play button says why, and Uninstall is off while the game runs.
+- **Files:** Extract and Decompress progress stays visible after you leave Files and come back. A failed delete, rename or paste shows its own message, deleting no longer says "Renaming", and Verify and CRC32 show they are working.
+- **Files:** the "Extracted" notification opens the folder on the PS5 it was extracted on. On a phone, the row menu now has Paste into this folder, Decompress and Copy path.
+- **Settings:** importing settings and the phone's Reload ask before interrupting a stream or a transfer.
+- **Add a PS5:** a failed Tailscale scan is shown, and an address that can't be one is refused.
+- **Choosing a file:** pressing "Load more" and then opening another folder no longer shows the first folder's files in it.
+- **iPhone:** a picked package still waiting to install is no longer deleted when the app starts. Not tested on an iPhone.
+- **Files:** an older read of a folder that answers late no longer brings back rows you just deleted.
+- **Play Room:** a long guest name is now checked like any other name, and a guest can no longer put odd text into the log.
+- **Play Room:** a rooms server that keeps refusing no longer makes the app reconnect non-stop.
+- **Play Room:** a friend who cancels a share right after accepting it now shows as cancelled, not as having left.
+- **Remote Play:** stricter checks on packets from the network.
+- **Clean Up** no longer offers or removes a package that a queued install is waiting for.
+- **MCP:** pressing buttons or typing on a Remote Play stream is now marked as needing your confirmation.
+- **Dark themes:** white text on the blue buttons and badges is easier to read.
+- **Releases:** the Android app no longer goes missing from a release when Maven refuses the build's downloads.
+- **Docker:** you can keep PS5Upload's settings outside `/data`, with `PS5UPLOAD_DATA_DIR=/config`. The FAQ has the steps (#1182).
+
+## 13.1.24
+
+- **Payloads, redesigned:** three tabs, one job each. **Library** lists every payload once, grouped by what it's for; **On the PS5** shows what's saved in Payload Manager and what's running; **Send payload** sends your own file. The separate updates list and the Running tab are gone.
+- **Payloads:** download a payload in the app, any version including pre-releases, and update it with one button. You choose what to download; the app checks each file before keeping it. You can go back to the version you had.
+- **Payloads:** add a downloaded payload, or a file of yours, to Payload Manager, and remove it, update it or load it at boot from the same place.
+- **PS5 page:** install a game from a network share through a computer or NAS running PS5Upload, so it can use a 2.5G USB adapter plugged into the PS5. Turn on **Install for the PS5 page** in **Settings › This PS5** on that computer, which needs the same share saved. If it can't, the PS5 installs the game itself as before. Not tested on a PS5 with an adapter yet (#1170).
+- **Games:** games you removed that still show as installed are now pointed out at the top of Games, and **Clean Up** can take them off the list. This happens when Rebuild Database and a formatted drive leave a game's folders behind. They are never ticked for you, in case the game is on a drive that isn't connected (#1165).
+- **Play:** touchpad swipes (up, down, left, right) can be set to any controller button or keyboard key, for games that ask for a swipe when your controller has no touchpad. **Settings › Controller buttons** and **Keyboard controls**.
+- **Play Together and phone controllers:** a friend's own DualSense or DualShock 4 touchpad now works, in the desktop app and in Chrome and Edge. A controller connected to a phone or computer used as a controller sends its touchpad too.
+- **Play:** in Chrome and Edge, a controller that disconnects no longer leaves its touchpad finger held down, and its touchpad works again when it reconnects.
+- **Play:** the controller settings now say when a Bluetooth connection can't send touchpad swipes and a USB cable is needed.
+
+## 13.1.23
+
 - **The helper stays findable after the PS5 wakes from rest.** After a wake the helper now reopens the port the app uses to see that it is still running, so the app no longer takes a running helper for a stopped one when it updates it. The helper also tells a clock change apart from a rest more carefully, and the app log now says "woke from rest after N s". Tested on a PS5 Pro (FW 13.60): after about 10 minutes in rest the same helper answered again.
 - **Open a game's Game Hub on the PS5 from the app.** A game's page now has **Game Hub on PS5** next to Launch on PS5 for the PS5 you are connected to: it opens that game's page on the TV. Needs the helper from this version. Tested on a PS5 Pro (FW 13.60).
 - **"Installed" notice on the TV with an Open button.** When a PS5 game or update you install from the app finishes, the PS5 shows "Installed: <title ID>" with an **Open** button that starts the game. If the PS5 does not take the button, you get the plain notice instead. Not tested on a PS5 yet.

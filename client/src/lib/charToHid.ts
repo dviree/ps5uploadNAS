@@ -127,3 +127,48 @@ export function textDiff(before: string, after: string): { deleted: number; inse
   while (i < a.length && i < b.length && a[i] === b[i]) i++;
   return { deleted: a.length - i, inserted: b.slice(i).join("") };
 }
+
+/** The keys a phone keyboard lacks, in the order its extra row shows them. A modifier stays down
+ *  for the next key; one that `repeats` goes again and again while it is held. */
+export const EXTRA_KEYS: ReadonlyArray<{ code: string; label: string; modifier?: boolean; repeats?: boolean }> = [
+  { code: "Escape", label: "Esc" },
+  { code: "Tab", label: "Tab" },
+  { code: "ControlLeft", label: "Ctrl", modifier: true },
+  { code: "AltLeft", label: "Alt", modifier: true },
+  { code: "ShiftLeft", label: "Shift", modifier: true },
+  { code: "MetaLeft", label: "Win", modifier: true },
+  { code: "ArrowLeft", label: "←", repeats: true },
+  { code: "ArrowUp", label: "↑", repeats: true },
+  { code: "ArrowDown", label: "↓", repeats: true },
+  { code: "ArrowRight", label: "→", repeats: true },
+  { code: "Delete", label: "Del", repeats: true },
+  { code: "Home", label: "Home" },
+  { code: "End", label: "End" },
+  { code: "PageUp", label: "PgUp", repeats: true },
+  { code: "PageDown", label: "PgDn", repeats: true },
+  ...Array.from({ length: 12 }, (_, i) => ({ code: `F${i + 1}`, label: `F${i + 1}` })),
+];
+
+/** Runs `press` with `mods` held around its first key alone (a word the phone's keyboard put in
+ *  whole is not all Ctrl). False when it pressed no key: the modifiers wait for the next one. */
+export function withModifiers(sender: KeyTarget, mods: Iterable<string>, press: (s: KeyTarget) => void): boolean {
+  const held = [...mods];
+  let first: string | null = null;
+  let done = false;
+  const isModifier = (code: string) => /^(Shift|Control|Alt|Meta)(Left|Right)$/.test(code);
+  press({
+    key: (code, down) => {
+      if (first === null && down && !isModifier(code)) {
+        first = code;
+        for (const m of held) sender.key(m, true);
+      }
+      sender.key(code, down);
+      if (!done && !down && code === first) {
+        done = true;
+        for (const m of [...held].reverse()) sender.key(m, false);
+      }
+    },
+    shiftHeld: () => (!done && held.includes("ShiftLeft")) || !!sender.shiftHeld?.(),
+  });
+  return first !== null;
+}

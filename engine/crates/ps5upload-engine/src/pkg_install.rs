@@ -52,6 +52,12 @@ pub enum RemotePkg {
     /// was once put down to the host; on FW 13.60 it was the installer
     /// daemon's own call (fixed in daemon 1.3.9). On every platform.
     Console(ConsoleFile),
+    /// Another source read with a new name over it (Name on the PS5 for a package on a saved
+    /// server, #1170): the file there is not changed.
+    Renamed {
+        inner: Arc<RemotePkg>,
+        patches: Vec<ps5upload_fpkg::pkg_name::Patch>,
+    },
 }
 
 impl RemotePkg {
@@ -60,6 +66,61 @@ impl RemotePkg {
             RemotePkg::Http(r) => r.read_range(start, end),
             RemotePkg::Remote(r) => r.read_range(start, end),
             RemotePkg::Console(c) => c.read_range(start, end),
+            RemotePkg::Renamed { inner, patches } => {
+                let mut bytes = inner.read_range(start, end)?;
+                ps5upload_fpkg::pkg_name::overlay(&mut bytes, start, patches);
+                Ok(bytes)
+            }
+        }
+    }
+
+    /// `inner` (`size` bytes), served with `name` in it. Blocking: it reads the package's
+    /// container twice, to plan the change and to check it. With it, its fingerprint: the new name
+    /// is in the part of the package that is sampled, so the original's would never match the copy
+    /// the console installs, and the install would look unfinished (#1170).
+    pub fn renamed(
+        inner: Arc<RemotePkg>,
+        size: u64,
+        name: &str,
+        all_languages: bool,
+    ) -> Result<(RemotePkg, String), String> {
+        let open = || {
+            Ok(ps5upload_fpkg::PkgFile::from_reader(
+                Box::new(RemotePkgReader {
+                    inner: Arc::clone(&inner),
+                    size,
+                    pos: 0,
+                }),
+                size,
+            ))
+        };
+        let plan = ps5upload_fpkg::pkg_name::plan_reader(&open, name, all_languages)
+            .map_err(|e| e.to_string())?;
+        let pkg = RemotePkg::Renamed {
+            inner,
+            patches: plan.patches,
+        };
+        let fingerprint = pkg.fingerprint(size);
+        Ok((pkg, fingerprint))
+    }
+
+    /// The sampled identity of these `size` bytes as they are served; "" when they can't be read.
+    fn fingerprint(&self, size: u64) -> String {
+        package_fingerprint_from_reader(size, |off, len| {
+            if len == 0 {
+                return Some(Vec::new());
+            }
+            self.read_range(off, off + len - 1).ok()
+        })
+        .unwrap_or_default()
+    }
+
+    /// A file on a saved server.
+    fn on_server(&self) -> bool {
+        match self {
+            RemotePkg::Remote(_) => true,
+            RemotePkg::Renamed { inner, .. } => inner.on_server(),
+            _ => false,
         }
     }
 
@@ -93,6 +154,39 @@ impl RemotePkg {
         if let RemotePkg::Http(r) = &**this {
             crate::remote_pkg::RemoteSource::prefetch_after(r, offset);
         }
+    }
+}
+
+/// A [`RemotePkg`] as a seekable reader, for the package code.
+struct RemotePkgReader {
+    inner: Arc<RemotePkg>,
+    size: u64,
+    pos: u64,
+}
+
+impl std::io::Read for RemotePkgReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = (buf.len() as u64).min(self.size.saturating_sub(self.pos));
+        if n == 0 {
+            return Ok(0);
+        }
+        let got = self.inner.read_range(self.pos, self.pos + n - 1)?;
+        let n = got.len().min(buf.len());
+        buf[..n].copy_from_slice(&got[..n]);
+        self.pos += n as u64;
+        Ok(n)
+    }
+}
+
+impl std::io::Seek for RemotePkgReader {
+    fn seek(&mut self, to: std::io::SeekFrom) -> std::io::Result<u64> {
+        let at = match to {
+            std::io::SeekFrom::Start(n) => Some(n),
+            std::io::SeekFrom::End(d) => self.size.checked_add_signed(d),
+            std::io::SeekFrom::Current(d) => self.pos.checked_add_signed(d),
+        };
+        self.pos = at.ok_or(std::io::ErrorKind::InvalidInput)?;
+        Ok(self.pos)
     }
 }
 
@@ -2755,9 +2849,24 @@ pub(crate) struct ArtifactObservation {
     pub answered: bool,
     /// The title's package files, in bytes, all kinds together.
     pub seen_bytes: u64,
-    /// What the check found, for the log: `match`, `registered`, `absent`, `different`,
+    /// What the check found, for the log: `match`, `same_size`, `registered`, `absent`, `different`,
     /// `unsupported`.
     pub check: &'static str,
+}
+
+/// A base game's file of exactly this content id and size. Pure.
+fn same_game_file(
+    artifacts: &[InstalledPkgArtifact],
+    content_id: &str,
+    package_type: &str,
+    size: u64,
+) -> bool {
+    size > 0
+        && !content_id.is_empty()
+        && package_kind_for_type(package_type) == "base"
+        && artifacts
+            .iter()
+            .any(|a| a.kind == "base" && a.content_id == content_id && a.size == size)
 }
 
 fn observe_artifact(
@@ -2775,6 +2884,21 @@ fn observe_artifact(
         expected_size,
         expected_fingerprint,
     );
+    // The console has taken all of it by now: the game's own file, of this package's id and size,
+    // is it, even where the sampled bytes are not what was served.
+    if c == InstalledArtifactCheck::Different
+        && seen
+            .as_ref()
+            .is_some_and(|i| same_game_file(&i.artifacts, content_id, package_type, expected_size))
+    {
+        return ArtifactObservation {
+            matched: true,
+            unsupported: false,
+            answered: true,
+            seen_bytes: 0,
+            check: "same_size",
+        };
+    }
     let check = match c {
         InstalledArtifactCheck::Match => "match",
         InstalledArtifactCheck::Absent => "absent",
@@ -3370,7 +3494,7 @@ async fn serve_handler(
 /// each a round trip to the server. Everything else reads [`PKG_HOST_STREAM_CHUNK`].
 fn read_chunk_for(session: &InstallSession, source: &ServeSource) -> u64 {
     match (source, session.remote.as_deref()) {
-        (ServeSource::Package, Some(RemotePkg::Remote(_))) => crate::remote::range::READ_AT_ONCE,
+        (ServeSource::Package, Some(r)) if r.on_server() => crate::remote::range::READ_AT_ONCE,
         _ => PKG_HOST_STREAM_CHUNK,
     }
 }
@@ -6358,6 +6482,69 @@ Marvel's%20Spider-Man%202%20-%20PPSA03016%20-%20v1.4.3%20-%20US%20-%20BASE.pkg";
         assert_eq!(next, end + 1);
     }
 
+    /// Name on the PS5 for a package on a saved server (#1170): read with the new bytes in it, in
+    /// the same large reads, and the file on the server is as it was.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_renamed_package_on_a_server_is_read_with_its_new_bytes() {
+        use crate::remote::store::{conn, Protocol, Secret};
+        let data: Vec<u8> = (0..9000).map(|i| (i % 251) as u8).collect();
+        let mem = Arc::new(crate::remote::MemFs::new(&[("/g/a.pkg", &data)]));
+        let r = crate::remote::pool::testing::remote_with_shared(Arc::clone(&mem), None);
+        let id = r
+            .store
+            .add(conn("NAS", Protocol::Smb), Secret::None)
+            .unwrap()
+            .conn
+            .id;
+        let src = crate::remote::range::RemoteRangeSource::open(
+            Arc::clone(&r.pool),
+            Arc::clone(&r.store),
+            &format!("remote://{id}/g/a.pkg"),
+            crate::remote::pool::Backoff::instant(),
+        )
+        .await
+        .unwrap();
+        let inner = Arc::new(RemotePkg::Remote(src));
+        let mut s = dummy_session(vec![]);
+        s.remote = Some(Arc::new(RemotePkg::Renamed {
+            inner: Arc::clone(&inner),
+            patches: vec![ps5upload_fpkg::pkg_name::Patch {
+                offset: 4000,
+                data: vec![255; 200],
+            }],
+        }));
+        assert_eq!(
+            read_chunk_for(&s, &ServeSource::Package),
+            crate::remote::range::READ_AT_ONCE
+        );
+        let mut want = data.clone();
+        want[4000..4200].fill(255);
+        tokio::task::spawn_blocking(move || {
+            let mut open = None;
+            let got = read_session_range(&s, 4100, 5000, &mut open).unwrap();
+            assert!(got[..] == want[4100..=5000]);
+            let got = read_session_range(&s, 0, 8999, &mut open).unwrap();
+            assert!(got == want);
+            // Known by the bytes the console gets, not the ones on the server.
+            let sampled = |data: Vec<u8>| {
+                package_fingerprint_from_reader(9000, |o, n| {
+                    Some(data[o as usize..(o + n) as usize].to_vec())
+                })
+                .unwrap()
+            };
+            let original = inner.fingerprint(9000);
+            let renamed = s.remote.as_ref().unwrap().fingerprint(9000);
+            assert_eq!(renamed, sampled(want));
+            assert_ne!(renamed, original);
+            // What can't be renamed says so, and nothing is served renamed.
+            let why = RemotePkg::renamed(inner, 9000, "New", false).unwrap_err();
+            assert!(why.contains("not a PS4 or PS5 package"), "{why}");
+        })
+        .await
+        .unwrap();
+        assert!(mem.bytes("/g/a.pkg").unwrap() == data);
+    }
+
     #[test]
     fn range_header_full_when_absent() {
         let h = HeaderMap::new();
@@ -6719,6 +6906,23 @@ Marvel's%20Spider-Man%202%20-%20PPSA03016%20-%20v1.4.3%20-%20US%20-%20BASE.pkg";
             "deadbeef",
             "PS4GD",
         ));
+    }
+
+    #[test]
+    fn the_games_own_file_of_the_same_size_ends_the_wait() {
+        const CID: &str = "UP9000-CUSA07183_00-LOCOROCO00000002";
+        let a = [sample_artifact("base", 3_940_000_000, "other", CID)];
+        assert!(same_game_file(&a, CID, "PS4GD", 3_940_000_000));
+        assert!(!same_game_file(&a, CID, "PS4GD", 3_940_000_001));
+        assert!(!same_game_file(&a, CID, "PS4GD", 0));
+        assert!(!same_game_file(
+            &a,
+            "UP9000-CUSA07183_00-ANOTHER000000000",
+            "PS4GD",
+            3_940_000_000
+        ));
+        // An update shares its game's content id: the game's file says nothing of it.
+        assert!(!same_game_file(&a, CID, "PS4DP", 3_940_000_000));
     }
 
     #[test]

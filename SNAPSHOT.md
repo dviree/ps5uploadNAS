@@ -1,6 +1,6 @@
 # SNAPSHOT
 
-Last updated: 2026-12-08. Upstream phantomptr/ps5upload v13.1.23 / b915e3ab.
+Last updated: 2026-12-08. Upstream phantomptr/ps5upload v13.1.32 / 80430dca.
 
 The Rust engine and React client retain this fork's PKG output folder and installer.
 Convert Games now opens the Zstd NAS converter; Workshop remains alongside it.

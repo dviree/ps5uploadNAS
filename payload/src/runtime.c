@@ -82,8 +82,10 @@
 #include "net_probe.h"
 #include "net_ports.h"
 #include "files_handoff.h"
+#include "install_help.h"
 #include "vinput.h"
 #include "vinput_ps5.h"
+#include "ps5_firmware.h"
 #include "vinput_relay.h"
 #include "vinput_wire.h"
 #include "vpad.h"
@@ -453,6 +455,9 @@
 /* console links: a game's Game Hub, a notice with an Open button (launch_link.c) */
 #define MGMT_FRAME_APP_LINK 404u
 #define MGMT_FRAME_APP_LINK_ACK 405u
+/* "Install through <computer>", #1170 (install_help.c) */
+#define MGMT_FRAME_INSTALL_HELP 406u
+#define MGMT_FRAME_INSTALL_HELP_ACK 407u
 #define MGMT_FRAME_SDK_SCAN 214u
 #define MGMT_FRAME_SDK_SCAN_ACK 215u
 #define MGMT_FRAME_SDK_PATCH 216u
@@ -4078,6 +4083,54 @@ static int handle_fs_mount(runtime_state_t *state, const char *request_body,
     return rc;
 }
 
+/* ── Running games ──
+ *
+ * The PROCESS_LIST body (malloc'd, NUL-terminated), NULL when it cannot be read. The same list, judged
+ * by the same webui_proc_game_running, as the console page's own guard before an uninstall. A suspended
+ * game is in it too. */
+static char *running_process_json(size_t *len) {
+    const size_t cap = 256u * 1024u;
+    char *buf = malloc(cap);
+    const char *err = NULL;
+    *len = 0;
+    if (buf && proc_list_get_json_ex(buf, cap, len, &err) != 0) {
+        free(buf);
+        buf = NULL;
+    }
+    return buf;
+}
+
+/* 1 when the game `title_id` runs. Not being able to tell is no reason to refuse. */
+static int title_is_running(const char *title_id) {
+    size_t n = 0;
+    char *json = running_process_json(&n);
+    int r = json != NULL && webui_proc_game_running(json, n, title_id, 0) == 1;
+    free(json);
+    return r;
+}
+
+/* 1 when a running game plays from `mount_point` (mount_feeds_title); its title id in `tid`. The
+ * process list is read only when some title is bound from there at all. */
+static int mount_used_by_running_game(const char *mount_point, char *tid, size_t cap) {
+    struct statfs *mnts = NULL;
+    int n = mntinfo_snapshot(&mnts), used = 0, asked = 0;
+    size_t len = 0;
+    char *json = NULL;
+    for (int i = 0; i < n && mnts != NULL && !used; i++) {
+        if (!mount_feeds_title(mount_point, mnts[i].f_mntfromname, mnts[i].f_mntonname, tid, cap))
+            continue;
+        if (!asked) {
+            asked = 1;
+            json = running_process_json(&len);
+        }
+        if (!json) break;
+        used = webui_proc_game_running(json, len, tid, 0) == 1;
+    }
+    free(json);
+    free(mnts);
+    return used;
+}
+
 /* ── FS_UNMOUNT handler ─────────────────────────────────────────────────
  *
  * Only lets callers unmount things under /mnt/ps5upload/ so a malicious
@@ -4152,6 +4205,16 @@ static int fs_unmount_request(runtime_state_t *state, const char *request_body,
         struct statfs on;
         if (fs_mounted_on(mount_point, &on) && !image_mount_tracker_trusted(mount_point, on.f_mntfromname)) {
             return mgmt_reply(MGMT_FRAME_ERROR, "fs_unmount_not_our_mount", 24);
+        }
+    }
+
+    /* Never from under a running game: the unmount below forces a busy mount. A sandbox's library
+     * overlay is left out: clearing one off is how a crashed backport is recovered. */
+    if (!sandbox_overlay) {
+        char tid[32];
+        if (mount_used_by_running_game(mount_point, tid, sizeof tid)) {
+            fprintf(stderr, "[mount] unmount %s refused: %s is running from it\n", mount_point, tid);
+            return mgmt_reply(MGMT_FRAME_ERROR, "game_running", 12);
         }
     }
 
@@ -4349,6 +4412,11 @@ static int handle_app_unregister(runtime_state_t *state, const char *request_bod
         }
         pop_notification("PS5Upload tile removed");
         return mgmt_reply(MGMT_FRAME_APP_UNREGISTER_ACK, ack, (uint64_t)(sizeof ack - 1));
+    }
+    /* Not while it runs: the teardown forces its bind off, and the game loses its files. */
+    if (title_is_running(title_id)) {
+        fprintf(stderr, "[register] unregister %s refused: it is running\n", title_id);
+        return mgmt_reply(MGMT_FRAME_ERROR, "game_running", 12);
     }
     /* #884: a folder or image row removing its registration sends registration_only, and then
      * an install of the console's own is refused instead of uninstalled. */
@@ -5280,31 +5348,6 @@ static int resolve_sce_syscore(void) {
         dlsym(h, "sceApplicationGetProcs");
     return (p_sceApplicationGetProcs || p_sceApplicationSuspend)
         ? 0 : -1;
-}
-
-/* Rich notification — libSceNotification. The JSON template format
- * is `{"requestId":N,"useIconImageUri":true,"requestId":1,
- *      "imageUri":"<url>","targetId":"NoTargetId","userId":N,
- *      "type":0,"messageType":N,"summary":"<title>","app":{
- *      "type":0},"icon":<NotificationIconType>,"messageBody":"<body>",
- *      ...}` — the docs are spotty, so we send a minimal shape and
- * Sony's daemon fills in defaults. */
-/* sceNotificationSend — dlsym-resolved like the rest of the Sce*
- * surface (see reference_ps5_sdk_stub_vs_sprx note). SDK stub exports
- * it; on-console libSceNotification SPRX may not on every firmware,
- * and an eager-bound undef silently kills payload load. */
-typedef int (*sce_notification_send_fn)(int target_user_id, int unknown_flag,
-                                         const char *json_template);
-static sce_notification_send_fn p_sceNotificationSend = NULL;
-static int sce_notification_resolve_attempted = 0;
-static void resolve_sce_notification(void) {
-    if (sce_notification_resolve_attempted) return;
-    p_sceNotificationSend = (sce_notification_send_fn)
-        dlsym(RTLD_DEFAULT, "sceNotificationSend");
-    /* Set last: set first, a second thread's first call in between found the flag up and the
-     * pointers still NULL, and answered "not supported" for something that is. Two threads
-     * resolving at once store the same values. */
-    sce_notification_resolve_attempted = 1;
 }
 
 /* Peripheral control + module enumeration — also dlsym-resolved for
@@ -9303,6 +9346,12 @@ static const vpad_binder_t VPAD_BINDER = {vpad_bind_hold, vpad_bind_signed_in, v
 
 static pthread_once_t g_vpad_binder_once = PTHREAD_ONCE_INIT;
 static void vpad_binder_install(void) {
+    char kv[256] = {0}, fw[32];
+    size_t len = sizeof kv;
+    if (sysctlbyname("kern.version", kv, &len, NULL, 0) != 0) kv[0] = '\0';
+    kv[sizeof kv - 1] = '\0';
+    ps5_firmware_from_kernel(kv, fw, sizeof fw);
+    (void)vpad_set_firmware(fw);
     vpad_set_binder(&VPAD_BINDER);
 }
 
@@ -10098,6 +10147,16 @@ static int handle_app_link(runtime_state_t *state, const char *body, uint64_t bo
     return sync_reply(MGMT_FRAME_APP_LINK_ACK, 256, sync_app_link, body, body_len);
 }
 
+static int sync_install_help(const char *hex, const char *body, size_t n, char *out, size_t cap) {
+    (void)hex;
+    return install_help_call(body, n, files_handoff_now_ms(), out, cap);
+}
+
+static int handle_install_help(runtime_state_t *state, const char *body, uint64_t body_len) {
+    (void)state;
+    return sync_reply(MGMT_FRAME_INSTALL_HELP_ACK, INSTALL_HELP_OUT_MAX, sync_install_help, body, body_len);
+}
+
 static int handle_folder_rebind(runtime_state_t *state, const char *body, uint64_t body_len) {
     (void)state;
     return sync_reply(MGMT_FRAME_FOLDER_REBIND_ACK, 256, sync_folder_rebind, body, body_len);
@@ -10305,40 +10364,27 @@ static int handle_proc_modules(runtime_state_t *state, const char *body,
     return rc2;
 }
 
-/* ── Rich JSON toast (sceNotificationSend) ───────────────────────────── */
+/* ── Notice on the TV (toast.send) ───────────────────────────────────── */
 
 static int handle_toast_send(runtime_state_t *state, const char *body,
                               uint64_t body_len) {
     if (!state) return -1;
-    /* Body is the JSON the renderer wants to forward. We don't try to
-     * validate it — Sony's daemon parses the template; an invalid
-     * shape just produces a silently-dropped notification. We do
-     * size-cap to 4 KB to keep an over-eager renderer from streaming
-     * huge bodies. */
+    /* Body: {"summary": the first line, "messageBody": the second, ...}. It used to go to
+     * sceNotificationSend as it was. That takes a template of another shape (launch_link.h), and
+     * the console's daemon answers 0 to one it does not know and shows nothing, so no toast.send
+     * was ever seen (#1187). It is the plain notice now, as every other notice of the helper's. */
     if (!body || body_len == 0 || body_len > 4096) {
         const char *err = "{\"ok\":false,\"err\":\"body_required\"}";
         return mgmt_reply(MGMT_FRAME_TOAST_SEND_ACK, err, strlen(err));
     }
-    /* Need a null-terminated copy for sceNotificationSend. */
-    char *json = malloc(body_len + 1);
-    if (!json) {
-        const char *err = "{\"ok\":false,\"err\":\"oom\"}";
+    char title[512], sub[512], shown[1032];
+    if (webui_json_str(body, (size_t)body_len, "summary", title, sizeof title) != 1 || !title[0]) {
+        const char *err = "{\"ok\":false,\"err\":\"title_required\"}";
         return mgmt_reply(MGMT_FRAME_TOAST_SEND_ACK, err, strlen(err));
     }
-    memcpy(json, body, body_len);
-    json[body_len] = '\0';
-    /* `target_user_id = -1` = broadcast to all logged-in users.
-     * `flag = 0` (system-default formatting). Return is non-zero on
-     * malformed JSON or daemon offline; we surface it for the
-     * renderer to log but don't treat as fatal. */
-    resolve_sce_notification();
-    /* a Sony call: one at a time with the others (AVA1 runs up to 8 management calls at once) */
-    pthread_mutex_lock(&sony_api_lock);
-    int rc = p_sceNotificationSend
-                ? p_sceNotificationSend(-1, 0, json)
-                : -1; /* symbol missing on this FW: toast unavailable */
-    pthread_mutex_unlock(&sony_api_lock);
-    free(json);
+    if (webui_json_str(body, (size_t)body_len, "messageBody", sub, sizeof sub) != 1) sub[0] = '\0';
+    snprintf(shown, sizeof shown, "%s%s%s", title, sub[0] ? "\n" : "", sub);
+    int rc = notif_send_serialised(shown, NOTIF_LEVEL_INFO); /* takes sony_api_lock */
     pthread_mutex_lock(&state->state_mtx);
     state->command_count += 1;
     pthread_mutex_unlock(&state->state_mtx);

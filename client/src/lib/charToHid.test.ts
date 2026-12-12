@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { charToKey, namedKey, textDiff, typeText } from "./charToHid";
+import { EXTRA_KEYS, charToKey, namedKey, pressKey, textDiff, typeText, withModifiers } from "./charToHid";
 import { KbmSender, MODIFIER_BITS } from "./kbmInput";
 import { HID_USAGE } from "./kbmInput";
 
@@ -90,5 +90,37 @@ describe("textDiff", () => {
     expect(textDiff("  hel", "  hello")).toEqual({ deleted: 0, inserted: "lo" });
     expect(textDiff("  teh", "  the")).toEqual({ deleted: 2, inserted: "he" }); // autocorrect
     expect(textDiff("  ", " ")).toEqual({ deleted: 1, inserted: "" });
+  });
+});
+
+describe("the extra keys", () => {
+  const record = (held = false) => {
+    const log: string[] = [];
+    return { log, sender: { key: (c: string, d: boolean) => void log.push(`${d ? "+" : "-"}${c}`), shiftHeld: () => held } };
+  };
+
+  it("hold their modifiers around the next key", () => {
+    const { log, sender } = record();
+    withModifiers(sender, ["ControlLeft", "AltLeft"], (s) => pressKey(s, "F1"));
+    expect(log).toEqual(["+ControlLeft", "+AltLeft", "+F1", "-F1", "-AltLeft", "-ControlLeft"]);
+  });
+
+  it("press Shift once, not again for a capital", () => {
+    const { log, sender } = record();
+    withModifiers(sender, ["ShiftLeft"], (s) => void typeText(s, "A"));
+    expect(log).toEqual(["+ShiftLeft", "+KeyA", "-KeyA", "-ShiftLeft"]);
+  });
+
+  it("are all keys the PS5's keyboard has", () => {
+    for (const k of EXTRA_KEYS) expect(HID_USAGE[k.code] ?? MODIFIER_BITS[k.code], k.code).toBeDefined();
+  });
+
+  it("are held for the first key alone, and wait for one that is typed", () => {
+    const { log, sender } = record();
+    expect(withModifiers(sender, ["ControlLeft"], (s) => void typeText(s, "aB"))).toBe(true);
+    expect(log).toEqual(["+ControlLeft", "+KeyA", "-KeyA", "-ControlLeft", "+ShiftLeft", "+KeyB", "-KeyB", "-ShiftLeft"]);
+    log.length = 0;
+    expect(withModifiers(sender, ["ControlLeft"], (s) => void typeText(s, "é"))).toBe(false);
+    expect(log).toEqual([]);
   });
 });

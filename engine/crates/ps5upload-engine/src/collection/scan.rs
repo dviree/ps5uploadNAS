@@ -132,6 +132,11 @@ impl Fsys {
     }
 
     fn try_list(&self, dir: &str) -> std::io::Result<Vec<Ent>> {
+        self.list_as(dir, false)
+    }
+
+    /// `sizes`: only the sizes matter, so names a server made up do not fail the listing.
+    fn list_as(&self, dir: &str, sizes: bool) -> std::io::Result<Vec<Ent>> {
         match self {
             Fsys::Local => {
                 let rd = std::fs::read_dir(dir)?;
@@ -166,7 +171,11 @@ impl Fsys {
                 let server = crate::remote::path::parse(dir)
                     .map_err(|e| std::io::Error::other(e.to_string()))?
                     .path;
-                let children = fs.entries(&server)?;
+                let children = if sizes {
+                    fs.listed(&server)?
+                } else {
+                    fs.entries(&server)?
+                };
                 // Each name encoded into the `remote://` path, so that reading it back gives
                 // this name ("a%20b.pkg" stays itself, a backslash stays a name character).
                 let at = dir.trim_end_matches('/');
@@ -552,12 +561,22 @@ fn folder_signature(entries: &[Ent]) -> String {
 
 /// The bytes under a folder, and whether every folder in it could be read (otherwise the total
 /// is short).
+#[cfg(test)]
 fn deep_size(fs: &Fsys, path: &str) -> (u64, bool) {
+    deep_size_until(fs, path, &AtomicBool::new(false))
+}
+
+/// [`deep_size`], given up (not whole) as soon as `cancel` is set: a folder of thousands on a
+/// share kept Stop waiting for minutes (#1093).
+fn deep_size_until(fs: &Fsys, path: &str, cancel: &AtomicBool) -> (u64, bool) {
     let mut total = 0u64;
     let mut whole = true;
     let mut stack = vec![path.to_string()];
     while let Some(dir) = stack.pop() {
-        let Ok(entries) = fs.try_list(&dir) else {
+        if cancel.load(Ordering::Relaxed) {
+            return (total, false);
+        }
+        let Ok(entries) = fs.list_as(&dir, true) else {
             whole = false;
             continue;
         };
@@ -791,18 +810,27 @@ pub fn scan(
                             c.size
                         }
                         _ => {
-                            let (size, whole) = deep_size(&fs, &it.abs);
+                            let (size, whole) = deep_size_until(&fs, &it.abs, cancel);
+                            if cancel.load(Ordering::Relaxed) {
+                                return Err("cancelled".into());
+                            }
                             if whole {
                                 lib.folder_cache
                                     .insert(key.clone(), FolderCacheEntry { sig, size });
                                 size
                             } else {
-                                // Short by what could not be read: not remembered, read again
-                                // next scan, and until then the last whole count stands.
+                                // Short by what could not be read: the last whole count stands,
+                                // or what could be counted. Remembered all the same: walked
+                                // again on every scan, one such folder on a share held each scan
+                                // for minutes (#1093). It is counted again when its own files
+                                // change, and on a deep scan.
                                 crate::log_warn!(
                                     "collection: {name}: part of it could not be read"
                                 );
-                                known.map_or(size, |c| c.size)
+                                let size = known.map_or(size, |c| c.size.max(size));
+                                lib.folder_cache
+                                    .insert(key.clone(), FolderCacheEntry { sig, size });
+                                size
                             }
                         }
                     }
@@ -833,7 +861,8 @@ pub fn scan(
                     if !deep
                         && c.size == size
                         && c.mtime == modified
-                        && c.v == super::IDENTIFY_VERSION =>
+                        && c.v == super::IDENTIFY_VERSION
+                        && !failure_worth_retrying(c, root, &it.kind) =>
                 {
                     Some(c.pkg.clone())
                 }
@@ -857,6 +886,25 @@ pub fn scan(
                         v: super::IDENTIFY_VERSION,
                     },
                 );
+            }
+            // A game folder or image that could not be read now keeps what the last scan knew of
+            // it, and one nothing is known of is said to be unread rather than left out unsaid.
+            let unread = it.kind != "pkg"
+                && pkg
+                    .as_ref()
+                    .is_some_and(|p| p.error.as_deref() == Some(identify::READ_FAILED));
+            let pkg = if unread {
+                crate::log_warn!(
+                    "collection: {}: could not be read, tried again next scan",
+                    it.abs
+                );
+                known_before(prev, root, &it.rel).or(pkg)
+            } else {
+                pkg
+            };
+            if unread && it.kind == "folder" && pkg.as_ref().is_some_and(|p| p.title_id.is_empty())
+            {
+                lib.unreadable.push(it.abs.clone());
             }
             let gid = pkg
                 .as_ref()
@@ -962,6 +1010,22 @@ pub fn scan(
     lib.games = games;
     lib.generated_at = iso_utc(secs(std::time::SystemTime::now()));
     Ok(lib)
+}
+
+/// A remembered failure to read a game folder or image on a server: scans before 13.1.30 kept
+/// one a dropped connection caused, and the game stayed unnamed for good (#1093).
+fn failure_worth_retrying(c: &PkgCacheEntry, root: &str, kind: &str) -> bool {
+    kind != "pkg" && c.pkg.error.is_some() && crate::remote::path::is_remote(root)
+}
+
+/// What the last scan knew of the item at `rel` under `root`, when it knew which game it is.
+fn known_before(prev: &Library, root: &str, rel: &str) -> Option<PkgInfo> {
+    prev.games
+        .values()
+        .flat_map(|g| &g.locations)
+        .find(|l| l.root == root && l.path == rel)
+        .and_then(|l| l.pkg.clone())
+        .filter(|p| !p.title_id.is_empty())
 }
 
 /// The cover already saved for a game, if any.
@@ -1672,6 +1736,87 @@ mod tests {
             .iter()
             .all(|f| f.abs.starts_with(&format!("remote://{id}/games/"))));
         assert_eq!(sizes, (102, 5));
+    }
+
+    /// #1093: a game folder on a server was named only after every folder in it was listed, so one
+    /// listing that failed (here, names Samba made up) left it out of the library for good, and
+    /// its other copy was no duplicate.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_game_folder_on_a_server_is_named_without_listing_all_of_it() {
+        use crate::remote::store::{conn, Protocol, Secret};
+        let param = br#"{"titleId":"PPSA02530","contentId":"UP0102-PPSA02530_00-PRAGMATA00000000",
+            "contentVersion":"01.000.000","applicationCategoryType":0}"#;
+        let r = crate::remote::pool::testing::install_global(&[
+            ("/k1093b/Pragmata/sce_sys/param.json", param),
+            ("/k1093b/Pragmata/eboot.bin", &[1u8; 100]),
+            ("/k1093b/Pragmata/data/deep/C69YSY~1.TXT", &[2u8; 50]),
+            ("/k1093b/Other/Pragmata copy/sce_sys/param.json", param),
+            ("/k1093b/Other/Pragmata copy/eboot.bin", &[1u8; 100]),
+        ]);
+        let id = r
+            .store
+            .add(conn("NAS", Protocol::Smb), Secret::None)
+            .unwrap()
+            .conn
+            .id;
+        crate::convert_source::register();
+        let root = format!("remote://{id}/k1093b");
+        let rt = tokio::runtime::Handle::current();
+        let run = move |prev: Library| {
+            let (root, rt) = (root.clone(), rt.clone());
+            tokio::task::spawn_blocking(move || {
+                scan(
+                    &[root],
+                    Some(&prev),
+                    false,
+                    None,
+                    false,
+                    &AtomicBool::new(false),
+                    &Progress::default(),
+                    Some(&rt),
+                )
+                .unwrap()
+            })
+        };
+        let is_whole = |lib: &Library| {
+            let g = &lib.games["PPSA02530"];
+            assert_eq!((g.copies, g.is_duplicate), (2, true), "{g:?}");
+            assert!(lib.unreadable.is_empty(), "{:?}", lib.unreadable);
+            // Counted whole, so the next scan does not walk it again.
+            assert_eq!(lib.folder_cache.len(), 2);
+        };
+        let first = run(Library::default()).await.unwrap();
+        is_whole(&first);
+        // A failure an older scan kept is tried again, though nothing changed on the server.
+        let mut old = first.clone();
+        old.games.clear();
+        for c in old.pkg_cache.values_mut() {
+            c.pkg = PkgInfo {
+                error: Some("listing data: timed out".into()),
+                complete: true,
+                ..PkgInfo::default()
+            };
+        }
+        is_whole(&run(old).await.unwrap());
+    }
+
+    #[test]
+    fn a_folder_that_cannot_be_read_now_keeps_the_name_it_had() {
+        let mut g = super::super::Game::default();
+        g.locations.push(Location {
+            root: "remote://x/g".into(),
+            path: "A".into(),
+            pkg: Some(PkgInfo {
+                title_id: "PPSA02530".into(),
+                ..PkgInfo::default()
+            }),
+            ..Location::default()
+        });
+        let mut prev = Library::default();
+        prev.games.insert("PPSA02530".into(), g);
+        assert!(known_before(&prev, "remote://x/g", "A").is_some());
+        assert!(known_before(&prev, "remote://x/g", "B").is_none());
+        assert!(known_before(&prev, "remote://y/g", "A").is_none());
     }
 
     /// Server names that look like escapes or separators are found, and read back, as

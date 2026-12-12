@@ -9,10 +9,14 @@
  *     allowlist (scr_path_allowed) and against what the scan saw (type, size, time), and skips it
  *     while an upload writes there or the game is running; the whole apply is refused while the
  *     console has an install queued (/user/bgft/task);
+ *   - a package, or a leftover folder, that an item of the console's own queue (console_queue.h)
+ *     still has to read is not listed by the scan and is skipped by the apply (cq_needs_path): a
+ *     queued install waits there before Sony knows of it;
  *   - an installed update is only ever removed through Sony (uninstall_patch, sony_api_lock), never
  *     by deleting files, and the removal is watched for minutes (installs are asynchronous);
  *   - deletes are unlink/rmdir in place: nothing is moved, nothing is renamed across mounts. */
 #include "storage_cleanup.h"
+#include "console_queue.h"
 #include "leases.h"
 #include "plog.h"
 
@@ -48,6 +52,9 @@
 #define SC_WALK_DEPTH 24
 /* A Sony update removal is watched this long before it is reported as still going. */
 #define SC_PATCH_WAIT_MS (5u * 60u * 1000u)
+/* ...and given up on sooner when not a byte of it has gone in this long: Sony answers 0 to a
+ * removal it then never starts (#1165: 5 minutes of nothing per update, which looked stuck). */
+#define SC_PATCH_STALL_MS (60u * 1000u)
 /* An orphaned update (B): Sony answers 0 even for a title it has no update of (measured on FW 13.60
  * with a planted /user/patch/<id>, nothing removed), so after this wait its files are deleted. */
 #define SC_ORPHAN_PATCH_WAIT_MS (30u * 1000u)
@@ -369,6 +376,38 @@ static int installed(const char *tid) {
     return G.appdb_ok ? 0 : 1;
 }
 
+/* An app folder bigger than this holds something, whatever its files are called. */
+#define SC_EMPTY_APP_MAX (64ull << 20)
+
+/* 1 when title `tid` has an app folder and nothing of the game is left (#1165): after Rebuild
+ * Database and a formatted M.2 drive the folder stays on the console, so the title reads as
+ * installed and keeps its place in the app's Games. Asked of app.db itself, so the apply can ask
+ * again. Anything unsure answers 0: app.db unreadable or still naming it, an install queued or
+ * running, a restore of it waiting, a folder that can't be read, or any file of a game. */
+static int app_folder_empty(const char *tid) {
+    char p[SC_PATH];
+    if (app_root_of(tid) < 0 || content_db_has_title(tid) != 0 || bgft_busy()) return 0;
+    for (size_t i = 0; i < N_USER_ROOTS; i++) {
+        char vol[32];
+        snprintf(vol, sizeof vol, "%s", k_user_roots[i]);
+        if (i > 0) vol[strlen(vol) - 5] = '\0'; /* "/mnt/ext0/user" -> "/mnt/ext0" */
+        snprintf(p, sizeof p, "%s/ps5upload/restore/%s", vol, tid); /* title_restore.c */
+        if (exists_path(p)) return 0;
+        snprintf(p, sizeof p, "%s/app/%s", k_user_roots[i], tid);
+        if (!exists_path(p)) continue;
+        sc_size_t sz;
+        if (tree_size(p, &sz) != 0 || sz.bytes > SC_EMPTY_APP_MAX) return 0;
+        DIR *d = opendir(p);
+        if (!d) return 0;
+        struct dirent *e;
+        int game = 0;
+        while (!game && (e = readdir(d)) != NULL) game = scr_app_file_is_game(e->d_name);
+        closedir(d);
+        if (game) return 0;
+    }
+    return 1;
+}
+
 /* Installed versions from appinfo.db (CONTENT_VERSION, else the higher of VERSION and APP_VER:
  * appinfo_version.h). */
 typedef struct {
@@ -402,6 +441,8 @@ static sc_item_t *item_new(char cat, const char *path, const char *tid) {
         return NULL;
     }
     if (strlen(path) >= SC_PATH) return NULL;
+    /* a package (or a leftover folder) an item of the console's queue still has to read: not offered */
+    if ((cat == 'C' || cat == 'D') && cq_needs_path(path)) return NULL;
     sc_item_t it;
     memset(&it, 0, sizeof it);
     it.cat = cat;
@@ -459,6 +500,11 @@ static void scan_updates(void) {
             snprintf(path, sizeof path, "%s/%s", dir, e->d_name);
             if (!is_dir_path(path)) continue;
             int inst = installed(e->d_name);
+            /* The game is gone but left its empty app folder (#1165): Sony takes the removal of its
+             * update and never does it. Listed with the games that are gone, never ticked: a game
+             * on a drive that is not connected now looks the same. */
+            int ghost = inst && G.appdb_ok && !title_row(e->d_name) && app_folder_empty(e->d_name);
+            if (ghost) inst = 0;
             sc_item_t *it = item_new(inst ? 'A' : 'B', path, e->d_name);
             if (!it) continue;
             item_size(it);
@@ -510,7 +556,7 @@ static void scan_updates(void) {
             } else {
                 snprintf(it->state, sizeof it->state, "game_gone");
                 it->action = G.can_sony ? 's' : 'd';
-                it->def = 1;
+                it->def = ghost ? 0 : 1;
             }
         }
         closedir(d);
@@ -755,15 +801,21 @@ static void scan_leftovers(void) {
         if (d) {
             struct dirent *e;
             while ((e = readdir(d)) != NULL && !G.scan_cancel) {
-                if (!scr_is_title_id(e->d_name) || scr_is_system_title(e->d_name) || installed(e->d_name)) continue;
+                if (!scr_is_title_id(e->d_name) || scr_is_system_title(e->d_name)) continue;
+                int empty = 0;
+                if (installed(e->d_name)) {
+                    empty = G.appdb_ok && !title_row(e->d_name) && app_folder_empty(e->d_name);
+                    if (!empty) continue;
+                }
                 snprintf(p, sizeof p, "%s/%s", dir, e->d_name);
                 if (!is_dir_path(p)) continue;
                 sc_item_t *it = item_new('F', p, e->d_name);
                 if (!it) continue;
                 item_size(it);
                 it->action = 'd';
-                it->def = 1;
-                snprintf(it->state, sizeof it->state, "appmeta_orphan");
+                /* Never ticked: a game on a drive that is not connected now looks the same. */
+                it->def = empty ? 0 : 1;
+                snprintf(it->state, sizeof it->state, empty ? "appmeta_no_game" : "appmeta_orphan");
             }
             closedir(d);
         }
@@ -1102,13 +1154,23 @@ static int unchanged(const sc_item_t *it) {
     return sz.bytes == it->bytes;
 }
 
-/* Waits up to `ms` for `path` to disappear. 1 gone, 0 still there, -1 Stop was asked meanwhile
- * (#714: Stop used to wait out the whole 5 minutes of every update). */
+/* Waits up to `ms` for `path` to disappear, or until it has not shrunk for SC_PATCH_STALL_MS. 1
+ * gone, 0 still there, -1 Stop was asked meanwhile (#714: Stop used to wait out the whole 5
+ * minutes of every update). */
 static int wait_gone(const char *path, uint32_t ms) {
-    uint64_t end = now_ms() + ms;
-    while (now_ms() < end) {
+    uint64_t start = now_ms(), moved = start, last = UINT64_MAX;
+    for (uint64_t t = start; t - start < ms; t = now_ms()) {
+        sc_size_t sz;
         if (!exists_path(path)) return 1;
         if (G.apply_cancel) return -1;
+        if (tree_size(path, &sz) == 0 && sz.bytes != last) {
+            last = sz.bytes;
+            moved = t;
+        }
+        if (t - moved >= SC_PATCH_STALL_MS) {
+            fprintf(stderr, "[cleanup] %s: nothing removed in %u s\n", path, SC_PATCH_STALL_MS / 1000u);
+            break;
+        }
         usleep(500u * 1000u);
     }
     return !exists_path(path);
@@ -1139,10 +1201,14 @@ static void apply_one(sc_item_t *it, int idx) {
     else if ((it->cat == 'A' || it->cat == 'B' || it->cat == 'F' || it->cat == 'E') && it->title_id[0] &&
              proc_find_pid_by_title_id(it->title_id) > 0)
         why = "game_running";
-    else if (it->cat == 'E' && bgft_busy())
-        why = "install_running";
+    else if ((it->cat == 'E' && bgft_busy()) || cq_needs_path(it->path))
+        why = "install_running"; /* (or queued since the scan: the queue's install still has to read it) */
     else if ((it->cat == 'B' || it->cat == 'E' || it->cat == 'F') && content_db_has_title(it->title_id) != 0)
         why = "game_installed"; /* came back (or app.db cannot say) since the scan */
+    else if (((it->cat == 'F' && strcmp(it->state, "appmeta_no_game") == 0) ||
+              (it->cat == 'B' && app_root_of(it->title_id) >= 0)) &&
+             !app_folder_empty(it->title_id))
+        why = "game_installed"; /* its drive is connected again, or something is installing */
     if (why) {
         finish_item(it, 2, why, 0);
         return;

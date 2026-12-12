@@ -1172,7 +1172,7 @@ test-payload: payload
 		$(PAYLOAD_DIR)/tests/pkg_name_selftest.c $(PAYLOAD_DIR)/src/pkg_info.c
 	@# One line on purpose: the stress gate replays only the lines naming the binary, so each run
 	@# unpacks its own fresh fixture (the test renames it in place) and removes it after.
-	@rm -rf $(SELFTEST_DIR)/pkg-name-fixture.pkg $(SELFTEST_DIR)/pkg-name-fixture.pkg.d && gzip -dc $(PAYLOAD_DIR)/tests/fixtures/pkg_name_fixture.pkg.gz > $(SELFTEST_DIR)/pkg-name-fixture.pkg && $(RUN_LIMITED) $(SELFTEST_DIR)/ps5upload-pkg-name-selftest $(SELFTEST_DIR)/pkg-name-fixture.pkg; rc=$$?; rm -rf $(SELFTEST_DIR)/pkg-name-fixture.pkg $(SELFTEST_DIR)/pkg-name-fixture.pkg.d; exit $$rc
+	@rm -rf $(SELFTEST_DIR)/pkg-name-ps4.pkg $(SELFTEST_DIR)/pkg-name-fixture.pkg $(SELFTEST_DIR)/pkg-name-fixture.pkg.d && gzip -dc engine/crates/ps5upload-fpkg/tests/fixtures/ps4/synthetic.pkg.gz > $(SELFTEST_DIR)/pkg-name-ps4.pkg && gzip -dc $(PAYLOAD_DIR)/tests/fixtures/pkg_name_fixture.pkg.gz > $(SELFTEST_DIR)/pkg-name-fixture.pkg && $(RUN_LIMITED) $(SELFTEST_DIR)/ps5upload-pkg-name-selftest $(SELFTEST_DIR)/pkg-name-fixture.pkg $(SELFTEST_DIR)/pkg-name-ps4.pkg; rc=$$?; rm -rf $(SELFTEST_DIR)/pkg-name-ps4.pkg $(SELFTEST_DIR)/pkg-name-fixture.pkg $(SELFTEST_DIR)/pkg-name-fixture.pkg.d; exit $$rc
 	@echo "✓ a fake package's name changes in place, as the engine changes it (same bytes), and a refused or cut-off rename leaves it as it was (#1140)"
 	@echo "Running webui offline copy lookup self-test (host build)..."
 	@cc -O2 -Wall -Wextra -Werror -I$(PAYLOAD_DIR)/include \
@@ -1469,6 +1469,16 @@ test-payload: payload
 		$(PAYLOAD_DIR)/src/webui_codec.c $(AVA1_C)/gen/ava1_gen.c $(PAYLOAD_DIR)/gen/ava1_app_gen.c $(AVA1_C)/ava1_wire.c
 	@$(RUN_LIMITED) $(SELFTEST_DIR)/ps5upload-files-handoff-selftest
 	@echo "✓ a handoff opens once, expires after two minutes, and the PC reads the same prefs as the console"
+	@echo "Running Install through a computer self-test (host build)..."
+	@cc -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=undefined -Wall -Wextra -Werror -pthread \
+		-I$(PAYLOAD_DIR)/include -I$(PAYLOAD_DIR)/smb \
+		-I$(AVA1_C) -I$(AVA1_C)/gen -I$(PAYLOAD_DIR)/gen -I$(AVA1_C)/third_party/monocypher \
+		-o $(SELFTEST_DIR)/ps5upload-install-help-selftest $(PAYLOAD_DIR)/tests/install_help_selftest.c \
+		$(PAYLOAD_DIR)/src/install_help.c $(PAYLOAD_DIR)/src/smb_shares.c $(PAYLOAD_DIR)/smb/smbd_json.c \
+		$(PAYLOAD_DIR)/smb/smbd_path.c $(AVA1_C)/third_party/monocypher/monocypher.c \
+		$(PAYLOAD_DIR)/src/webui_codec.c $(AVA1_C)/gen/ava1_gen.c $(PAYLOAD_DIR)/gen/ava1_app_gen.c $(AVA1_C)/ava1_wire.c
+	@$(RUN_LIMITED) $(SELFTEST_DIR)/ps5upload-install-help-selftest
+	@echo "✓ an engine offers, takes the page's request and reports it; timeouts, Stop and refused input all end it plainly"
 	@echo "Running the PC keyboard and mouse (vinput) self-test (host build)..."
 	@cc -O2 -Wall -Wextra -Werror -pthread -I$(PAYLOAD_DIR)/include -I$(AVA1_C) -I$(AVA1_C)/gen -I$(PAYLOAD_DIR)/gen \
 		-o $(SELFTEST_DIR)/ps5upload-vinput-selftest \

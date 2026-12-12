@@ -23,7 +23,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
-use super::cache::remove_other_elfs;
+use super::user_sources::remove_other_payload_files;
 use super::{
     atomic_write, elf_in_dir, is_safe_payload_id, replace_file, unique_suffix, Library,
     LibraryError, ReleaseInfo, TmpFile,
@@ -230,6 +230,32 @@ pub fn is_newer(latest: &str, installed: &str) -> bool {
     }
 }
 
+/// Beside `VERSION`: the release file a download came from.
+const ASSET_NAME: &str = "ASSET";
+
+pub(super) fn read_asset_name(dir: &Path) -> String {
+    std::fs::read_to_string(dir.join(ASSET_NAME))
+        .unwrap_or_default()
+        .trim()
+        .to_string()
+}
+
+/// Notes the release file in `dir` ("": not known). Only an update check reads it, so a failure
+/// to write it is not one of the download's.
+pub(super) fn keep_asset_name(dir: &Path, name: &str) {
+    let path = dir.join(ASSET_NAME);
+    if name.is_empty() || atomic_write(&path, name.as_bytes()).is_err() {
+        let _ = std::fs::remove_file(&path);
+    }
+}
+
+/// Whether the copy in `dir` is the file the catalogue picks from release `r` (or not known): a
+/// release's other file has a size of its own, which is no sign of a rebuild.
+fn is_picked_file(dir: &Path, r: &ReleaseInfo) -> bool {
+    let name = read_asset_name(dir);
+    name.is_empty() || name == r.picked_asset_name
+}
+
 /// A release that rebuilt a raw `.elf` under the same tag (a rolling `latest`): the asset's
 /// size says so where the tag cannot.
 fn rebuilt_under_same_tag(release: &ReleaseInfo, installed: &str, local_size: u64) -> bool {
@@ -269,7 +295,7 @@ fn io_err(what: impl std::fmt::Display) -> LibraryError {
 }
 
 /// Rollbacks of this library run one at a time in this process.
-fn update_lock() -> MutexGuard<'static, ()> {
+pub(super) fn update_lock() -> MutexGuard<'static, ()> {
     static LOCK: Mutex<()> = Mutex::new(());
     LOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -407,7 +433,8 @@ impl Library {
                     }
                     row.update_available = !r.picked_asset_url.is_empty()
                         && (is_newer(&r.tag, &installed)
-                            || rebuilt_under_same_tag(&r, &installed, local_size));
+                            || (is_picked_file(&self.dir.join(id), &r)
+                                && rebuilt_under_same_tag(&r, &installed, local_size)));
                     row.latest_version = r.tag;
                     row.prerelease = r.prerelease;
                     row.published_at = r.published_at;
@@ -480,20 +507,22 @@ impl Library {
         let dir = self.dir.join(id);
         let tmp = TmpFile(dir.join(format!("{name}.{}.rollback.tmp", unique_suffix())));
         std::fs::copy(&prev_elf, &tmp.0).map_err(|e| io_err(format!("copy kept copy: {e}")))?;
-        let head = std::fs::read(&tmp.0)
-            .map(|b| b.starts_with(b"\x7FELF"))
+        let is_bin = name.to_ascii_lowercase().ends_with(".bin");
+        let usable = std::fs::read(&tmp.0)
+            .map(|b| b.starts_with(b"\x7FELF") || (is_bin && !b.is_empty()))
             .unwrap_or(false);
-        if !head {
+        if !usable {
             return Err(LibraryError::new(
                 "asset_not_payload",
-                format!("the kept copy of {id} is not an ELF"),
+                format!("the kept copy of {id} is not a payload"),
             ));
         }
         replace_file(&tmp.0, &dir.join(&name))
             .map_err(|e| io_err(format!("put back {name}: {e}")))?;
-        remove_other_elfs(&dir, &name);
+        remove_other_payload_files(&dir, &name);
         atomic_write(&dir.join("VERSION"), prev_version.as_bytes())
             .map_err(|e| io_err(format!("write VERSION: {e}")))?;
+        keep_asset_name(&dir, &read_asset_name(&prev_dir));
         self.promote_previous(id, staged)?;
 
         self.note_applied(AppliedUpdate {
@@ -515,7 +544,7 @@ impl Library {
         })
     }
 
-    fn note_applied(&self, a: AppliedUpdate) -> Result<(), LibraryError> {
+    pub(super) fn note_applied(&self, a: AppliedUpdate) -> Result<(), LibraryError> {
         self.edit_update_state(|s| {
             for row in s.rows.iter_mut().filter(|r| r.payload_id == a.payload_id) {
                 row.previous_version = Some(a.from.clone()).filter(|v| !v.is_empty());
@@ -529,7 +558,7 @@ impl Library {
     }
 
     /// A copy of the current file and its VERSION in a staging folder beside the cache.
-    fn stage_current(&self, id: &str) -> Result<StagingDir, LibraryError> {
+    pub(super) fn stage_current(&self, id: &str) -> Result<StagingDir, LibraryError> {
         let dir = self.dir.join(id);
         sweep_stale_staging(&dir);
         let current = super::elf_in_dir(&dir).ok_or_else(|| {
@@ -547,12 +576,17 @@ impl Library {
         let version = std::fs::read(dir.join("VERSION")).unwrap_or_default();
         std::fs::write(staging.0.join("VERSION"), version)
             .map_err(|e| io_err(format!("keep VERSION: {e}")))?;
+        keep_asset_name(&staging.0, &read_asset_name(&dir));
         Ok(staging)
     }
 
     /// Make a staging folder the kept copy, replacing the one kept before. Both folders are in
     /// the payload's own cache folder: the renames never leave it.
-    fn promote_previous(&self, id: &str, staged: StagingDir) -> Result<(), LibraryError> {
+    pub(super) fn promote_previous(
+        &self,
+        id: &str,
+        staged: StagingDir,
+    ) -> Result<(), LibraryError> {
         let dir = self.dir.join(id);
         let prev = dir.join(PREVIOUS_DIR);
         let old = StagingDir(dir.join(format!("{PREVIOUS_DIR}.{}.old.tmp", unique_suffix())));

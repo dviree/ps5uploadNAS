@@ -907,6 +907,12 @@ in the web UI (the helper it sends lets it in), or press **Allow** for it in the
 prompt, or the PS5's card in **Connection**). If Send helper says the loader (port 9021) isn't running, load elfldr
 on the PS5 again first.
 
+**Q: Can Docker keep PS5Upload's settings outside `/data`?**
+Yes. Mount a place for them and say so: `-e PS5UPLOAD_DATA_DIR=/config -v ps5upload-config:/config`.
+To bring the settings you have along, stop the container and copy what is **inside** `.ps5upload`
+in your `/data` folder into that place first (copy hidden files too). Downloads and game packages
+stay in `/data`.
+
 **Q: Docker or a NAS says "Permission denied" when I save or upload.**
 The image runs as UID:GID 65532 and keeps its state in `/data`. If you bind-mount a folder someone
 else owns, the engine names the folder, its own UID:GID and the folder's owner. Either set `user:`
@@ -2979,6 +2985,33 @@ Both (12.0.0).
   is stored on this computer. On SMB, NFS and SFTP a build that was cut off picks up where it
   stopped; FTP and WebDAV start the file over. Images work as plain `.exfat`, `.ffpkg` or `.ffpfs`,
   or `.exfat` with zstd packs.
+
+**Q: Can Workshop do its work on another drive, so the output drive isn't doing everything?**
+Yes. Set **Work folder** under **③ Options** to a fast drive with room for the whole result (in
+Docker, a folder mounted into the container). Server copies, unpacked archives, LZ4 packs and the
+build with its read-back all happen there; only the checked result goes to the **Output folder**:
+a rename on the same drive, otherwise a copy shown as **Move to output** (read back in full with
+**Full verify**). If the move fails or is stopped, the result stays in `ps5upload-work/` and
+converting the same game again with the same settings only finishes the move: a server archive
+isn't copied again and an archive isn't unpacked again, and **Full verify** or **keep both**
+doesn't count as other settings. You never have to clear it by hand: converting with other
+settings, or a game on this computer changed since, removes it and builds anew, and one no
+conversion comes back for is removed after 7 days. Empty, or the same folder as the Output folder,
+everything happens in the Output folder. A work folder inside the game folder being converted is
+refused. Builds sent straight to a PS5 or a server don't use it, and neither does an archive
+unpacked with **Free the archive's space while it unpacks**: once the archive is gone, that
+folder is the game's only copy, so it stays in the Output folder.
+
+**Q: Can Workshop leave out languages I don't use, to make a game smaller?**
+Yes, but it's a risk. Under **③ Options**, open **Leave out languages (advanced)** and press **Find
+languages**: it lists the languages the game's file and folder names point to (like
+`lang_fr_voice.archive`, `pakchunk1-fr.pak` or `Localization/fr-FR/`), each with its size, file
+count and a few example files. Nothing is ticked; tick the ones to leave out and it shows about how
+much that saves. Only names are matched, never what is in the files, so check the examples. A game
+that needs a file you left out may crash, freeze while loading, or have no voices or text, also if
+the PS5's language is changed later; a game update may fail or need the files back. Your game
+folder is not changed, so keep it and convert again with nothing ticked if the game misbehaves. The
+choice is for that one build only. Not for PS4 games.
 
 **Q: How do I convert a game to zstd packs (the smallest size)?**
 It's in **Convert**, in every desktop build (Windows, macOS, Linux) and the Docker image; no extra
