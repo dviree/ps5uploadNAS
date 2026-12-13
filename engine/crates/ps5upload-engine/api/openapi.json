@@ -4527,6 +4527,21 @@
         ],
         "type": "object"
       },
+      "EndBody": {
+        "properties": {
+          "addr": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "x-aliases": [
+              "console",
+              "host"
+            ]
+          }
+        },
+        "type": "object"
+      },
       "EngineCaps": {
         "description": "Capability flags the UI feature-detects.",
         "properties": {
@@ -5922,20 +5937,6 @@
           "enabled": {
             "type": [
               "boolean",
-              "null"
-            ]
-          }
-        },
-        "type": "object"
-      },
-      "ForgetBody": {
-        "properties": {
-          "all": {
-            "type": "boolean"
-          },
-          "id": {
-            "type": [
-              "string",
               "null"
             ]
           }
@@ -12139,6 +12140,21 @@
           }
         ]
       },
+      "OwnerBody": {
+        "properties": {
+          "addr": {
+            "type": "string",
+            "x-aliases": [
+              "console",
+              "host"
+            ]
+          }
+        },
+        "required": [
+          "addr"
+        ],
+        "type": "object"
+      },
       "PackageBrief": {
         "description": "What a package's header says, when it could be read.",
         "properties": {
@@ -16662,40 +16678,6 @@
           "fw_required",
           "patchable",
           "source"
-        ],
-        "type": "object"
-      },
-      "SeatBody": {
-        "properties": {
-          "addr": {
-            "type": "string",
-            "x-aliases": [
-              "console",
-              "host"
-            ]
-          },
-          "id": {
-            "description": "A guest's id: how a viewer (no player number) is named.",
-            "minimum": 0,
-            "type": [
-              "integer",
-              "null"
-            ]
-          },
-          "player": {
-            "minimum": 0,
-            "type": [
-              "integer",
-              "null"
-            ]
-          },
-          "to": {
-            "description": "2-4: another pad; 1: give Player 1 (the stream's controller); \"back\": take Player 1 back;\n\"watch\": to watching; \"seat\": a viewer to the lowest free player."
-          }
-        },
-        "required": [
-          "addr",
-          "to"
         ],
         "type": "object"
       },
@@ -21320,6 +21302,46 @@
         "required": [
           "addr"
         ],
+        "type": "object"
+      },
+      "engine.join.self_play.AddrBody": {
+        "properties": {
+          "addr": {
+            "type": "string",
+            "x-aliases": [
+              "console",
+              "host"
+            ]
+          }
+        },
+        "required": [
+          "addr"
+        ],
+        "type": "object"
+      },
+      "engine.join.self_play.ForgetBody": {
+        "properties": {
+          "id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "type": "object"
+      },
+      "engine.join_history.ForgetBody": {
+        "properties": {
+          "all": {
+            "type": "boolean"
+          },
+          "id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
         "type": "object"
       },
       "engine.link.LinkKind": {
@@ -30341,7 +30363,7 @@
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/ForgetBody"
+                "$ref": "#/components/schemas/engine.join_history.ForgetBody"
               }
             }
           },
@@ -30761,7 +30783,7 @@
     },
     "/api/join/netcheck": {
       "get": {
-        "description": "`GET /api/join/netcheck?run=1`: Play Rooms' connection check, for friends on other networks\n(this computer only). Answers the last report: `{\"ran\": true, \"age_s\": n, \"tier\": \"open\" |\n\"moderate\" | \"strict\" | \"unknown\", \"open_by\", \"tell\", \"stun\", \"router\", \"ipv6\", \"firewall\",\n\"port\", \"room_open\"}`, or `{\"ran\": false}` before the first check. With `run=1` it checks first.\nRead-only: nothing is changed on the router or the computer, and no address is in the answer.",
+        "description": "`GET /api/join/netcheck?run=1`: Play Rooms' connection check, for friends on other networks\n(this computer only). Answers the last report: `{\"ran\": true, \"age_s\": n, \"tier\": \"open\" |\n\"moderate\" | \"strict\" | \"unknown\", \"open_by\", \"tell\", \"stun\", \"router\", \"ipv6\", \"firewall\",\n\"port\", \"room_open\", \"docker_desktop\"}`, or `{\"ran\": false}` before the first check\n(`docker_desktop`: the engine runs in Docker Desktop's VM and can't open a port on the router).\nWith `run=1` it checks first.\nRead-only: nothing is changed on the router or the computer, and no address is in the answer.",
         "parameters": [
           {
             "description": "`1`: run the check now (a few seconds) and answer its report.",
@@ -30867,6 +30889,130 @@
             "required": true
           },
           "response_schema": "json-unknown"
+        }
+      }
+    },
+    "/api/join/owner": {
+      "post": {
+        "description": "`POST /api/join/owner {addr}`: \"Play as me\", a private link for the host's own device (the\nhost's API only, never a guest's). Whoever opens it plays as the host: the stream's own\ncontroller (Player 1, the signed-in user), merged with the host's own controller here, with\nno ask. One at a time: a new one ends the old one and whoever is on it. The first device that\nopens it has it. Answers `{\"owner_link\": {url, works, lan_url, made_s, opened, guest}}` (as\n`owner_link` in `GET /api/join`); 409 `closed` (no room open on `addr`), 500 `no_random`.",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/OwnerBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "owner_link": {}
+                  },
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Success."
+          },
+          "403": {
+            "$ref": "#/components/responses/Error",
+            "description": "Refused by the engine's address, Origin or Host guards."
+          },
+          "409": {
+            "$ref": "#/components/responses/Error",
+            "description": "Conflict"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error",
+            "description": "Engine error"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error",
+            "description": "Any other failure, in the same shape."
+          }
+        },
+        "summary": "\"Play as me\", a private link for the host's own device (the host's API only, never a guest's)",
+        "tags": [
+          "play-together"
+        ],
+        "x-ps5upload": {
+          "access": "loopback",
+          "console": {
+            "aliases": [
+              "console",
+              "host"
+            ],
+            "in": "body",
+            "name": "addr",
+            "required": true
+          },
+          "response_schema": "literal"
+        }
+      }
+    },
+    "/api/join/owner/end": {
+      "post": {
+        "description": "`POST /api/join/owner/end {addr}`: ends the host's \"Play as me\" link. It stops working, and\nthe device on it is told `{\"bye\": \"ended\"}` and let go (what it held is released). The host's\nstream, the room and every other guest stay. `{\"ok\": true}` (also when there was none); 409\n`closed` (no room open on `addr`).",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/OwnerBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "ok": {
+                      "type": "boolean"
+                    }
+                  },
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Success."
+          },
+          "403": {
+            "$ref": "#/components/responses/Error",
+            "description": "Refused by the engine's address, Origin or Host guards."
+          },
+          "409": {
+            "$ref": "#/components/responses/Error",
+            "description": "Conflict"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error",
+            "description": "Any other failure, in the same shape."
+          }
+        },
+        "summary": "Ends the host's \"Play as me\" link",
+        "tags": [
+          "play-together"
+        ],
+        "x-ps5upload": {
+          "access": "loopback",
+          "console": {
+            "aliases": [
+              "console",
+              "host"
+            ],
+            "in": "body",
+            "name": "addr",
+            "required": true
+          },
+          "response_schema": "literal"
         }
       }
     },
@@ -31897,12 +32043,66 @@
     },
     "/api/join/seat": {
       "post": {
-        "description": "`POST /api/join/seat`: Move to Player N, Give Player 1, Take Player 1 back.",
+        "responses": {
+          "200": {
+            "description": "Success. The handler builds this answer in a way the generator cannot read."
+          },
+          "403": {
+            "$ref": "#/components/responses/Error",
+            "description": "Refused by the engine's address, Origin or Host guards."
+          },
+          "default": {
+            "$ref": "#/components/responses/Error",
+            "description": "Any other failure, in the same shape."
+          }
+        },
+        "tags": [
+          "play-together"
+        ],
+        "x-ps5upload": {
+          "access": "loopback",
+          "response_schema": "none"
+        }
+      }
+    },
+    "/api/join/self": {
+      "get": {
+        "description": "`GET /api/join/self`: \"Play from another device\" as the host's card shows it: the\naddress to open (`page`, `page_url`), whether codes work now (`ready`, `why`: `internet_off`,\n`no_hub`, `hub_old`, `offline`, `hub_refused`), the code (`code`: `{code, display,\nexpires_in_s, console}` or null), the device playing now (`active`), the remembered devices\n(`devices`: `{id, name, added_unix, last_used_unix, console}`) and the host's name.",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Success: JSON the engine does not describe field by field, often what the console sent."
+          },
+          "403": {
+            "$ref": "#/components/responses/Error",
+            "description": "Refused by the engine's address, Origin or Host guards."
+          },
+          "default": {
+            "$ref": "#/components/responses/Error",
+            "description": "Any other failure, in the same shape."
+          }
+        },
+        "tags": [
+          "play-together"
+        ],
+        "x-ps5upload": {
+          "access": "loopback",
+          "response_schema": "json-unknown"
+        }
+      }
+    },
+    "/api/join/self/code": {
+      "post": {
+        "description": "`POST /api/join/self/code {addr}`: a new code for `addr` (the old one stops working), good\nfor 10 minutes and once. Answers the view; 409 `internet_off` (Settings › Play Together ›\nInvites work is Home network only) or `no_hub` (no usable hub or certificate), 500\n`no_random`.",
         "requestBody": {
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/SeatBody"
+                "$ref": "#/components/schemas/engine.join.self_play.AddrBody"
               }
             }
           },
@@ -31912,58 +32112,29 @@
           "200": {
             "content": {
               "application/json": {
-                "schema": {
-                  "properties": {
-                    "ok": {
-                      "type": "boolean"
-                    },
-                    "player": {
-                      "minimum": 0,
-                      "type": "integer"
-                    }
-                  },
-                  "type": "object"
-                }
+                "schema": {}
               }
             },
-            "description": "Success."
-          },
-          "400": {
-            "$ref": "#/components/responses/Error",
-            "description": "Bad request"
+            "description": "Success: JSON the engine does not describe field by field, often what the console sent."
           },
           "403": {
             "$ref": "#/components/responses/Error",
             "description": "Refused by the engine's address, Origin or Host guards."
           },
           "409": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "anyOf": [
-                    {
-                      "$ref": "#/components/schemas/Error"
-                    },
-                    {
-                      "properties": {
-                        "error": {
-                          "type": "string"
-                        }
-                      },
-                      "type": "object"
-                    }
-                  ]
-                }
-              }
-            },
+            "$ref": "#/components/responses/Error",
             "description": "Conflict"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error",
+            "description": "Engine error"
           },
           "default": {
             "$ref": "#/components/responses/Error",
             "description": "Any other failure, in the same shape."
           }
         },
-        "summary": "Move to Player N, Give Player 1, Take Player 1 back",
+        "summary": "A new code for `addr` (the old one stops working), good for 10 minutes and once",
         "tags": [
           "play-together"
         ],
@@ -31978,7 +32149,102 @@
             "name": "addr",
             "required": true
           },
-          "response_schema": "literal"
+          "response_schema": "json-unknown"
+        }
+      }
+    },
+    "/api/join/self/end": {
+      "post": {
+        "description": "`POST /api/join/self/end {addr?}`: the code stops working and the device playing now (on\n`addr`, or any) is let go, told `{\"bye\": \"ended\"}`. Nothing else changes: the host's stream,\na Play Room and its guests stay. Answers the view.",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/EndBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Success: JSON the engine does not describe field by field, often what the console sent."
+          },
+          "403": {
+            "$ref": "#/components/responses/Error",
+            "description": "Refused by the engine's address, Origin or Host guards."
+          },
+          "default": {
+            "$ref": "#/components/responses/Error",
+            "description": "Any other failure, in the same shape."
+          }
+        },
+        "summary": "The code stops working and the device playing now (on `addr`, or any) is let go, told `{\"bye\": \"ended\"}`",
+        "tags": [
+          "play-together"
+        ],
+        "x-ps5upload": {
+          "access": "loopback",
+          "console": {
+            "aliases": [
+              "console",
+              "host"
+            ],
+            "in": "body",
+            "name": "addr",
+            "required": false
+          },
+          "response_schema": "json-unknown"
+        }
+      }
+    },
+    "/api/join/self/forget": {
+      "post": {
+        "description": "`POST /api/join/self/forget {id}`: forgets a remembered device (it needs a code again), and\nlets it go if it plays now. Answers the view; 404 `no_device`.",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/engine.join.self_play.ForgetBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Success: JSON the engine does not describe field by field, often what the console sent."
+          },
+          "403": {
+            "$ref": "#/components/responses/Error",
+            "description": "Refused by the engine's address, Origin or Host guards."
+          },
+          "404": {
+            "$ref": "#/components/responses/Error",
+            "description": "Not found"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error",
+            "description": "Any other failure, in the same shape."
+          }
+        },
+        "summary": "Forgets a remembered device (it needs a code again), and lets it go if it plays now",
+        "tags": [
+          "play-together"
+        ],
+        "x-ps5upload": {
+          "access": "loopback",
+          "response_schema": "json-unknown"
         }
       }
     },
@@ -46650,9 +46916,7 @@
               "application/json": {
                 "schema": {
                   "properties": {
-                    "base64": {
-                      "type": "string"
-                    },
+                    "base64": {},
                     "size": {
                       "minimum": 0,
                       "type": "integer"

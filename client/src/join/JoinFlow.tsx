@@ -4,7 +4,8 @@ import { Users } from "lucide-react";
 import { useTr } from "../state/lang";
 import { tokenKey } from "../lib/joinClient";
 import { joinAppLink } from "../lib/joinProtocol";
-import { JoinView, coarsePointer } from "./JoinView";
+import { JoinView, TeslaBar, coarsePointer } from "./JoinView";
+import { isTesla } from "./tesla";
 import { holdWhileJoined, JoinSession, restartsAfterCache } from "./session";
 import type { JoinTransport } from "./rtcTransport";
 import type { NetPath } from "./netPath";
@@ -52,7 +53,7 @@ export async function lanTakesViewers(socketUrl: string, get: typeof fetch = fet
 /** Fill the screen, where the browser allows (Android Chrome does). From upright (the Full screen
  *  button) it also holds the phone sideways; from a turn it does not, so turning upright again
  *  can leave. */
-async function pageFullscreen(on: boolean): Promise<void> {
+export async function pageFullscreen(on: boolean): Promise<void> {
   try {
     if (on) {
       const upright = !sidewaysNow();
@@ -80,6 +81,8 @@ export function JoinFlow({
   internet,
   room = null,
   hostKeys,
+  me = false,
+  onCancel = backToRooms,
 }: {
   url: string;
   invite: string | null;
@@ -98,6 +101,11 @@ export function JoinFlow({
   /** What the host is known by before joining (lib/room/played `friendKeys`), for its friend
    *  pass. A room is known by its lobby. */
   hostKeys?: string[];
+  /** "Play as me" (`&me=1`): the host's own private link. Joined at once as the host, no name
+   *  step and no "How do you want to play?". */
+  me?: boolean;
+  /** Cancel on a room's name step (absent: back to the Rooms list it came from). */
+  onCancel?: () => void;
 }) {
   const tr = useTr();
   const hubDown = useHubDown(transport && internet !== false ? url : null, lanUrl);
@@ -114,7 +122,7 @@ export function JoinFlow({
   // on a host's own page has no link. Not after a reload while joined.
   const [chose, setChose] = useState(false);
   const [step, setStep] = useState<"choose" | "ps5" | "name">(() =>
-    (invite || room) && !hasPlace(invite) && choiceNeeded() ? "choose" : "name",
+    (invite || room) && !me && !hasPlace(invite) && choiceNeeded() ? "choose" : "name",
   );
   // "Play on my PS5 / PS4" on a self-hosted page with its own hub (#1166): the console is found
   // and handed the invite there. Null: the website's own page does it.
@@ -190,6 +198,7 @@ export function JoinFlow({
       path,
       friendKeys: keys,
       ...role,
+      ...(me ? { owner: true } : {}),
       ...(room ? { internet: true, ...(room.tag ? { hostTag: room.tag } : {}) } : internet === undefined ? {} : { internet }),
     });
     setSession(s);
@@ -200,7 +209,8 @@ export function JoinFlow({
   // A reload while playing resumes the place without asking again.
   useEffect(() => {
     // (No role: the place says whether it is a seat or a viewer's.)
-    if (!session && !room && hasPlace(invite) && name.trim()) void go(name, password, false);
+    // "Play as me": straight in, under this device's name (the host sees "Playing as you from …").
+    if (!session && !room && (hasPlace(invite) || me) && name.trim()) void go(name, password, false);
     // Once, on load.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -343,7 +353,7 @@ export function JoinFlow({
         {room && (
           <button
             type="button"
-            onClick={backToRooms}
+            onClick={onCancel}
             className="w-full rounded-full py-2 text-sm text-white/70 hover:text-white"
             data-testid="join-cancel"
           >
@@ -351,6 +361,11 @@ export function JoinFlow({
           </button>
         )}
         {hubDown && lanUrl && <OpenOnWifi href={lanUrl} />}
+        {isTesla() && (
+          <div className="flex justify-center">
+            <TeslaBar onFull={() => void pageFullscreen(true)} tip={false} />
+          </div>
+        )}
         {room && (
           <button type="button" className="block w-full text-center text-xs text-white/60 underline" onClick={notice.show} data-testid="room-rules">
             {tr("room_notice_link", undefined, "Rules & responsibility")}

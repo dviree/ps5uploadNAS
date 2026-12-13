@@ -6,6 +6,24 @@ What's new in ps5upload, written for humans.
 
 ## Unreleased
 
+- **Play from another device:** under Play, **Play from another device** gives you a short address (ps5upload.phantomptr.com/me) and a code to type on your other device, such as your car's browser, to play your PS5 as yourself. No Play Room needed; the code works once, for 10 minutes. Choose **Remember** to come straight in next time, and forget a device from home at any time. Not tested on a PS5 or in a car yet.
+- **A page for your car:** bookmark ps5upload.phantomptr.com/car in your car's browser. It has two big buttons, **Play my PS5** and **Join a room** (with a friend's room code), plus Full screen and a tip for pairing a controller. Not tested in a car yet.
+- **Play Room panel:** the Invite, Asks and On the TV steps were squashed by the new **Play as me** box in 13.1.34. They have their room back, and **Play as me** is now **Play from another device**.
+
+## 13.1.34
+
+- **Play Rooms from Docker Desktop:** when PS5Upload runs in Docker Desktop on a Mac or Windows PC, it can't open a port on your router, so friends on mobile data may not get in. The connection check and the invite now say so, and suggest hosting from the PS5Upload app on that computer or running the Docker version on a Linux server.
+- **Joining from a Tesla:** the join page has a Full screen button that hides the car browser's address bar, and a tip for pairing a controller in the car. Not tested in a car yet.
+- **Play as me:** in your Play Room, **Play as me (private link)** makes a link for your own devices, such as your car's browser. Whoever opens it plays your PS5 as you (Player 1, your account) with no asking, while your controller at home keeps working. The link works on the first device that opens it, and **End** stops it at any time without stopping your game. If your game isn't running, the page waits for you to start Play. Not tested on a PS5 yet.
+
+## 13.1.33
+
+- **Automatic save backups:** the Saves screen now shows when the last check ran, even when nothing had changed, so it is clear backups are still running (#1187).
+- **Library: copies of a game:** a game's page counted every file it found as a copy, updates, DLC and a backport's small files too, so a game could say "7 copies on your drives" with two. It now counts full copies the way the library list does (#1093).
+- **Workshop: PS4 games with several trophy lists:** a dump can hold an extra `trophy00.trp`, a second copy of the game's first trophy file, which the game doesn't list. With it in the package, the PS5 refused to start the game ("The data is corrupted"). The Workshop now leaves that file out of PS4 packages, and warns before building when the trophy files don't match the trophy lists the game names. Not tested on a console yet; thanks to Casaca87 for finding the cause (#1222).
+
+## 13.1.32
+
 - **Library on a network share:** a backport (PS5 update) package on a share is now named from its file name instead of being read in full, so scans no longer sit on it for minutes. A game folder that can't be read completely is no longer walked again on every scan. **Stop scan** now stops sooner (#1093).
 - **Library folders:** adding or removing several folders in the Folders window now starts one scan when you close it, instead of one scan per change (#1093).
 

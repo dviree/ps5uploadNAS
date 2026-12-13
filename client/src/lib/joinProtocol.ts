@@ -43,6 +43,10 @@ export type RefuseWhy =
   /** Too many knocks on the room at once; this device is already asking (another tab). */
   | "busy"
   | "already_asking"
+  /** "Play from another device" (engine join_self.rs): this remembered device is no longer known
+   *  there (forgotten, or its proof was wrong), or the host turned internet play off. */
+  | "device"
+  | "internet_off"
   | "refused";
 
 /** How a joined guest's game ended, from the engine (`{"bye": …}`). */
@@ -57,7 +61,9 @@ export type ByeWhy =
   /** The host needed their stream's controller back and no other controller was free. */
   | "seat_taken"
   /** The host removed them from the room (Play Rooms' word for kicked). */
-  | "removed";
+  | "removed"
+  /** "Play as me": the host ended their private link. */
+  | "ended";
 
 /** Why an internet invite's connection could not be made (or was refused), join/rtcTransport. */
 export type NetWhy =
@@ -238,9 +244,20 @@ export type ServerMessage =
   /** A resume held until the host plays again (`{"stage":"waiting","why":"host_stopped"}`). */
   | { kind: "waiting" }
   /** `track`: the pictures come on the internet connection's video track (join/rtcTransport). */
-  | { kind: "joined"; player: number; token: string; hevc: boolean; track: boolean; audio: boolean; friend?: string; viewer?: ViewerInfo }
+  | {
+      kind: "joined";
+      player: number;
+      token: string;
+      hevc: boolean;
+      track: boolean;
+      audio: boolean;
+      friend?: string;
+      viewer?: ViewerInfo;
+      /** "Play as me" (`"role": "owner"`): the host on their own device, as whom (`host`). */
+      owner?: { host: string | null };
+    }
   /** `allowed`: with `full`, how many players the room takes. */
-  | { kind: "refused"; why: RefuseWhy; triesLeft?: number | null; suggest?: string | null; allowed?: number }
+  | { kind: "refused"; why: RefuseWhy; triesLeft?: number | null; suggest?: string | null; allowed?: number; /** Seconds to wait (`busy`). */ waitS?: number }
   /** Viewers: a pause or the leave to talk changed; the host moved this guest between a seat
    *  and watching (same connection); the answer to this viewer's ask for a seat. */
   | { kind: "viewer"; viewer: ViewerInfo }
@@ -408,6 +425,8 @@ export function readGuestRoom(v: unknown): GuestRoom | null {
 }
 
 const REFUSE: ReadonlySet<string> = new Set([
+  "device",
+  "internet_off",
   "key",
   "expired",
   "full",
@@ -439,6 +458,7 @@ const BYE: Readonly<Record<string, ByeWhy>> = {
   lost: "pad_lost",
   seat_taken: "seat_taken",
   removed: "removed",
+  ended: "ended",
 };
 const GUEST_STATES: ReadonlySet<string> = new Set(["asking", "picking_user", "playing", "reconnecting", "left"]);
 
@@ -485,6 +505,7 @@ function readValue(v: Record<string, unknown>): ServerMessage | null {
       audio: v.audio === true,
       ...(friend ? { friend } : {}),
       ...(v.role === "viewer" ? { viewer: readViewer(v.viewer) } : {}),
+      ...(v.role === "owner" ? { owner: { host: typeof v.host === "string" && v.host.trim() ? v.host.trim().slice(0, 64) : null } } : {}),
     };
   }
   // The host moved this guest between a seat and watching: `{"role": {"role", "player", "was"}}`,
@@ -504,12 +525,14 @@ function readValue(v: Record<string, unknown>): ServerMessage | null {
     const why = String(v.why ?? "");
     const nt = v.name_taken as { suggest?: unknown } | undefined;
     const triesLeft = numOr(v.tries_left);
+    const waitS = numOr(v.wait_s);
     const allowed = numOr(v.allowed);
     const suggest = strOr(v.suggest) ?? strOr(nt?.suggest);
     return {
       kind: "refused",
       why: REFUSE.has(why) ? (why as RefuseWhy) : "refused",
       ...(triesLeft != null ? { triesLeft } : {}),
+      ...(waitS != null ? { waitS } : {}),
       ...(suggest ? { suggest } : {}),
       ...(allowed != null && allowed > 0 ? { allowed } : {}),
     };
