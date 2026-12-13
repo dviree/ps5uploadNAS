@@ -4,6 +4,7 @@
 
 - 2026-12-13: merged upstream v13.1.35 (clean merge; Dockerfile.webui copies site/me and
   site/car). 9255 client tests, tsc, eslint and engine api_surface/lz4/fpkg_api tests pass.
+  5a9d9061 Docker build green and published.
   Open: Forge 0.6.4 / ampr-emu-ng 0.5.3 wait for the owner's OK.
 - 2026-12-12: CLAUDE.md tuned on the owner's workflow notes: plans go to BACKLOG, /compact in
   long sessions, and a fixed "Uppdatera" recipe. Open: Forge 0.6.4 / ampr-emu-ng 0.5.3 wait for
