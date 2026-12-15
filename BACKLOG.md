@@ -4,7 +4,8 @@
 
 - 2026-12-15: merged upstream v13.1.38 (README kept; Dockerfile.webui copies site/play and
   site/car whole). 9305 client tests, tsc, eslint and engine api_surface/lz4/fpkg_api tests
-  pass. Open: Forge 0.6.4 / ampr-emu-ng 0.5.3 wait for the owner's OK.
+  pass. cef5076c Docker build green and published. Open: Forge 0.6.4 / ampr-emu-ng 0.5.3
+  wait for the owner's OK.
 - 2026-12-13: merged upstream v13.1.35 (clean merge; Dockerfile.webui copies site/me and
   site/car). 9255 client tests, tsc, eslint and engine api_surface/lz4/fpkg_api tests pass.
   5a9d9061 Docker build green and published.
