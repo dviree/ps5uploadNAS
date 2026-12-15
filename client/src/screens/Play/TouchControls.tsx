@@ -387,6 +387,8 @@ export function TouchControls({
       ref={root}
       className={`pointer-events-none absolute z-10 select-none [-webkit-touch-callout:none] ${deck ? "inset-x-0 bottom-0" : "inset-0"}`}
       style={{ top: deck ? deckTop : undefined, ["--k" as string]: k }}
+      // A controller has one layout: its D-pad is on the left and □ left of ○ in every language.
+      dir="ltr"
       data-testid="rp-touch"
       data-layout={layout}
       data-scale={k}
@@ -410,6 +412,7 @@ export function TouchControls({
         {/* The touchpad: a faint wide panel, top middle (between the shoulders when upright). */}
         <div
           aria-label={tr("rp_touch_touchpad", undefined, "Touchpad")}
+          data-touchpad-strip=""
           onPointerDown={(e) =>
             down(e, (el) => ({ kind: "touchpad", rect: el.getBoundingClientRect(), x0: e.clientX, y0: e.clientY, pressed: true }))
           }

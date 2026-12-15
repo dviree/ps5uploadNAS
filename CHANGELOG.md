@@ -6,6 +6,34 @@ What's new in ps5upload, written for humans.
 
 ## Unreleased
 
+- **Uploads no longer hang after a dropped connection.** When the connection to the PS5 dropped and came back quickly, for example on weak Wi-Fi, the PS5 could lose the file list your computer had just sent again. The upload then sat still for 10 minutes and failed. It now carries on.
+- **"Install from link": updates are no longer refused with "This link is a file, not a package" (#1232).** Some game updates hold only the parts that changed, and the link check didn't know that kind. They now show the game's name and install like any other update. Not tested with a real update from a link yet.
+- **Copying big files on the PS5 can be faster.** The PS5 now reads the next part of a file while it still writes the one before. Copying 16 GB from a USB drive to a PS5's internal storage took 94 seconds instead of 120. Copies that were already limited by the drive they write to stay the same. Update the helper on the PS5 to get this.
+- **Check files on the PS5 after writing: uploads no longer wait for the check.** On a fast connection (2.5G or more) the upload used to pause whenever the check fell behind. Now the PS5 finishes writing first and checks the rest right after, so you may see "Checking on the PS5" for a little longer at the end. Every byte is still checked. In copies on our own PS5s the total was 1 to 6% shorter; not tested with a USB network adapter yet (#986).
+- **File checksums on the PS5** read big files in larger pieces.
+- Under the hood: AVA1 1.0.18, and a Play Rooms test that failed now and then is fixed (#1220).
+
+## 13.1.37
+
+- **PS button on a Mac: presses no longer get lost in Play.** Sometimes macOS stops passing a PlayStation controller's PS button on to apps until the controller is reconnected, so it did nothing on the PS5 (seen with a DualSense Edge). The app now reads the button from the controller itself, like its touchpad: a short press opens the control center, a long one the home screen.
+- **One place to choose the PS5:** **Play › Another device** and **Settings › This PS5** had their own PS5 list that could name a different PS5 than the tab at the top. Both now use the PS5 picked in the top tabs, and stay open when you pick another one.
+- **Play Rooms on a phone: the chat and mic buttons no longer cover R1 and ○ (#1236).** With the on-screen controller showing, they sit together in a free spot: under the touchpad strip when you hold the phone sideways, above the controller when you hold it upright.
+- **Games library: show only games, or only apps & homebrew (#1233).** A new filter next to PS5 / PS4, and the two work together. A title counts as an app when it says so itself or when its ID isn't a store one; homebrew that uses a store ID and calls itself a game stays with the games.
+- **Name a game when installing it from a USB drive (#1230).** **Upload & Install › Install from USB / external drive** has **Install with another name…** in a package's "…" menu, and **Files** asks for the name when you press **Install** on a package. The PS5 installs a copy, and only that copy gets the new name: your file on the drive isn't changed. It works for fake packages, not official ones. Send the new helper to the PS5 first.
+- **Installing homebrew such as PS5Upload Play: no more long wait at "verifying".** When an app's ID starts with `FAKE`, PS5Upload never noticed that the PS5 had finished, waited about 4 minutes and then said it couldn't confirm the install. It now sees it within seconds.
+
+## 13.1.36
+
+- **Play your PS5 from anywhere, with nobody at home:** your other device (a car, a laptop, a TV, a phone) now starts Play itself. Type the code from home once, or choose **Remember**, and press Play: PS5Upload at home wakes the PS5, starts the stream and shows each step on your device. When you leave, Play ends by itself in a minute or two. At home you see one line with who is playing, **End** and **Watch here**, and the computer stays awake while you play. To keep the old way, turn off **Let my devices start Play and wake the PS5**. Not tested in a car yet.
+- **Play has three tabs:** **Play here**, **Another device** and **Rooms**. Under **Another device** you get the code, rename or forget your devices and choose the picture for them, or play a PS5 at another place on this device with a code from there.
+- **New page, ps5upload.phantomptr.com/play:** play your own PS5, join a friend's room or find an open one, from any browser. **My PS5** and **Rooms** share its menu, and any code box takes a room code, a code from home or a link.
+- **Full screen in a Tesla:** the page now checks whether the address bar really went away, and if not shows the way through YouTube step by step, before you type a code. Not tested in a car yet.
+- **On-screen controller in Arabic and Persian:** the buttons are no longer mirrored.
+- **Delete copies on a server:** a game's page can now delete copies kept on a saved server (packages with all their parts, images, archives and game folders). Open the "…" menu of the copy and choose **Delete…**. A server has no Trash, so it asks first and the files are gone for good. If the server or folder is read-only, or the copy is in use, it says so in plain words.
+- **Delete files on the PS5:** package files found on the PS5's drives can be deleted from their "…" menu. Uninstalling a game that ShadowMount+ mounted can also delete its disk image, and deleting a game that sits inside a mounted image now deletes the image itself. Not tested on a PS5 yet.
+
+## 13.1.35
+
 - **Play from another device:** under Play, **Play from another device** gives you a short address (ps5upload.phantomptr.com/me) and a code to type on your other device, such as your car's browser, to play your PS5 as yourself. No Play Room needed; the code works once, for 10 minutes. Choose **Remember** to come straight in next time, and forget a device from home at any time. Not tested on a PS5 or in a car yet.
 - **A page for your car:** bookmark ps5upload.phantomptr.com/car in your car's browser. It has two big buttons, **Play my PS5** and **Join a room** (with a friend's room code), plus Full screen and a tip for pairing a controller. Not tested in a car yet.
 - **Play Room panel:** the Invite, Asks and On the TV steps were squashed by the new **Play as me** box in 13.1.34. They have their room back, and **Play as me** is now **Play from another device**.

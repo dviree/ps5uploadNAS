@@ -6845,6 +6845,18 @@ struct InstalledApp {
     /// Saves screen names that folder after this game. Only when the listing read param.json.
     #[serde(skip_serializing_if = "Option::is_none")]
     save_title_id: Option<String>,
+    /// The title says it is an app, not a game (param.json `applicationCategoryType`, PARAM.SFO
+    /// `CATEGORY`, #1233). Only when the listing read either.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    app: bool,
+}
+
+/// What `/user/appmeta` says about an installed title.
+#[derive(Debug, Default)]
+struct AppMeta {
+    name: Option<String>,
+    save_title_id: Option<String>,
+    app: bool,
 }
 
 #[derive(Debug, serde::Serialize)]
@@ -6929,7 +6941,7 @@ pub(crate) fn title_name(addr: &str, title_id: &str) -> Option<String> {
 /// any failure (no metadata file — common for system apps — bad JSON,
 /// bad SFO, path denied); the caller falls back to the bare title_id.
 fn appmeta_title_name(addr: &str, title_id: &str, appdb: &mut AppDbOnce<'_>) -> Option<String> {
-    appmeta_title_meta(addr, title_id, appdb).0
+    appmeta_title_meta(addr, title_id, appdb).name
 }
 
 /// A save folder another title ID names (param.json `savedata.titleIdForSharing`, #1119): Some
@@ -6945,14 +6957,32 @@ fn shared_save_title_id(param_json: &[u8], title_id: &str) -> Option<String> {
     (looks_like_title_id(&id) && !id.eq_ignore_ascii_case(title_id)).then_some(id)
 }
 
+/// A param.json that says its title is an app (#1233).
+fn param_says_app(param_json: &[u8]) -> bool {
+    serde_json::from_slice::<serde_json::Value>(param_json)
+        .ok()
+        .and_then(|v| v.get("applicationCategoryType")?.as_u64())
+        .is_some_and(crate::inspect::is_app_category)
+}
+
+/// [`param_says_app`] for an installed title whose name is already known. Only store title IDs
+/// are asked: a homebrew one is told by its ID (the app's lib/collectionView.ts).
+fn appmeta_says_app(addr: &str, title_id: &str, system: bool) -> bool {
+    !system
+        && title_id.starts_with("PP")
+        && fs_read(
+            addr,
+            &format!("/user/appmeta/{title_id}/param.json"),
+            0,
+            256 * 1024,
+        )
+        .is_ok_and(|b| param_says_app(&b))
+}
+
 /// `appmeta_title_name`, plus the title ID the game shares its saves under, read from the same
 /// param.json (#1119).
-fn appmeta_title_meta(
-    addr: &str,
-    title_id: &str,
-    appdb: &mut AppDbOnce<'_>,
-) -> (Option<String>, Option<String>) {
-    let mut shared = None;
+fn appmeta_title_meta(addr: &str, title_id: &str, appdb: &mut AppDbOnce<'_>) -> AppMeta {
+    let mut out = AppMeta::default();
     // /user/appmeta/<id> first; then the app's own sce_sys, which is all a
     // title installed by a homebrew installer has on FW 13.60.
     for dir in [
@@ -6961,12 +6991,14 @@ fn appmeta_title_meta(
     ] {
         // PS5 param.json.
         if let Ok(bytes) = fs_read(addr, &format!("{dir}/param.json"), 0, 256 * 1024) {
-            if shared.is_none() {
-                shared = shared_save_title_id(&bytes, title_id);
+            if out.save_title_id.is_none() {
+                out.save_title_id = shared_save_title_id(&bytes, title_id);
             }
+            out.app |= param_says_app(&bytes);
             if let Ok(meta) = parse_param_json_bytes(&bytes) {
                 if let Some(t) = meta.title.filter(|t| !t.trim().is_empty()) {
-                    return (Some(t), shared);
+                    out.name = Some(t);
+                    return out;
                 }
             }
         }
@@ -6974,7 +7006,8 @@ fn appmeta_title_meta(
         if let Ok(bytes) = fs_read(addr, &format!("{dir}/param.sfo"), 0, 256 * 1024) {
             if let Ok(meta) = parse_param_sfo_bytes(&bytes) {
                 if let Some(t) = meta.title.filter(|t| !t.trim().is_empty()) {
-                    return (Some(t), shared);
+                    out.name = Some(t);
+                    return out;
                 }
             }
         }
@@ -6986,7 +7019,8 @@ fn appmeta_title_meta(
     // This is the only way to resolve PS4 BC titles (CUSA IDs) whose
     // metadata lives solely in app.db — their appmeta dirs have no
     // param.sfo or param.json.
-    (appdb.name_of(title_id), shared)
+    out.name = appdb.name_of(title_id);
+    out
 }
 
 /// Titles app.db knows are installed that the /user/appmeta scan missed,
@@ -7104,14 +7138,23 @@ async fn ps5_apps_installed(
                     // Prefer the registered title_name; if it's empty or just
                     // the id (older registrations stored id-as-name), try
                     // param.json for a friendlier label.
-                    let (name, save_title_id) =
-                        if reg.title_name.trim().is_empty() || reg.title_name == tid {
-                            let (n, shared) = appmeta_title_meta(&addr, &tid, &mut appdb);
-                            (n.unwrap_or_else(|| tid.clone()), shared)
-                        } else {
-                            (reg.title_name.clone(), None)
-                        };
+                    let unnamed = reg.title_name.trim().is_empty() || reg.title_name == tid;
+                    let (name, save_title_id, app) = if unnamed {
+                        let m = appmeta_title_meta(&addr, &tid, &mut appdb);
+                        (
+                            m.name.unwrap_or_else(|| tid.clone()),
+                            m.save_title_id,
+                            m.app,
+                        )
+                    } else {
+                        (
+                            reg.title_name.clone(),
+                            None,
+                            appmeta_says_app(&addr, &tid, system),
+                        )
+                    };
                     titles.push(InstalledApp {
+                        app,
                         save_title_id,
                         title_id: tid.clone(),
                         title_name: name,
@@ -7121,10 +7164,11 @@ async fn ps5_apps_installed(
                         system,
                     });
                 } else {
-                    let (name, save_title_id) = appmeta_title_meta(&addr, &tid, &mut appdb);
-                    let name = name.unwrap_or_else(|| tid.clone());
+                    let m = appmeta_title_meta(&addr, &tid, &mut appdb);
+                    let name = m.name.unwrap_or_else(|| tid.clone());
                     titles.push(InstalledApp {
-                        save_title_id,
+                        app: m.app,
+                        save_title_id: m.save_title_id,
                         title_id: tid.clone(),
                         title_name: name,
                         // Always "pkg" for non-registered titles — including
@@ -7215,6 +7259,7 @@ async fn ps5_apps_installed(
                             None => ("pkg", false, String::new()),
                         };
                         titles.push(InstalledApp {
+                            app: false,
                             save_title_id: None,
                             title_id: tid,
                             title_name: name,
@@ -7248,6 +7293,7 @@ async fn ps5_apps_installed(
                         reg.title_name.clone()
                     };
                     titles.push(InstalledApp {
+                        app: false,
                         save_title_id: None,
                         system: false,
                         title_id: tid,
@@ -7934,7 +7980,16 @@ fn status_failure_body(
 
 #[cfg(test)]
 mod shared_save_id_tests {
-    use super::shared_save_title_id;
+    use super::{param_says_app, shared_save_title_id};
+
+    /// What real titles say (read off a PS5): games 0, YouTube and others 65536, a link 66048.
+    #[test]
+    fn an_app_says_so_in_its_param_json() {
+        let p = |v: u64| format!(r#"{{"applicationCategoryType":{v}}}"#).into_bytes();
+        assert!(param_says_app(&p(65536)) && param_says_app(&p(66048)));
+        assert!(!param_says_app(&p(0)) && !param_says_app(b"{}") && !param_says_app(b"x"));
+        assert!(crate::inspect::is_app_sfo("gde") && !crate::inspect::is_app_sfo("gd"));
+    }
 
     /// #1119: an Asian edition (PPSA27500) keeps its saves under PPSA27499.
     #[test]
@@ -8710,7 +8765,11 @@ async fn transfer_file_handler(
             }
         }
     } else {
-        None
+        // On a saved server: it can't be deleted from the Collection meanwhile.
+        match crate::image_edit_in_place::Reading::take(std::path::Path::new(&req.src)) {
+            Ok(reading) => Some(reading),
+            Err(why) => return json_err(StatusCode::CONFLICT, why).into_response(),
+        }
     };
     let src_basename = src_path
         .file_name()
@@ -8882,6 +8941,12 @@ async fn transfer_dir_handler(
         },
     };
 
+    // Read until the upload ends: it can't be deleted from the Collection meanwhile.
+    let reading =
+        match crate::image_edit_in_place::Reading::take(std::path::Path::new(&req.src_dir)) {
+            Ok(reading) => reading,
+            Err(why) => return json_err(StatusCode::CONFLICT, why).into_response(),
+        };
     let job_id = Uuid::new_v4();
     telemetry::tag(job_id, "dir");
     telemetry::set_drive(job_id, &req.dest_root);
@@ -8938,6 +9003,7 @@ async fn transfer_dir_handler(
 
     tokio::task::spawn_blocking(move || {
         // Marks the console busy for the job: a helper stop is refused meanwhile.
+        let _reading = reading;
         let _busy = busy;
         // Guard installed first so a panic in the walk can't orphan the job
         // in Running forever (same rationale as the reconcile route).
@@ -12345,6 +12411,28 @@ async fn link_download_handler(
         .into_response()
 }
 
+/// Registers the files of a list as read by a running job. A long list goes by its files'
+/// folders, and past that it is left out: one entry a file, each looked up on the disk, would
+/// hold up a list of a hundred thousand.
+fn read_until_sent<'a>(
+    files: impl Iterator<Item = &'a str>,
+) -> Result<Vec<image_edit_in_place::Reading>, String> {
+    const MOST: usize = 256;
+    let files: std::collections::BTreeSet<&std::path::Path> =
+        files.map(std::path::Path::new).collect();
+    let read = if files.len() <= MOST {
+        files
+    } else {
+        files.into_iter().filter_map(|f| f.parent()).collect()
+    };
+    if read.len() > MOST {
+        return Ok(Vec::new());
+    }
+    read.into_iter()
+        .map(image_edit_in_place::Reading::take)
+        .collect()
+}
+
 /// POST /api/transfer/file-list
 async fn transfer_file_list_handler(
     State(state): State<AppState>,
@@ -12374,6 +12462,11 @@ async fn transfer_file_list_handler(
         Err(e) => return json_err(StatusCode::BAD_REQUEST, e.to_string()).into_response(),
     };
 
+    // Read until the upload ends: they can't be deleted from the Collection meanwhile.
+    let reading = match read_until_sent(req.files.iter().map(|f| f.src.as_str())) {
+        Ok(reading) => reading,
+        Err(why) => return json_err(StatusCode::CONFLICT, why).into_response(),
+    };
     let job_id = Uuid::new_v4();
     mesh_api::note_job(job_id, &addr, "Upload", &req.dest_root);
     let started_at_ms = now_ms();
@@ -12520,6 +12613,7 @@ async fn transfer_file_list_handler(
     let cancel = register_transfer_cancel(job_id);
     tokio::task::spawn_blocking(move || {
         // Marks the console busy for the job: a helper stop is refused meanwhile.
+        let _reading = reading;
         let _busy = busy;
         let _stop_guard = TickerStopGuard::new(stop_ticker);
         let mut fail_guard =
@@ -13515,6 +13609,7 @@ async fn activity_handler(
     };
     active.extend(installs.jobs.running().iter().map(activity::install_active));
     active.extend(share::activity());
+    active.extend(join::self_play::activity());
     Json(activity::snapshot(q.since, active))
 }
 
@@ -14369,6 +14464,10 @@ fn build_app_and_mcp(
     let browser_payload_installs = pkg_state.clone();
     let health_fix_installs = pkg_state.clone();
     let cleanup_installs = pkg_state.clone();
+    let trash_uses = collection_tidy_api::InUse {
+        installs: pkg_state.clone(),
+        queue: queue.clone(),
+    };
     // Files' folder sizes (#974): the measuring worker sleeps until something is queued.
     folder_sizes::start(pkg_state.clone());
     // The helper sends the engine starts itself (PS5Upload Play's Host, host_helper.rs).
@@ -14773,11 +14872,17 @@ fn build_app_and_mcp(
         .route("/api/console-snapshots/forget", post(games_api::forget))
         .route(
             "/api/collection/trash/preview",
-            post(collection_tidy_api::post_trash_preview),
+            post({
+                let uses = trash_uses.clone();
+                move |req| collection_tidy_api::post_trash_preview(uses.clone(), req)
+            }),
         )
         .route(
             "/api/collection/trash/apply",
-            post(collection_tidy_api::post_trash_apply),
+            post({
+                let uses = trash_uses.clone();
+                move |req| collection_tidy_api::post_trash_apply(uses.clone(), req)
+            }),
         )
         .route(
             "/api/collection/organize/plan",
@@ -15152,6 +15257,13 @@ fn build_app_and_mcp(
         // "Play from another device": a code and remembered devices (join_self.rs).
         .route("/api/join/self", get(join::self_play::get_view))
         .route("/api/join/self/code", post(join::self_play::make_code))
+        // A code's lookup id, through to the hub's /self/find.
+        .route("/api/join/self/find", get(join::self_play::find))
+        .route("/api/join/self/rename", post(join::self_play::rename))
+        .route(
+            "/api/join/self/settings",
+            post(join::self_play::set_settings),
+        )
         .route("/api/join/self/end", post(join::self_play::end))
         .route("/api/join/self/forget", post(join::self_play::forget))
         .route("/api/join/decide", post(join::decide))
@@ -15380,6 +15492,7 @@ fn build_app_and_mcp(
             "/api/ps5/minion/tile",
             post(console_files_api::minion_tile_handler),
         )
+        .route("/api/ps5/pkg/name", post(pkg_name_api::console_handler))
         .route(
             "/api/ps5/folder-rebind",
             post(console_files_api::folder_rebind_handler),
@@ -16275,7 +16388,10 @@ mod loopback_guard_tests {
             "/api/join/self",
             "/api/join/self/code",
             "/api/join/self/end",
+            "/api/join/self/find",
             "/api/join/self/forget",
+            "/api/join/self/rename",
+            "/api/join/self/settings",
             "/api/join/decide",
             "/api/join/kick",
             "/api/join/room",
